@@ -62,6 +62,10 @@ def parse_steps_for_job(yml_text: str, job_id: str):
     return steps
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     job_id = sys.argv[1]
     yml_path = os.path.join(os.getcwd(), '.github', 'workflows', 'core.yml')
     text = open(yml_path, 'r', encoding='utf-8').read()
@@ -76,7 +80,9 @@ def main():
         cmd = s.get('run', '').strip()
         if not cmd:
             continue
-        if any(cmd.startswith(p) for p in ('cargo ', 'python3 ')):
+        if any(cmd.startswith(p) for p in ('cargo ', 'python3 ', 'python ')):
+            if os.name == 'nt' and cmd.startswith('python3 '):
+                cmd = f'"{sys.executable}" ' + cmd[len('python3 '):]
             print(f"\n::group::{s['name']}", flush=True)
             print(f"$ {cmd}", flush=True)
             res = subprocess.run(cmd, shell=True)
