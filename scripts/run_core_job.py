@@ -10,6 +10,18 @@ import sys
 
 EXECUTABLE_PREFIXES = ("cargo ", "python3 ", "python ", "pengj-templates-cli ")
 
+# Core.yml steps often inline environment variables before the real command, e.g.
+# "UNBOUND_TEST_GPU=cpu UNBOUND_L3_REQUIRED=1 cargo nextest run ...".
+# Such commands are still executable; strip the assignments only for prefix detection.
+_INLINE_ENV_PREFIX = re.compile(
+    r"^(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)+"
+)
+
+
+def _strip_inline_env_prefix(cmd: str) -> str:
+    """Return the command without leading env assignments, for prefix matching only."""
+    return _INLINE_ENV_PREFIX.sub("", cmd, count=1)
+
 
 def _parse_with_pyyaml(yml_text: str, job_id: str):
     import yaml  # type: ignore
@@ -134,9 +146,12 @@ def main():
         if not cmd:
             print(f"[skip] {s['name']} (non-run step)", flush=True)
             continue
-        if any(cmd.startswith(p) for p in EXECUTABLE_PREFIXES):
-            if os.name == "nt" and cmd.startswith("python3 "):
-                cmd = f'"{sys.executable}" ' + cmd[len("python3 ") :]
+        executable_cmd = _strip_inline_env_prefix(cmd)
+        if any(executable_cmd.startswith(p) for p in EXECUTABLE_PREFIXES):
+            if os.name == "nt" and executable_cmd.startswith("python3 "):
+                # Keep any inline env assignments intact when swapping python3 on Windows.
+                idx = cmd.index("python3 ")
+                cmd = f'{cmd[:idx]}"{sys.executable}" ' + cmd[idx + len("python3 ") :]
             merged_env = os.environ.copy()
             merged_env.update(workflow_env)
             merged_env.update(job_env)
