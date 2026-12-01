@@ -38,6 +38,7 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
@@ -52,6 +53,8 @@ jobs:
       ref: ${{ steps.meta.outputs.ref }}
       suite: ${{ steps.meta.outputs.suite }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
+      repo_hash: ${{ steps.meta.outputs.repo_hash }}
+      has_dep_guard: ${{ steps.meta.outputs.has_dep_guard }}
       run_url: ${{ steps.meta.outputs.run_url }}
     steps:
       - name: Resolve commit metadata & post pending statuses
@@ -66,7 +69,7 @@ jobs:
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - << 'PYEOF'
-          import base64, json, os, re, urllib.request
+          import base64, hashlib, json, os, re, urllib.error, urllib.request
 
           repo = os.environ["TARGET_REPO"].strip()
           token = os.environ["TARGET_TOKEN"].strip()
@@ -75,6 +78,7 @@ jobs:
           ref = os.environ["IN_REF"].strip() or "main"
           suite = os.environ["IN_SUITE"].strip() or "all"
           run_url = os.environ["RUN_URL"]
+          repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:8]
 
           def gh(method, url, body=None):
               data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -106,7 +110,27 @@ jobs:
           except Exception as e:
               print(f"Using default toolchain ({e})")
 
-          contexts = ["ci/gate", "ci/dep-guard"]
+          has_dep_guard = "false"
+          try:
+              gh("GET", f"https://api.github.com/repos/{repo}/contents/scripts/dep-guard.py?ref={sha}")
+              has_dep_guard = "true"
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  print(f"dep-guard probe returned HTTP {e.code}")
+          except Exception as e:
+              print(f"dep-guard probe skipped ({e})")
+
+          # Mark dispatch on target commit so ci-watch.yml won't re-dispatch manual runs
+          gh("POST", f"https://api.github.com/repos/{repo}/statuses/{sha}", {
+              "state": "success",
+              "context": "ci/proxy-dispatch",
+              "description": "Dispatched to cloud CI worker",
+              "target_url": run_url,
+          })
+
+          contexts = ["ci/gate"]
+          if has_dep_guard == "true":
+              contexts.append("ci/dep-guard")
           if suite in ("all", "linux"):
               contexts += ["ci/non-ui-crates", "ci/shell-and-backend"]
           if suite in ("all", "windows"):
@@ -126,8 +150,13 @@ jobs:
               out.write(f"ref={ref}\n")
               out.write(f"suite={suite}\n")
               out.write(f"toolchain={toolchain}\n")
+              out.write(f"repo_hash={repo_hash}\n")
+              out.write(f"has_dep_guard={has_dep_guard}\n")
               out.write(f"run_url={run_url}\n")
-          print(f"Resolved sha={sha[:8]} base={base_sha[:8] if base_sha else '-'} suite={suite} toolchain={toolchain}")
+          print(
+              f"Resolved sha={sha[:8]} base={base_sha[:8] if base_sha else '-'} "
+              f"suite={suite} toolchain={toolchain} repo_hash={repo_hash} dep_guard={has_dep_guard}"
+          )
           PYEOF
 
   gate:
@@ -178,17 +207,26 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          STATE="failure"
-          DESC="Gate checks failed"
-          if [ "${{ job.status }}" = "success" ]; then
-            STATE="success"
-            DESC="All gate checks passed"
-          fi
+          case "${{ job.status }}" in
+            success)
+              STATE="success"
+              DESC="All gate checks passed"
+              ;;
+            cancelled)
+              STATE="error"
+              DESC="Gate checks cancelled (superseded by newer run)"
+              ;;
+            *)
+              STATE="failure"
+              DESC="Gate checks failed"
+              ;;
+          esac
           python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/gate" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   dep-guard:
     name: dep-guard
     needs: resolve
+    if: needs.resolve.outputs.has_dep_guard == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -214,12 +252,20 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          STATE="failure"
-          DESC="Dependency guard failed"
-          if [ "${{ job.status }}" = "success" ]; then
-            STATE="success"
-            DESC="Dependency guard passed"
-          fi
+          case "${{ job.status }}" in
+            success)
+              STATE="success"
+              DESC="Dependency guard passed"
+              ;;
+            cancelled)
+              STATE="error"
+              DESC="Dependency guard cancelled (superseded by newer run)"
+              ;;
+            *)
+              STATE="failure"
+              DESC="Dependency guard failed"
+              ;;
+          esac
           python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/dep-guard" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   non-ui-crates:
@@ -257,7 +303,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target_repo
-          shared-key: proxy-core-linux
+          shared-key: proxy-core-linux-${{ needs.resolve.outputs.repo_hash }}
           cache-on-failure: true
       - name: Run core job from target core.yml
         working-directory: target_repo
@@ -268,12 +314,20 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          STATE="failure"
-          DESC="Non-UI core crates check failed"
-          if [ "${{ job.status }}" = "success" ]; then
-            STATE="success"
-            DESC="Non-UI core crates passed"
-          fi
+          case "${{ job.status }}" in
+            success)
+              STATE="success"
+              DESC="Non-UI core crates passed"
+              ;;
+            cancelled)
+              STATE="error"
+              DESC="Non-UI core crates cancelled (superseded by newer run)"
+              ;;
+            *)
+              STATE="failure"
+              DESC="Non-UI core crates check failed"
+              ;;
+          esac
           python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/non-ui-crates" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   shell-and-backend:
@@ -311,13 +365,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target_repo
-          shared-key: proxy-shell-linux
+          shared-key: proxy-shell-linux-${{ needs.resolve.outputs.repo_hash }}
           cache-on-failure: true
       - name: Cache PostgreSQL runtime
         uses: actions/cache@v6
         with:
           path: target_repo/target/debug/postgres
-          key: proxy-postgres-runtime-18-${{ runner.os }}
+          key: proxy-postgres-runtime-18-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}
       - name: Run shell-and-backend job from target core.yml
         working-directory: target_repo
         run: python3 "$GITHUB_WORKSPACE/_worker/scripts/run_core_job.py" shell-and-backend
@@ -327,12 +381,20 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          STATE="failure"
-          DESC="Shell & backend check failed"
-          if [ "${{ job.status }}" = "success" ]; then
-            STATE="success"
-            DESC="Shell & backend passed"
-          fi
+          case "${{ job.status }}" in
+            success)
+              STATE="success"
+              DESC="Shell & backend passed"
+              ;;
+            cancelled)
+              STATE="error"
+              DESC="Shell & backend cancelled (superseded by newer run)"
+              ;;
+            *)
+              STATE="failure"
+              DESC="Shell & backend check failed"
+              ;;
+          esac
           python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/shell-and-backend" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   windows-check:
@@ -365,13 +427,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target_repo
-          shared-key: proxy-windows
+          shared-key: proxy-windows-${{ needs.resolve.outputs.repo_hash }}
           cache-on-failure: true
       - name: Cache PostgreSQL runtime
         uses: actions/cache@v6
         with:
           path: target_repo/target/debug/postgres
-          key: proxy-postgres-runtime-18-${{ runner.os }}
+          key: proxy-postgres-runtime-18-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}
       - name: Run windows-check job from target core.yml
         shell: pwsh
         working-directory: target_repo
@@ -383,6 +445,14 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          $state = if ("${{ job.status }}" -eq "success") { "success" } else { "failure" }
-          $desc = if ($state -eq "success") { "Windows workspace check passed" } else { "Windows workspace check failed" }
+          if ("${{ job.status }}" -eq "success") {
+            $state = "success"
+            $desc = "Windows workspace check passed"
+          } elseif ("${{ job.status }}" -eq "cancelled") {
+            $state = "error"
+            $desc = "Windows workspace check cancelled (superseded)"
+          } else {
+            $state = "failure"
+            $desc = "Windows workspace check failed"
+          }
           python "$env:GITHUB_WORKSPACE\_worker\scripts\report_status.py" "${{ needs.resolve.outputs.sha }}" $state "ci/windows-check" $desc "${{ needs.resolve.outputs.run_url }}"

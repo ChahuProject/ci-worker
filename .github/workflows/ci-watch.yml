@@ -5,13 +5,16 @@ on:
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
+permissions:
+  actions: write
+
 concurrency:
   group: ci-watch
   cancel-in-progress: false
 
 jobs:
   watch:
-    name: Poll Target Repo
+    name: Poll Target Repo & Prune Caches
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -78,7 +81,7 @@ jobs:
 
               _, statuses = gh("GET", f"https://api.github.com/repos/{target_repo}/commits/{sha}/statuses?per_page=30")
               contexts = {s.get("context") for s in statuses}
-              if "ci/proxy-dispatch" in contexts:
+              if contexts & {"ci/proxy-dispatch", "ci/gate"}:
                   continue
 
               gh("POST", f"https://api.github.com/repos/{target_repo}/statuses/{sha}", {
@@ -102,4 +105,102 @@ jobs:
               dispatched += 1
 
           print(f"Poll complete. Checked {len(seen_shas)} commit(s), dispatched {dispatched}.")
+          PYEOF
+
+      - name: Prune stale Actions caches to stay under 10 GB quota
+        if: always()
+        env:
+          WORKER_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKER_REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, re, urllib.error, urllib.request
+
+          token = os.environ["WORKER_TOKEN"]
+          repo = os.environ["WORKER_REPO"]
+          keep_per_prefix = 3
+          max_bytes = 8 * 1024 * 1024 * 1024  # 8 GiB soft cap
+
+          def gh(method, url):
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  raw = r.read().decode("utf-8")
+                  return r.status, json.loads(raw) if raw.strip() else {}
+
+          caches = []
+          page = 1
+          while True:
+              _, data = gh("GET", f"https://api.github.com/repos/{repo}/actions/caches?per_page=100&page={page}")
+              batch = data.get("actions_caches", [])
+              if not batch:
+                  break
+              caches.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          if not caches:
+              print("No active caches found.")
+              raise SystemExit(0)
+
+          def prefix_of(key: str) -> str:
+              # Group Swatinem/rust-cache keys by stripping trailing lock/commit hashes
+              m = re.match(r"^(v0-rust-.+?-(?:Linux|Windows_NT|macOS)-[a-zA-Z0-9_]+)", key)
+              if m:
+                  return m.group(1)
+              return key
+
+          groups = {}
+          total_bytes = 0
+          for c in caches:
+              total_bytes += c.get("size_in_bytes", 0)
+              groups.setdefault(prefix_of(c.get("key", "")), []).append(c)
+
+          to_delete = []
+          kept = []
+          for prefix, items in groups.items():
+              items.sort(key=lambda x: x.get("last_accessed_at") or x.get("created_at") or "", reverse=True)
+              kept.extend(items[:keep_per_prefix])
+              to_delete.extend(items[keep_per_prefix:])
+
+          # If remaining caches still exceed soft cap, trim oldest kept items (keeping >= 1 per prefix)
+          kept_bytes = sum(c.get("size_in_bytes", 0) for c in kept)
+          if kept_bytes > max_bytes:
+              # Only trim items beyond index 0 of each prefix
+              trimmable = []
+              for prefix, items in groups.items():
+                  items.sort(key=lambda x: x.get("last_accessed_at") or x.get("created_at") or "", reverse=True)
+                  trimmable.extend(items[1:keep_per_prefix])
+              trimmable.sort(key=lambda x: x.get("last_accessed_at") or x.get("created_at") or "")
+              for c in trimmable:
+                  if kept_bytes <= max_bytes:
+                      break
+                  to_delete.append(c)
+                  kept_bytes -= c.get("size_in_bytes", 0)
+
+          deleted = 0
+          freed = 0
+          for c in to_delete:
+              cid = c["id"]
+              try:
+                  gh("DELETE", f"https://api.github.com/repos/{repo}/actions/caches/{cid}")
+                  deleted += 1
+                  freed += c.get("size_in_bytes", 0)
+                  print(f"Deleted stale cache: {c.get('key')} ({c.get('size_in_bytes', 0)/1024/1024:.1f} MB)")
+              except urllib.error.HTTPError as e:
+                  print(f"Failed to delete cache {cid}: HTTP {e.code}")
+
+          print(
+              f"Cache prune complete. Before={total_bytes/1024/1024/1024:.2f} GB ({len(caches)} entries), "
+              f"Deleted={deleted} ({freed/1024/1024/1024:.2f} GB), "
+              f"Remaining~={(total_bytes - freed)/1024/1024/1024:.2f} GB."
+          )
           PYEOF
