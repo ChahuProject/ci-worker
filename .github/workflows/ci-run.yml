@@ -349,8 +349,8 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: true
           path: target_repo
-      - name: Install lld & OpenSSL dev
-        run: sudo apt-get update && sudo apt-get install -y lld pkg-config libssl-dev
+      - name: Install lld, OpenSSL dev & Lavapipe
+        run: sudo apt-get update && sudo apt-get install -y lld pkg-config libssl-dev mesa-vulkan-drivers libvulkan1
       - name: Install Rust toolchain
         working-directory: target_repo
         run: |
@@ -372,6 +372,35 @@ jobs:
         with:
           path: target_repo/target/debug/postgres
           key: proxy-postgres-runtime-18-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}
+      - name: Prepare PostgreSQL runtime
+        working-directory: target_repo
+        run: |
+          set -euo pipefail
+          version="18.6.0"
+          runtime_root="target/debug/postgres"
+          if [ -x "$runtime_root/$version/bin/postgres" ] && [ -x "$runtime_root/$version/bin/initdb" ]; then
+            echo "PostgreSQL $version runtime already cached"
+            exit 0
+          fi
+          archive="postgresql-$version-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/theseus-rs/postgresql-binaries/releases/download/$version"
+          curl -fsSL --retry 3 "$base/$archive" -o "/tmp/$archive" || \
+            curl -fsSL --retry 3 "https://ghfast.top/$base/$archive" -o "/tmp/$archive"
+          expected=$(curl -fsSL --retry 2 "$base/$archive.sha256" | awk '{print $1}' || true)
+          if [ -n "$expected" ]; then
+            actual=$(sha256sum "/tmp/$archive" | awk '{print $1}')
+            [ "$expected" = "$actual" ] || { echo "PostgreSQL archive checksum mismatch"; exit 1; }
+          fi
+          tmp=$(mktemp -d)
+          tar -xzf "/tmp/$archive" -C "$tmp"
+          payload=$(find "$tmp" -type f -path '*/bin/postgres' -print -quit || true)
+          payload="${payload%/bin/postgres}"
+          [ -n "$payload" ] && [ -x "$payload/bin/initdb" ] || { echo "PostgreSQL archive missing core binaries"; exit 1; }
+          mkdir -p "$runtime_root"
+          rm -rf "$runtime_root/$version"
+          mv "$payload" "$runtime_root/$version"
+          rm -rf "$tmp" "/tmp/$archive"
+          echo "PostgreSQL $version runtime installed at $runtime_root/$version"
       - name: Run shell-and-backend job from target core.yml
         working-directory: target_repo
         run: python3 "$GITHUB_WORKSPACE/_worker/scripts/run_core_job.py" shell-and-backend
