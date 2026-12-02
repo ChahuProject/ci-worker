@@ -29,6 +29,10 @@ on:
           - fast
           - linux
           - windows
+      ubuntu_runner:
+        description: 'Ubuntu runner image override (default: ubuntu-24.04)'
+        required: false
+        default: ''
   repository_dispatch:
     types: [run-ci]
 
@@ -53,6 +57,7 @@ jobs:
       ref: ${{ steps.meta.outputs.ref }}
       suite: ${{ steps.meta.outputs.suite }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
+      linux_runner: ${{ steps.meta.outputs.linux_runner }}
       repo_hash: ${{ steps.meta.outputs.repo_hash }}
       has_dep_guard: ${{ steps.meta.outputs.has_dep_guard }}
       run_url: ${{ steps.meta.outputs.run_url }}
@@ -66,6 +71,7 @@ jobs:
           IN_BASE_SHA: ${{ inputs.base_sha || github.event.client_payload.base_sha || '' }}
           IN_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
           IN_SUITE: ${{ inputs.suite || github.event.client_payload.suite || 'all' }}
+          IN_UBUNTU_RUNNER: ${{ inputs.ubuntu_runner || github.event.client_payload.ubuntu_runner || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - << 'PYEOF'
@@ -101,14 +107,21 @@ jobs:
                   base_sha = c["parents"][0]["sha"]
 
           toolchain = "nightly-2026-11-23"
+          linux_runner = os.environ.get("IN_UBUNTU_RUNNER", "").strip()
           try:
               f = gh("GET", f"https://api.github.com/repos/{repo}/contents/.github/workflows/core.yml?ref={sha}")
               yml = base64.b64decode(f["content"]).decode("utf-8")
               m = re.search(r"CI_RUST_TOOLCHAIN:\s*(\S+)", yml)
               if m:
                   toolchain = m.group(1)
+              if not linux_runner:
+                  m_run = re.search(r"runs-on:\s*(ubuntu-\d+\.\d+)\b", yml)
+                  if m_run:
+                      linux_runner = m_run.group(1)
           except Exception as e:
               print(f"Using default toolchain ({e})")
+          if not linux_runner:
+              linux_runner = "ubuntu-24.04"
 
           has_dep_guard = "false"
           try:
@@ -150,6 +163,7 @@ jobs:
               out.write(f"ref={ref}\n")
               out.write(f"suite={suite}\n")
               out.write(f"toolchain={toolchain}\n")
+              out.write(f"linux_runner={linux_runner}\n")
               out.write(f"repo_hash={repo_hash}\n")
               out.write(f"has_dep_guard={has_dep_guard}\n")
               out.write(f"run_url={run_url}\n")
@@ -272,7 +286,7 @@ jobs:
     name: non-ui-crates
     needs: resolve
     if: needs.resolve.outputs.suite == 'all' || needs.resolve.outputs.suite == 'linux'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.resolve.outputs.linux_runner }}
     timeout-minutes: 30
     steps:
       - name: Checkout worker scripts
@@ -287,8 +301,15 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: true
           path: target_repo
-      - name: Install lld
-        run: sudo apt-get update && sudo apt-get install -y lld
+      - name: Install baseline & target apt packages
+        working-directory: target_repo
+        run: |
+          pkgs="lld"
+          if [ -f .github/ci-apt-packages.txt ]; then
+            extra=$(grep -Ev '^[[:space:]]*(#|$)' .github/ci-apt-packages.txt | tr '\n' ' ')
+            pkgs="$pkgs $extra"
+          fi
+          sudo apt-get update && sudo apt-get install -y $pkgs
       - name: Install Rust toolchain
         working-directory: target_repo
         run: |
@@ -303,7 +324,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target_repo
-          shared-key: proxy-core-linux-${{ needs.resolve.outputs.repo_hash }}
+          shared-key: proxy-core-${{ needs.resolve.outputs.linux_runner }}-${{ needs.resolve.outputs.repo_hash }}
           cache-on-failure: true
       - name: Run core job from target core.yml
         working-directory: target_repo
@@ -334,7 +355,7 @@ jobs:
     name: shell-and-backend
     needs: resolve
     if: needs.resolve.outputs.suite == 'all' || needs.resolve.outputs.suite == 'linux'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.resolve.outputs.linux_runner }}
     timeout-minutes: 30
     steps:
       - name: Checkout worker scripts
@@ -349,8 +370,15 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: true
           path: target_repo
-      - name: Install lld, OpenSSL dev & Lavapipe
-        run: sudo apt-get update && sudo apt-get install -y lld pkg-config libssl-dev mesa-vulkan-drivers libvulkan1
+      - name: Install baseline & target apt packages
+        working-directory: target_repo
+        run: |
+          pkgs="lld pkg-config libssl-dev"
+          if [ -f .github/ci-apt-packages.txt ]; then
+            extra=$(grep -Ev '^[[:space:]]*(#|$)' .github/ci-apt-packages.txt | tr '\n' ' ')
+            pkgs="$pkgs $extra"
+          fi
+          sudo apt-get update && sudo apt-get install -y $pkgs
       - name: Install Rust toolchain
         working-directory: target_repo
         run: |
@@ -365,13 +393,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target_repo
-          shared-key: proxy-shell-linux-${{ needs.resolve.outputs.repo_hash }}
+          shared-key: proxy-shell-${{ needs.resolve.outputs.linux_runner }}-${{ needs.resolve.outputs.repo_hash }}
           cache-on-failure: true
       - name: Cache PostgreSQL runtime
         uses: actions/cache@v6
         with:
           path: target_repo/target/debug/postgres
-          key: proxy-postgres-runtime-18-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}
+          key: proxy-postgres-runtime-18-${{ needs.resolve.outputs.linux_runner }}-${{ needs.resolve.outputs.repo_hash }}
       - name: Prepare PostgreSQL runtime
         working-directory: target_repo
         run: |

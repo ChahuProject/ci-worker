@@ -9,6 +9,7 @@ import sys
 
 
 EXECUTABLE_PREFIXES = ("cargo ", "python3 ", "python ", "pengj-templates-cli ")
+POSIX_APT_PREFIXES = ("sudo apt-get ", "apt-get ")
 
 # Core.yml steps often inline environment variables before the real command, e.g.
 # "UNBOUND_TEST_GPU=cpu UNBOUND_L3_REQUIRED=1 cargo nextest run ...".
@@ -147,7 +148,10 @@ def main():
             print(f"[skip] {s['name']} (non-run step)", flush=True)
             continue
         executable_cmd = _strip_inline_env_prefix(cmd)
-        if any(executable_cmd.startswith(p) for p in EXECUTABLE_PREFIXES):
+        is_posix_apt = os.name == "posix" and any(
+            executable_cmd.startswith(p) for p in POSIX_APT_PREFIXES
+        )
+        if is_posix_apt or any(executable_cmd.startswith(p) for p in EXECUTABLE_PREFIXES):
             if os.name == "nt" and executable_cmd.startswith("python3 "):
                 # Keep any inline env assignments intact when swapping python3 on Windows.
                 idx = cmd.index("python3 ")

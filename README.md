@@ -136,3 +136,8 @@ When reviewing or optimizing either `ci-worker-01` or the target repository's `c
    If onboarding non-Rust or non-Postgres projects, `gate` (`pengj-templates-cli`) and `Cache PostgreSQL runtime` in `ci-run.yml` can be gated behind target-repo file probes (similar to `has_dep_guard`).
 4. **Concurrency Cancellation Behavior**:
    `ci-run.yml` enables `cancel-in-progress: true` per `ref`. Superseded jobs report commit status `error` (`Cancelled (superseded by newer run)`) instead of misreporting `failure`.
+
+## Generic Linux Runner & System Packages
+
+- Linux build jobs (`non-ui-crates`, `shell-and-backend`) default to `ubuntu-24.04` LTS for stable ABI compatibility (overrideable via the `ubuntu_runner` workflow input or an explicit `runs-on: ubuntu-XX.XX` pin in the target repository's `.github/workflows/core.yml`).
+- `scripts/run_core_job.py` executes `sudo apt-get` / `apt-get` steps declared in the target repository's `core.yml`, and `ci-run.yml` also installs any packages listed in `.github/ci-apt-packages.txt` if present in the target repository.
