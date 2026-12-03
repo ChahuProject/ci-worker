@@ -114,13 +114,14 @@ jobs:
           BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
           HEAD_SHA: ${{ needs.resolve.outputs.sha }}
           RUN_RUSTFMT: ${{ needs.resolve.outputs.gate_rustfmt }}
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
         run: |
           pengj-templates-cli gate check
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             pengj-templates-cli gate check-commits --base "$BASE_SHA" --head "$HEAD_SHA"
           fi
           if [ "$RUN_RUSTFMT" = "true" ] && [ -f Cargo.toml ]; then
-            cargo fmt --all -- --check
+            cargo fmt --check
           fi
       - name: Report commit status
         if: always()
@@ -235,6 +236,7 @@ jobs:
       - name: Run worker job
         working-directory: target
         env:
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
         run: python3 ../worker/scripts/run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
@@ -315,6 +317,7 @@ jobs:
         working-directory: target
         shell: pwsh
         env:
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
         run: python ..\worker\scripts\run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
