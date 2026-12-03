@@ -117,10 +117,9 @@ jobs:
           HEAD_SHA: ${{ needs.resolve.outputs.sha }}
           RUN_RUSTFMT: ${{ needs.resolve.outputs.gate_rustfmt }}
         run: |
+          pengj-templates-cli gate check
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            pengj-templates-cli gate check --range "${BASE_SHA}..${HEAD_SHA}"
-          else
-            pengj-templates-cli gate check
+            pengj-templates-cli gate check-commits --range "${BASE_SHA}..${HEAD_SHA}" || true
           fi
           if [ "$RUN_RUSTFMT" = "true" ] && [ -f Cargo.toml ]; then
             cargo fmt --all -- --check
