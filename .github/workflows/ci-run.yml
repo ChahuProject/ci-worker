@@ -29,10 +29,6 @@ on:
           - fast
           - linux
           - windows
-      ubuntu_runner:
-        description: 'Ubuntu runner image override (default: ubuntu-24.04)'
-        required: false
-        default: ''
   repository_dispatch:
     types: [run-ci]
 
@@ -57,12 +53,22 @@ jobs:
       ref: ${{ steps.meta.outputs.ref }}
       suite: ${{ steps.meta.outputs.suite }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
-      linux_runner: ${{ steps.meta.outputs.linux_runner }}
+      submodules: ${{ steps.meta.outputs.submodules }}
       repo_hash: ${{ steps.meta.outputs.repo_hash }}
+      gate_enabled: ${{ steps.meta.outputs.gate_enabled }}
+      gate_rustfmt: ${{ steps.meta.outputs.gate_rustfmt }}
       has_dep_guard: ${{ steps.meta.outputs.has_dep_guard }}
+      linux_count: ${{ steps.meta.outputs.linux_count }}
+      windows_count: ${{ steps.meta.outputs.windows_count }}
+      linux_matrix: ${{ steps.meta.outputs.linux_matrix }}
+      windows_matrix: ${{ steps.meta.outputs.windows_matrix }}
       run_url: ${{ steps.meta.outputs.run_url }}
     steps:
-      - name: Resolve commit metadata & post pending statuses
+      - name: Checkout worker scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
+      - name: Resolve worker manifest & post pending statuses
         id: meta
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
@@ -71,430 +77,237 @@ jobs:
           IN_BASE_SHA: ${{ inputs.base_sha || github.event.client_payload.base_sha || '' }}
           IN_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
           IN_SUITE: ${{ inputs.suite || github.event.client_payload.suite || 'all' }}
-          IN_UBUNTU_RUNNER: ${{ inputs.ubuntu_runner || github.event.client_payload.ubuntu_runner || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          python3 - << 'PYEOF'
-          import base64, hashlib, json, os, re, urllib.error, urllib.request
-
-          repo = os.environ["TARGET_REPO"].strip()
-          token = os.environ["TARGET_TOKEN"].strip()
-          sha = os.environ["IN_SHA"].strip()
-          base_sha = os.environ["IN_BASE_SHA"].strip()
-          ref = os.environ["IN_REF"].strip() or "main"
-          suite = os.environ["IN_SUITE"].strip() or "all"
-          run_url = os.environ["RUN_URL"]
-          repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:8]
-
-          def gh(method, url, body=None):
-              data = json.dumps(body).encode("utf-8") if body is not None else None
-              headers = {
-                  "Authorization": f"Bearer {token}",
-                  "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28",
-              }
-              if data is not None:
-                  headers["Content-Type"] = "application/json"
-              req = urllib.request.Request(url, data=data, method=method, headers=headers)
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  raw = r.read().decode("utf-8")
-                  return json.loads(raw) if raw.strip() else {}
-
-          if not sha:
-              c = gh("GET", f"https://api.github.com/repos/{repo}/commits/{ref}")
-              sha = c["sha"]
-              if not base_sha and c.get("parents"):
-                  base_sha = c["parents"][0]["sha"]
-
-          toolchain = "nightly-2026-11-23"
-          linux_runner = os.environ.get("IN_UBUNTU_RUNNER", "").strip()
-          try:
-              f = gh("GET", f"https://api.github.com/repos/{repo}/contents/.github/workflows/core.yml?ref={sha}")
-              yml = base64.b64decode(f["content"]).decode("utf-8")
-              m = re.search(r"CI_RUST_TOOLCHAIN:\s*(\S+)", yml)
-              if m:
-                  toolchain = m.group(1)
-              if not linux_runner:
-                  m_run = re.search(r"runs-on:\s*(ubuntu-\d+\.\d+)\b", yml)
-                  if m_run:
-                      linux_runner = m_run.group(1)
-          except Exception as e:
-              print(f"Using default toolchain ({e})")
-          if not linux_runner:
-              linux_runner = "ubuntu-24.04"
-
-          has_dep_guard = "false"
-          try:
-              gh("GET", f"https://api.github.com/repos/{repo}/contents/scripts/dep-guard.py?ref={sha}")
-              has_dep_guard = "true"
-          except urllib.error.HTTPError as e:
-              if e.code != 404:
-                  print(f"dep-guard probe returned HTTP {e.code}")
-          except Exception as e:
-              print(f"dep-guard probe skipped ({e})")
-
-          # Mark dispatch on target commit so ci-watch.yml won't re-dispatch manual runs
-          gh("POST", f"https://api.github.com/repos/{repo}/statuses/{sha}", {
-              "state": "success",
-              "context": "ci/proxy-dispatch",
-              "description": "Dispatched to cloud CI worker",
-              "target_url": run_url,
-          })
-
-          contexts = ["ci/gate"]
-          if has_dep_guard == "true":
-              contexts.append("ci/dep-guard")
-          if suite in ("all", "linux"):
-              contexts += ["ci/non-ui-crates", "ci/shell-and-backend"]
-          if suite in ("all", "windows"):
-              contexts += ["ci/windows-check"]
-
-          for ctx in contexts:
-              gh("POST", f"https://api.github.com/repos/{repo}/statuses/{sha}", {
-                  "state": "pending",
-                  "context": ctx,
-                  "description": "Running on cloud CI worker...",
-                  "target_url": run_url,
-              })
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"sha={sha}\n")
-              out.write(f"base_sha={base_sha}\n")
-              out.write(f"ref={ref}\n")
-              out.write(f"suite={suite}\n")
-              out.write(f"toolchain={toolchain}\n")
-              out.write(f"linux_runner={linux_runner}\n")
-              out.write(f"repo_hash={repo_hash}\n")
-              out.write(f"has_dep_guard={has_dep_guard}\n")
-              out.write(f"run_url={run_url}\n")
-          print(
-              f"Resolved sha={sha[:8]} base={base_sha[:8] if base_sha else '-'} "
-              f"suite={suite} toolchain={toolchain} repo_hash={repo_hash} dep_guard={has_dep_guard}"
-          )
-          PYEOF
+        run: python3 scripts/resolve_worker.py
 
   gate:
     name: gate
     needs: resolve
+    if: needs.resolve.outputs.gate_enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
-          path: _worker
+          path: worker
+          sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 0
-          submodules: true
-          path: target_repo
+          path: target
       - name: Install pengj-templates-cli
         run: |
-          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
-          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Rust toolchain for rustfmt
-        working-directory: target_repo
-        run: |
-          rustup toolchain install "${{ needs.resolve.outputs.toolchain }}" --profile minimal --component rustfmt
-          rustup override set "${{ needs.resolve.outputs.toolchain }}"
+        if: needs.resolve.outputs.gate_rustfmt == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+          components: rustfmt
       - name: Run gate checks
-        working-directory: target_repo
+        working-directory: target
         env:
-          GATE_BASE: ${{ needs.resolve.outputs.base_sha }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_RUSTFMT: ${{ needs.resolve.outputs.gate_rustfmt }}
         run: |
-          base="${GATE_BASE:-}"
-          if [ -n "$base" ] && git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; then
-            pengj-templates-cli gate check-commits --base "$base"
+          if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            pengj-templates-cli gate check --range "${BASE_SHA}..${HEAD_SHA}"
           else
-            pengj-templates-cli gate check-commits
+            pengj-templates-cli gate check
           fi
-          pengj-templates-cli gate check
-          pengj-templates-cli check-lang --dir .
-          cargo fmt --check
+          if [ "$RUN_RUSTFMT" = "true" ] && [ -f Cargo.toml ]; then
+            cargo fmt --all -- --check
+          fi
       - name: Report commit status
         if: always()
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          case "${{ job.status }}" in
-            success)
-              STATE="success"
-              DESC="All gate checks passed"
-              ;;
-            cancelled)
-              STATE="error"
-              DESC="Gate checks cancelled (superseded by newer run)"
-              ;;
-            *)
-              STATE="failure"
-              DESC="Gate checks failed"
-              ;;
-          esac
-          python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/gate" "$DESC" "${{ needs.resolve.outputs.run_url }}"
+          STATE="failure"
+          DESC="Gate checks failed"
+          if [ "${{ job.status }}" = "success" ]; then
+            STATE="success"
+            DESC="Gate checks passed"
+          fi
+          python3 worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/gate" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   dep-guard:
     name: dep-guard
     needs: resolve
     if: needs.resolve.outputs.has_dep_guard == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
-          path: _worker
+          path: worker
+          sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
-          path: target_repo
+          path: target
       - name: Run dep-guard
-        working-directory: target_repo
-        run: |
-          python3 scripts/dep-guard.py --self-test
-          python3 scripts/dep-guard.py
+        working-directory: target
+        run: python3 ../worker/scripts/run_worker_job.py --dep-guard
       - name: Report commit status
         if: always()
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          case "${{ job.status }}" in
-            success)
-              STATE="success"
-              DESC="Dependency guard passed"
-              ;;
-            cancelled)
-              STATE="error"
-              DESC="Dependency guard cancelled (superseded by newer run)"
-              ;;
-            *)
-              STATE="failure"
-              DESC="Dependency guard failed"
-              ;;
-          esac
-          python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/dep-guard" "$DESC" "${{ needs.resolve.outputs.run_url }}"
+          STATE="failure"
+          DESC="dep-guard failed"
+          if [ "${{ job.status }}" = "success" ]; then
+            STATE="success"
+            DESC="dep-guard passed"
+          fi
+          python3 worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/dep-guard" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
-  non-ui-crates:
-    name: non-ui-crates
+  linux-jobs:
+    name: ${{ matrix.job.name }}
     needs: resolve
-    if: needs.resolve.outputs.suite == 'all' || needs.resolve.outputs.suite == 'linux'
-    runs-on: ${{ needs.resolve.outputs.linux_runner }}
-    timeout-minutes: 30
+    if: needs.resolve.outputs.linux_count != '0'
+    runs-on: ${{ matrix.job.runs_on }}
+    timeout-minutes: ${{ matrix.job.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.resolve.outputs.linux_matrix) }}
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
-          path: _worker
+          path: worker
+          sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
-          submodules: true
-          path: target_repo
-      - name: Install baseline & target apt packages
-        working-directory: target_repo
+          submodules: ${{ needs.resolve.outputs.submodules }}
+          path: target
+      - name: Install apt packages
+        if: matrix.job.apt_packages != ''
         run: |
-          pkgs="lld"
-          if [ -f .github/ci-apt-packages.txt ]; then
-            extra=$(grep -Ev '^[[:space:]]*(#|$)' .github/ci-apt-packages.txt | tr '\n' ' ')
-            pkgs="$pkgs $extra"
-          fi
-          sudo apt-get update && sudo apt-get install -y $pkgs
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.job.apt_packages }}
       - name: Install Rust toolchain
-        working-directory: target_repo
-        run: |
-          rustup toolchain install "${{ needs.resolve.outputs.toolchain }}" --profile minimal --component rustfmt,clippy
-          rustup override set "${{ needs.resolve.outputs.toolchain }}"
-          rustc -vV
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+          components: clippy, rustfmt
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
+        if: matrix.job.nextest == true
+        uses: taiki-e/install-action@cargo-nextest
+      - name: Install pengj-templates-cli (for test partitions)
+        if: matrix.job.partition != ''
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Enable sccache
+        if: matrix.job.sccache == true
+        uses: mozilla-actions/sccache-action@v0.0.9
       - name: Rust cache
+        if: matrix.job.rust_cache == true
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: target_repo
-          shared-key: proxy-core-${{ needs.resolve.outputs.linux_runner }}-${{ needs.resolve.outputs.repo_hash }}
+          workspaces: target
+          shared-key: ${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.id }}
           cache-on-failure: true
-      - name: Run core job from target core.yml
-        working-directory: target_repo
-        run: python3 "$GITHUB_WORKSPACE/_worker/scripts/run_core_job.py" core
+      - name: Extra cache
+        if: matrix.job.extra_cache_path != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.job.extra_cache_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_key }}
+      - name: Run worker job
+        working-directory: target
+        env:
+          RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
+          SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
+        run: python3 ../worker/scripts/run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
       - name: Report commit status
         if: always()
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          case "${{ job.status }}" in
-            success)
-              STATE="success"
-              DESC="Non-UI core crates passed"
-              ;;
-            cancelled)
-              STATE="error"
-              DESC="Non-UI core crates cancelled (superseded by newer run)"
-              ;;
-            *)
-              STATE="failure"
-              DESC="Non-UI core crates check failed"
-              ;;
-          esac
-          python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/non-ui-crates" "$DESC" "${{ needs.resolve.outputs.run_url }}"
+          STATE="failure"
+          DESC="${{ matrix.job.name }} failed"
+          if [ "${{ job.status }}" = "success" ]; then
+            STATE="success"
+            DESC="${{ matrix.job.name }} passed"
+          fi
+          python3 worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/${{ matrix.job.id }}" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
-  shell-and-backend:
-    name: shell-and-backend
+  windows-jobs:
+    name: ${{ matrix.job.name }}
     needs: resolve
-    if: needs.resolve.outputs.suite == 'all' || needs.resolve.outputs.suite == 'linux'
-    runs-on: ${{ needs.resolve.outputs.linux_runner }}
-    timeout-minutes: 30
+    if: needs.resolve.outputs.windows_count != '0'
+    runs-on: ${{ matrix.job.runs_on }}
+    timeout-minutes: ${{ matrix.job.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.resolve.outputs.windows_matrix) }}
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
-          path: _worker
+          path: worker
+          sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
-          submodules: true
-          path: target_repo
-      - name: Install baseline & target apt packages
-        working-directory: target_repo
-        run: |
-          pkgs="lld pkg-config libssl-dev"
-          if [ -f .github/ci-apt-packages.txt ]; then
-            extra=$(grep -Ev '^[[:space:]]*(#|$)' .github/ci-apt-packages.txt | tr '\n' ' ')
-            pkgs="$pkgs $extra"
-          fi
-          sudo apt-get update && sudo apt-get install -y $pkgs
+          submodules: ${{ needs.resolve.outputs.submodules }}
+          path: target
       - name: Install Rust toolchain
-        working-directory: target_repo
-        run: |
-          rustup toolchain install "${{ needs.resolve.outputs.toolchain }}" --profile minimal --component rustfmt,clippy
-          rustup override set "${{ needs.resolve.outputs.toolchain }}"
-          rustc -vV
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+          components: clippy, rustfmt
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
+        if: matrix.job.nextest == true
+        uses: taiki-e/install-action@cargo-nextest
+      - name: Enable sccache
+        if: matrix.job.sccache == true
+        uses: mozilla-actions/sccache-action@v0.0.9
       - name: Rust cache
+        if: matrix.job.rust_cache == true
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: target_repo
-          shared-key: proxy-shell-${{ needs.resolve.outputs.linux_runner }}-${{ needs.resolve.outputs.repo_hash }}
+          workspaces: target
+          shared-key: ${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.id }}
           cache-on-failure: true
-      - name: Cache PostgreSQL runtime
-        uses: actions/cache@v6
+      - name: Extra cache
+        if: matrix.job.extra_cache_path != ''
+        uses: actions/cache@v4
         with:
-          path: target_repo/target/debug/postgres
-          key: proxy-postgres-runtime-18-${{ needs.resolve.outputs.linux_runner }}-${{ needs.resolve.outputs.repo_hash }}
-      - name: Prepare PostgreSQL runtime
-        working-directory: target_repo
-        run: |
-          set -euo pipefail
-          version="18.6.0"
-          runtime_root="target/debug/postgres"
-          if [ -x "$runtime_root/$version/bin/postgres" ] && [ -x "$runtime_root/$version/bin/initdb" ]; then
-            echo "PostgreSQL $version runtime already cached"
-            exit 0
-          fi
-          archive="postgresql-$version-x86_64-unknown-linux-gnu.tar.gz"
-          base="https://github.com/theseus-rs/postgresql-binaries/releases/download/$version"
-          curl -fsSL --retry 3 "$base/$archive" -o "/tmp/$archive" || \
-            curl -fsSL --retry 3 "https://ghfast.top/$base/$archive" -o "/tmp/$archive"
-          expected=$(curl -fsSL --retry 2 "$base/$archive.sha256" | awk '{print $1}' || true)
-          if [ -n "$expected" ]; then
-            actual=$(sha256sum "/tmp/$archive" | awk '{print $1}')
-            [ "$expected" = "$actual" ] || { echo "PostgreSQL archive checksum mismatch"; exit 1; }
-          fi
-          tmp=$(mktemp -d)
-          tar -xzf "/tmp/$archive" -C "$tmp"
-          payload=$(find "$tmp" -type f -path '*/bin/postgres' -print -quit || true)
-          payload="${payload%/bin/postgres}"
-          [ -n "$payload" ] && [ -x "$payload/bin/initdb" ] || { echo "PostgreSQL archive missing core binaries"; exit 1; }
-          mkdir -p "$runtime_root"
-          rm -rf "$runtime_root/$version"
-          mv "$payload" "$runtime_root/$version"
-          rm -rf "$tmp" "/tmp/$archive"
-          echo "PostgreSQL $version runtime installed at $runtime_root/$version"
-      - name: Run shell-and-backend job from target core.yml
-        working-directory: target_repo
-        run: python3 "$GITHUB_WORKSPACE/_worker/scripts/run_core_job.py" shell-and-backend
-      - name: Report commit status
-        if: always()
+          path: ${{ matrix.job.extra_cache_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_key }}
+      - name: Run worker job
+        working-directory: target
+        shell: pwsh
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
-        run: |
-          case "${{ job.status }}" in
-            success)
-              STATE="success"
-              DESC="Shell & backend passed"
-              ;;
-            cancelled)
-              STATE="error"
-              DESC="Shell & backend cancelled (superseded by newer run)"
-              ;;
-            *)
-              STATE="failure"
-              DESC="Shell & backend check failed"
-              ;;
-          esac
-          python3 _worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/shell-and-backend" "$DESC" "${{ needs.resolve.outputs.run_url }}"
-
-  windows-check:
-    name: windows-check
-    needs: resolve
-    if: needs.resolve.outputs.suite == 'all' || needs.resolve.outputs.suite == 'windows'
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout worker scripts
-        uses: actions/checkout@v7
-        with:
-          path: _worker
-      - name: Checkout target repo
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ secrets.TARGET_REPO }}
-          token: ${{ secrets.TARGET_TOKEN }}
-          ref: ${{ needs.resolve.outputs.sha }}
-          submodules: true
-          path: target_repo
-      - name: Install Rust toolchain
-        shell: pwsh
-        working-directory: target_repo
-        run: |
-          rustup toolchain install "${{ needs.resolve.outputs.toolchain }}" --profile minimal --component rustfmt,clippy
-          rustup override set "${{ needs.resolve.outputs.toolchain }}"
-          rustc -vV
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: target_repo
-          shared-key: proxy-windows-${{ needs.resolve.outputs.repo_hash }}
-          cache-on-failure: true
-      - name: Cache PostgreSQL runtime
-        uses: actions/cache@v6
-        with:
-          path: target_repo/target/debug/postgres
-          key: proxy-postgres-runtime-18-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}
-      - name: Run windows-check job from target core.yml
-        shell: pwsh
-        working-directory: target_repo
-        run: python "$env:GITHUB_WORKSPACE\_worker\scripts\run_core_job.py" windows-check
+          RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
+          SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
+        run: python ..\worker\scripts\run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
       - name: Report commit status
         if: always()
         shell: pwsh
@@ -502,14 +315,6 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
-          if ("${{ job.status }}" -eq "success") {
-            $state = "success"
-            $desc = "Windows workspace check passed"
-          } elseif ("${{ job.status }}" -eq "cancelled") {
-            $state = "error"
-            $desc = "Windows workspace check cancelled (superseded)"
-          } else {
-            $state = "failure"
-            $desc = "Windows workspace check failed"
-          }
-          python "$env:GITHUB_WORKSPACE\_worker\scripts\report_status.py" "${{ needs.resolve.outputs.sha }}" $state "ci/windows-check" $desc "${{ needs.resolve.outputs.run_url }}"
+          $state = if ("${{ job.status }}" -eq "success") { "success" } else { "failure" }
+          $desc = if ($state -eq "success") { "${{ matrix.job.name }} passed" } else { "${{ matrix.job.name }} failed" }
+          python worker\scripts\report_status.py "${{ needs.resolve.outputs.sha }}" $state "ci/${{ matrix.job.id }}" $desc "${{ needs.resolve.outputs.run_url }}"
