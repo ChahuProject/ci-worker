@@ -60,16 +60,18 @@ jobs:
               })
 
           try:
-              _, main_commit = gh("GET", f"https://api.github.com/repos/{target_repo}/commits/main")
+              _, repo_info = gh("GET", f"https://api.github.com/repos/{target_repo}")
+              default_branch = (repo_info.get("default_branch") or "main").strip()
+              _, main_commit = gh("GET", f"https://api.github.com/repos/{target_repo}/commits/{default_branch}")
               parents = main_commit.get("parents") or []
               candidates.append({
                   "sha": main_commit["sha"],
                   "base_sha": parents[0]["sha"] if parents else "",
-                  "ref": "main",
+                  "ref": default_branch,
                   "pr_number": "",
               })
           except urllib.error.HTTPError as e:
-              print(f"Could not inspect main branch: {e.code}")
+              print(f"Could not inspect default branch: {e.code}")
 
           seen_shas = set()
           dispatched = 0

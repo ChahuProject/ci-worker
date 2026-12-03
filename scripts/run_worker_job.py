@@ -57,7 +57,11 @@ def main():
             run_cmd(str(cmd), env)
 
     if partition:
-        run_cmd(f"pengj-templates-cli test-part run {partition}", env)
+        with_doc = " --with-doc" if bool(job.get("with_doc", False)) else ""
+        run_cmd(
+            f"pengj-templates-cli test-part run --dir . --partition {partition} --profile ci{with_doc}",
+            env,
+        )
         return
 
     for cmd in job.get("commands") or []:

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       sha:
-        description: 'Target commit SHA (leave empty for main HEAD)'
+        description: 'Target commit SHA (leave empty for default branch HEAD)'
         required: false
         default: ''
       base_sha:
@@ -12,33 +12,29 @@ on:
         required: false
         default: ''
       ref:
-        description: 'Branch or ref label (for concurrency grouping)'
+        description: 'Branch or ref label (leave empty for target repo default branch)'
         required: false
-        default: 'main'
+        default: ''
       pr_number:
         description: 'Pull request number (optional)'
         required: false
         default: ''
       suite:
-        description: 'Job suite to run'
+        description: 'Job suite to run (all, fast, linux, windows, or custom suite)'
         required: false
         default: 'all'
-        type: choice
-        options:
-          - all
-          - fast
-          - linux
-          - windows
+        type: string
   repository_dispatch:
     types: [run-ci]
 
 concurrency:
-  group: ci-run-${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+  group: ci-run-${{ inputs.ref || github.event.client_payload.ref || 'default' }}
   cancel-in-progress: true
 
 env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
@@ -51,6 +47,7 @@ jobs:
       sha: ${{ steps.meta.outputs.sha }}
       base_sha: ${{ steps.meta.outputs.base_sha }}
       ref: ${{ steps.meta.outputs.ref }}
+      default_branch: ${{ steps.meta.outputs.default_branch }}
       suite: ${{ steps.meta.outputs.suite }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
       submodules: ${{ steps.meta.outputs.submodules }}
@@ -75,7 +72,7 @@ jobs:
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
           IN_SHA: ${{ inputs.sha || github.event.client_payload.sha || '' }}
           IN_BASE_SHA: ${{ inputs.base_sha || github.event.client_payload.base_sha || '' }}
-          IN_REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+          IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
           IN_SUITE: ${{ inputs.suite || github.event.client_payload.suite || 'all' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_worker.py
@@ -102,7 +99,8 @@ jobs:
           path: target
       - name: Install pengj-templates-cli
         run: |
-          curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
+          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
+          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Rust toolchain for rustfmt
         if: needs.resolve.outputs.gate_rustfmt == 'true'
@@ -201,8 +199,8 @@ jobs:
       - name: Install apt packages
         if: matrix.job.apt_packages != ''
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.job.apt_packages }}
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
+          sudo apt-get install -y -o Acquire::Retries=3 ${{ matrix.job.apt_packages }}
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -214,17 +212,19 @@ jobs:
       - name: Install pengj-templates-cli (for test partitions)
         if: matrix.job.partition != ''
         run: |
-          curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
+          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
+          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Enable sccache
         if: matrix.job.sccache == true
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Rust cache
         if: matrix.job.rust_cache == true
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target
-          shared-key: ${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.id }}
+          shared-key: ${{ matrix.job.cache_shared_key }}
+          save-if: ${{ matrix.job.save_cache }}
           cache-on-failure: true
       - name: Extra cache
         if: matrix.job.extra_cache_path != ''
@@ -238,6 +238,9 @@ jobs:
           RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
         run: python3 ../worker/scripts/run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
+      - name: Show sccache stats
+        if: always() && matrix.job.sccache == true
+        run: sccache --show-stats || true
       - name: Report commit status
         if: always()
         env:
@@ -284,15 +287,23 @@ jobs:
       - name: Install cargo-nextest
         if: matrix.job.nextest == true
         uses: taiki-e/install-action@cargo-nextest
+      - name: Install pengj-templates-cli (for test partitions)
+        if: matrix.job.partition != ''
+        shell: pwsh
+        run: |
+          irm https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.ps1 | iex
+          $binDir = Join-Path $env:LOCALAPPDATA "pengj-templates\bin"
+          if (Test-Path $binDir) { Add-Content -Path $env:GITHUB_PATH -Value $binDir }
       - name: Enable sccache
         if: matrix.job.sccache == true
-        uses: mozilla-actions/sccache-action@v0.0.9
+        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Rust cache
         if: matrix.job.rust_cache == true
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target
-          shared-key: ${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.id }}
+          shared-key: ${{ matrix.job.cache_shared_key }}
+          save-if: ${{ matrix.job.save_cache }}
           cache-on-failure: true
       - name: Extra cache
         if: matrix.job.extra_cache_path != ''
@@ -307,6 +318,11 @@ jobs:
           RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
         run: python ..\worker\scripts\run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
+      - name: Show sccache stats
+        if: always() && matrix.job.sccache == true
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
       - name: Report commit status
         if: always()
         shell: pwsh
