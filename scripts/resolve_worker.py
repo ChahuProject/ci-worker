@@ -157,45 +157,84 @@ def resolve_save_cache(ref: str, default_branch: str, save_cache_branches: list[
     return normalized_ref in [str(b).strip().removeprefix("refs/heads/") for b in allowed]
 
 
-def main():
-    repo = os.environ["TARGET_REPO"].strip()
-    token = os.environ["TARGET_TOKEN"].strip()
-    sha = os.environ.get("IN_SHA", "").strip()
-    base_sha = os.environ.get("IN_BASE_SHA", "").strip()
-    in_ref = os.environ.get("IN_REF", "").strip()
-    suite = os.environ.get("IN_SUITE", "").strip() or "all"
-    run_url = os.environ["RUN_URL"].strip()
-    repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:8]
+def parse_optional_bool(raw: str | bool | None) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val in ("true", "1", "yes", "on"):
+        return True
+    if val in ("false", "0", "no", "off"):
+        return False
+    return None
 
-    detected_default_branch = fetch_default_branch(token, repo)
-    ref = in_ref or detected_default_branch
 
-    if not sha:
-        c = gh(token, "GET", f"https://api.github.com/repos/{repo}/commits/{ref}")
-        sha = c["sha"]
-        if not base_sha and c.get("parents"):
-            base_sha = c["parents"][0]["sha"]
+def parse_job_selectors(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    selectors: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        item = part.strip().removeprefix("ci/")
+        if item and item not in seen:
+            seen.add(item)
+            selectors.append(item)
+    return selectors
 
-    manifest_raw = fetch_repo_text(token, repo, ".pengj-templates/ci-worker.toml", sha)
-    if not manifest_raw:
-        print(
-            f"Error: {repo}@{sha[:8]} does not contain .pengj-templates/ci-worker.toml",
-            file=sys.stderr,
-        )
-        post_status(
-            token,
-            repo,
-            sha,
-            "failure",
-            "ci/resolve",
-            "Missing .pengj-templates/ci-worker.toml in target repo",
-            run_url,
-        )
-        sys.exit(1)
 
-    cfg = tomllib.loads(manifest_raw)
-    default_branch = (cfg.get("default_branch") or "").strip() or detected_default_branch
-    toolchain = detect_toolchain(token, repo, sha, cfg)
+def is_adhoc_mode(job_selectors: list[str], test_filter: str) -> bool:
+    return bool(job_selectors) or bool((test_filter or "").strip())
+
+
+def resolve_skip_gate(raw_skip_gate: str | bool | None, adhoc: bool) -> bool:
+    explicit = parse_optional_bool(raw_skip_gate)
+    if explicit is not None:
+        return explicit
+    return adhoc
+
+
+def resolve_report_status(raw_report_status: str | bool | None, adhoc: bool) -> bool:
+    explicit = parse_optional_bool(raw_report_status)
+    if explicit is not None:
+        return explicit
+    return not adhoc
+
+
+def entry_matches_selectors(entry: dict, selectors: list[str]) -> bool:
+    if not selectors:
+        return True
+    candidates = {entry["id"], entry["source_job_id"]}
+    if entry.get("partition"):
+        candidates.add(entry["partition"])
+    return any(sel in candidates for sel in selectors)
+
+
+def resolve_plan(
+    cfg: dict,
+    *,
+    repo_hash: str,
+    ref: str,
+    default_branch: str,
+    suite: str = "all",
+    jobs_raw: str = "",
+    test_filter: str = "",
+    skip_gate_raw: str | bool | None = "",
+    report_status_raw: str | bool | None = "",
+    changed_files: list[str] | None = None,
+    has_base_sha: bool = True,
+    partitions_loader=None,
+) -> dict:
+    """Resolve manifest configuration and dispatch inputs into an execution plan."""
+    suite = (suite or "").strip() or "all"
+    test_filter = (test_filter or "").strip()
+    job_selectors = parse_job_selectors(jobs_raw)
+    adhoc = is_adhoc_mode(job_selectors, test_filter)
+    skip_gate = resolve_skip_gate(skip_gate_raw, adhoc)
+    report_status = resolve_report_status(report_status_raw, adhoc)
+
     submodules_mode = (cfg.get("submodules") or "none").strip().lower()
     submodules_checkout = {
         "none": "false",
@@ -204,10 +243,10 @@ def main():
     }.get(submodules_mode, "false")
 
     gate_cfg = cfg.get("gate") or {}
-    gate_enabled = bool(gate_cfg.get("enabled", True))
+    gate_enabled = bool(gate_cfg.get("enabled", True)) and not skip_gate
     gate_rustfmt = bool(gate_cfg.get("rustfmt", True))
     dep_guard_cmd = (cfg.get("dep_guard") or "").strip()
-    has_dep_guard = bool(dep_guard_cmd)
+    has_dep_guard = bool(dep_guard_cmd) and not skip_gate
 
     save_cache_branches = cfg.get("save_cache_branches")
     full_run_paths = cfg.get("full_run_paths")
@@ -216,10 +255,8 @@ def main():
 
     normalized_ref = ref.removeprefix("refs/heads/")
     is_default_branch = normalized_ref == default_branch
-    changed_files = None
-    force_full = is_default_branch or not base_sha
+    force_full = is_default_branch or not has_base_sha or bool(job_selectors)
     if not force_full:
-        changed_files = fetch_changed_files(token, repo, base_sha, sha)
         if changed_files is None or any_path_matches(changed_files, full_run_paths):
             force_full = True
 
@@ -238,7 +275,10 @@ def main():
         job_id = str(job["id"]).strip()
         runs_on = str(job["runs_on"]).strip()
         job_suites = job.get("suite") or default_suites_for_runner(runs_on)
-        if suite not in job_suites:
+        if not job_selectors:
+            if suite not in job_suites:
+                continue
+        elif suite != "all" and suite not in job_suites:
             continue
 
         is_windows = runs_on.lower().startswith("windows")
@@ -277,11 +317,8 @@ def main():
         entries = []
         if job.get("use_test_partitions", False):
             if partitions_doc is None:
-                part_raw = fetch_repo_text(
-                    token, repo, ".pengj-templates/test-partitions.toml", sha
-                )
-                partitions_doc = tomllib.loads(part_raw) if part_raw else {}
-            parts = partitions_doc.get("partition") or [{"name": "default"}]
+                partitions_doc = partitions_loader() if partitions_loader is not None else {}
+            parts = (partitions_doc or {}).get("partition") or [{"name": "default"}]
             for p in parts:
                 p_name = str(p["name"]).strip()
                 e = dict(base_entry)
@@ -296,7 +333,11 @@ def main():
             base_entry["source_job_id"] = job_id
             entries.append(base_entry)
 
-        if should_skip_job_for_paths(job_paths, changed_files, force_full):
+        if job_selectors:
+            entries = [e for e in entries if entry_matches_selectors(e, job_selectors)]
+            if not entries:
+                continue
+        elif should_skip_job_for_paths(job_paths, changed_files, force_full):
             for e in entries:
                 skipped_contexts.append(f"ci/{e['id']}")
             continue
@@ -308,32 +349,133 @@ def main():
             else:
                 linux_jobs.append(e)
 
-    post_status(
-        token,
-        repo,
-        sha,
-        "success",
-        "ci/proxy-dispatch",
-        f"Dispatched ({suite})",
-        run_url,
+    return {
+        "suite": suite,
+        "submodules": submodules_checkout,
+        "gate_enabled": gate_enabled,
+        "gate_rustfmt": gate_rustfmt,
+        "has_dep_guard": has_dep_guard,
+        "force_full": force_full,
+        "is_adhoc": adhoc,
+        "skip_gate": skip_gate,
+        "report_status": report_status,
+        "test_filter": test_filter,
+        "job_selectors": job_selectors,
+        "linux_jobs": linux_jobs,
+        "windows_jobs": windows_jobs,
+        "pending_contexts": pending_contexts if report_status else [],
+        "skipped_contexts": skipped_contexts if report_status else [],
+    }
+
+
+def main():
+    repo = os.environ["TARGET_REPO"].strip()
+    token = os.environ["TARGET_TOKEN"].strip()
+    sha = os.environ.get("IN_SHA", "").strip()
+    base_sha = os.environ.get("IN_BASE_SHA", "").strip()
+    in_ref = os.environ.get("IN_REF", "").strip()
+    suite = os.environ.get("IN_SUITE", "").strip() or "all"
+    jobs_raw = os.environ.get("IN_JOBS", "").strip()
+    test_filter = os.environ.get("IN_TEST_FILTER", "").strip()
+    skip_gate_raw = os.environ.get("IN_SKIP_GATE", "").strip()
+    report_status_raw = os.environ.get("IN_REPORT_STATUS", "").strip()
+    run_url = os.environ["RUN_URL"].strip()
+    repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:8]
+
+    job_selectors = parse_job_selectors(jobs_raw)
+    adhoc = is_adhoc_mode(job_selectors, test_filter)
+    prelim_report_status = resolve_report_status(report_status_raw, adhoc)
+
+    detected_default_branch = fetch_default_branch(token, repo)
+    ref = in_ref or detected_default_branch
+
+    if not sha:
+        c = gh(token, "GET", f"https://api.github.com/repos/{repo}/commits/{ref}")
+        sha = c["sha"]
+        if not base_sha and c.get("parents"):
+            base_sha = c["parents"][0]["sha"]
+
+    manifest_raw = fetch_repo_text(token, repo, ".pengj-templates/ci-worker.toml", sha)
+    if not manifest_raw:
+        print(
+            f"Error: {repo}@{sha[:8]} does not contain .pengj-templates/ci-worker.toml",
+            file=sys.stderr,
+        )
+        if prelim_report_status:
+            post_status(
+                token,
+                repo,
+                sha,
+                "failure",
+                "ci/resolve",
+                "Missing .pengj-templates/ci-worker.toml in target repo",
+                run_url,
+            )
+        sys.exit(1)
+
+    cfg = tomllib.loads(manifest_raw)
+    default_branch = (cfg.get("default_branch") or "").strip() or detected_default_branch
+    toolchain = detect_toolchain(token, repo, sha, cfg)
+
+    normalized_ref = ref.removeprefix("refs/heads/")
+    need_diff = not job_selectors and normalized_ref != default_branch and bool(base_sha)
+    changed_files = fetch_changed_files(token, repo, base_sha, sha) if need_diff else None
+
+    def load_partitions():
+        part_raw = fetch_repo_text(token, repo, ".pengj-templates/test-partitions.toml", sha)
+        return tomllib.loads(part_raw) if part_raw else {}
+
+    plan = resolve_plan(
+        cfg,
+        repo_hash=repo_hash,
+        ref=ref,
+        default_branch=default_branch,
+        suite=suite,
+        jobs_raw=jobs_raw,
+        test_filter=test_filter,
+        skip_gate_raw=skip_gate_raw,
+        report_status_raw=report_status_raw,
+        changed_files=changed_files,
+        has_base_sha=bool(base_sha),
+        partitions_loader=load_partitions,
     )
-    for ctx in pending_contexts:
-        post_status(token, repo, sha, "pending", ctx, "Queued in cloud CI worker", run_url)
-    for ctx in skipped_contexts:
-        post_status(token, repo, sha, "success", ctx, "Skipped (no matching path changes)", run_url)
+
+    if plan["report_status"]:
+        post_status(
+            token,
+            repo,
+            sha,
+            "success",
+            "ci/proxy-dispatch",
+            f"Dispatched ({plan['suite']})",
+            run_url,
+        )
+        for ctx in plan["pending_contexts"]:
+            post_status(token, repo, sha, "pending", ctx, "Queued in cloud CI worker", run_url)
+        for ctx in plan["skipped_contexts"]:
+            post_status(token, repo, sha, "success", ctx, "Skipped (no matching path changes)", run_url)
+
+    linux_jobs = plan["linux_jobs"]
+    windows_jobs = plan["windows_jobs"]
+
+    if job_selectors and not linux_jobs and not windows_jobs:
+        print(f"Warn: jobs filter {job_selectors} matched 0 jobs.", file=sys.stderr)
 
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"sha={sha}\n")
         out.write(f"base_sha={base_sha}\n")
         out.write(f"ref={ref}\n")
         out.write(f"default_branch={default_branch}\n")
-        out.write(f"suite={suite}\n")
+        out.write(f"suite={plan['suite']}\n")
         out.write(f"toolchain={toolchain}\n")
-        out.write(f"submodules={submodules_checkout}\n")
+        out.write(f"submodules={plan['submodules']}\n")
         out.write(f"repo_hash={repo_hash}\n")
-        out.write(f"gate_enabled={'true' if gate_enabled else 'false'}\n")
-        out.write(f"gate_rustfmt={'true' if gate_rustfmt else 'false'}\n")
-        out.write(f"has_dep_guard={'true' if has_dep_guard else 'false'}\n")
+        out.write(f"gate_enabled={'true' if plan['gate_enabled'] else 'false'}\n")
+        out.write(f"gate_rustfmt={'true' if plan['gate_rustfmt'] else 'false'}\n")
+        out.write(f"has_dep_guard={'true' if plan['has_dep_guard'] else 'false'}\n")
+        out.write(f"report_status={'true' if plan['report_status'] else 'false'}\n")
+        out.write(f"is_adhoc={'true' if plan['is_adhoc'] else 'false'}\n")
+        out.write(f"test_filter={plan['test_filter']}\n")
         out.write(f"linux_count={len(linux_jobs)}\n")
         out.write(f"windows_count={len(windows_jobs)}\n")
         out.write(f"linux_matrix={json.dumps(linux_jobs, separators=(',', ':'))}\n")
@@ -342,9 +484,12 @@ def main():
 
     print(
         f"Resolved {repo}@{sha[:8]} ref={ref} default_branch={default_branch} "
-        f"suite={suite} toolchain={toolchain} submodules={submodules_checkout} "
-        f"force_full={force_full} linux={len(linux_jobs)} windows={len(windows_jobs)} "
-        f"skipped={len(skipped_contexts)}"
+        f"suite={plan['suite']} toolchain={toolchain} submodules={plan['submodules']} "
+        f"adhoc={plan['is_adhoc']} report_status={plan['report_status']} "
+        f"skip_gate={plan['skip_gate']} jobs={job_selectors or '-'} "
+        f"test_filter={plan['test_filter'] or '-'} force_full={plan['force_full']} "
+        f"linux={len(linux_jobs)} windows={len(windows_jobs)} "
+        f"skipped={len(plan['skipped_contexts'])}"
     )
 
 

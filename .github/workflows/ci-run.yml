@@ -24,12 +24,32 @@ on:
         required: false
         default: 'all'
         type: string
+      jobs:
+        description: 'Comma-separated job IDs or partition names to run (optional; empty = normal suite/paths)'
+        required: false
+        default: ''
+        type: string
+      test_filter:
+        description: 'Test filter expression for nextest -E / cargo test (optional; skips non-test commands)'
+        required: false
+        default: ''
+        type: string
+      skip_gate:
+        description: 'Skip gate and dep-guard (true/false; defaults to true when jobs or test_filter is set)'
+        required: false
+        default: ''
+        type: string
+      report_status:
+        description: 'Report GitHub Commit Statuses (true/false; defaults to false when jobs or test_filter is set)'
+        required: false
+        default: ''
+        type: string
   repository_dispatch:
     types: [run-ci]
 
 concurrency:
-  group: ci-run-${{ inputs.ref || github.event.client_payload.ref || 'default' }}
-  cancel-in-progress: true
+  group: ${{ (inputs.jobs || inputs.test_filter || github.event.client_payload.jobs || github.event.client_payload.test_filter) && format('ci-adhoc-{0}', github.run_id) || format('ci-run-{0}', inputs.ref || github.event.client_payload.ref || 'default') }}
+  cancel-in-progress: ${{ !(inputs.jobs || inputs.test_filter || github.event.client_payload.jobs || github.event.client_payload.test_filter) }}
 
 env:
   CARGO_INCREMENTAL: 0
@@ -55,6 +75,9 @@ jobs:
       gate_enabled: ${{ steps.meta.outputs.gate_enabled }}
       gate_rustfmt: ${{ steps.meta.outputs.gate_rustfmt }}
       has_dep_guard: ${{ steps.meta.outputs.has_dep_guard }}
+      report_status: ${{ steps.meta.outputs.report_status }}
+      is_adhoc: ${{ steps.meta.outputs.is_adhoc }}
+      test_filter: ${{ steps.meta.outputs.test_filter }}
       linux_count: ${{ steps.meta.outputs.linux_count }}
       windows_count: ${{ steps.meta.outputs.windows_count }}
       linux_matrix: ${{ steps.meta.outputs.linux_matrix }}
@@ -62,7 +85,7 @@ jobs:
       run_url: ${{ steps.meta.outputs.run_url }}
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           sparse-checkout: scripts
       - name: Resolve worker manifest & post pending statuses
@@ -74,6 +97,10 @@ jobs:
           IN_BASE_SHA: ${{ inputs.base_sha || github.event.client_payload.base_sha || '' }}
           IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
           IN_SUITE: ${{ inputs.suite || github.event.client_payload.suite || 'all' }}
+          IN_JOBS: ${{ inputs.jobs || github.event.client_payload.jobs || '' }}
+          IN_TEST_FILTER: ${{ inputs.test_filter || github.event.client_payload.test_filter || '' }}
+          IN_SKIP_GATE: ${{ inputs.skip_gate != '' && inputs.skip_gate || format('{0}', github.event.client_payload.skip_gate) }}
+          IN_REPORT_STATUS: ${{ inputs.report_status != '' && inputs.report_status || format('{0}', github.event.client_payload.report_status) }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_worker.py
 
@@ -85,12 +112,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: worker
           sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
@@ -104,7 +131,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install Rust toolchain for rustfmt
         if: needs.resolve.outputs.gate_rustfmt == 'true'
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ needs.resolve.outputs.toolchain }}
           components: rustfmt
@@ -124,7 +151,7 @@ jobs:
             cargo fmt --check
           fi
       - name: Report commit status
-        if: always()
+        if: always() && needs.resolve.outputs.report_status == 'true'
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
@@ -145,12 +172,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: worker
           sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
@@ -160,7 +187,7 @@ jobs:
         working-directory: target
         run: python3 ../worker/scripts/run_worker_job.py --dep-guard
       - name: Report commit status
-        if: always()
+        if: always() && needs.resolve.outputs.report_status == 'true'
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
@@ -174,7 +201,7 @@ jobs:
           python3 worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/dep-guard" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   linux-jobs:
-    name: ${{ matrix.job.name }}
+    name: ${{ matrix.job.name || 'linux-jobs (skipped)' }}
     needs: resolve
     if: needs.resolve.outputs.linux_count != '0'
     runs-on: ${{ matrix.job.runs_on }}
@@ -185,12 +212,12 @@ jobs:
         job: ${{ fromJSON(needs.resolve.outputs.linux_matrix) }}
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: worker
           sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
@@ -201,15 +228,17 @@ jobs:
         if: matrix.job.apt_packages != ''
         run: |
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
-          sudo apt-get install -y -o Acquire::Retries=3 ${{ matrix.job.apt_packages }}
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ${{ matrix.job.apt_packages }}
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ needs.resolve.outputs.toolchain }}
           components: clippy, rustfmt
       - name: Install cargo-nextest
         if: matrix.job.nextest == true
-        uses: taiki-e/install-action@cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Install pengj-templates-cli (for test partitions)
         if: matrix.job.partition != ''
         run: |
@@ -229,7 +258,7 @@ jobs:
           cache-on-failure: true
       - name: Extra cache
         if: matrix.job.extra_cache_path != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ matrix.job.extra_cache_path }}
           key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_key }}
@@ -239,12 +268,13 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
+          TEST_FILTER: ${{ needs.resolve.outputs.test_filter }}
         run: python3 ../worker/scripts/run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
       - name: Show sccache stats
         if: always() && matrix.job.sccache == true
         run: sccache --show-stats || true
       - name: Report commit status
-        if: always()
+        if: always() && needs.resolve.outputs.report_status == 'true'
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
@@ -258,7 +288,7 @@ jobs:
           python3 worker/scripts/report_status.py "${{ needs.resolve.outputs.sha }}" "$STATE" "ci/${{ matrix.job.id }}" "$DESC" "${{ needs.resolve.outputs.run_url }}"
 
   windows-jobs:
-    name: ${{ matrix.job.name }}
+    name: ${{ matrix.job.name || 'windows-jobs (skipped)' }}
     needs: resolve
     if: needs.resolve.outputs.windows_count != '0'
     runs-on: ${{ matrix.job.runs_on }}
@@ -269,12 +299,12 @@ jobs:
         job: ${{ fromJSON(needs.resolve.outputs.windows_matrix) }}
     steps:
       - name: Checkout worker scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: worker
           sparse-checkout: scripts
       - name: Checkout target repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
           token: ${{ secrets.TARGET_TOKEN }}
@@ -282,18 +312,24 @@ jobs:
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ needs.resolve.outputs.toolchain }}
           components: clippy, rustfmt
       - name: Install cargo-nextest
         if: matrix.job.nextest == true
-        uses: taiki-e/install-action@cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Install pengj-templates-cli (for test partitions)
         if: matrix.job.partition != ''
         shell: pwsh
         run: |
-          irm https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.ps1 | iex
+          try {
+            irm https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.ps1 | iex
+          } catch {
+            irm https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.ps1 | iex
+          }
           $binDir = Join-Path $env:LOCALAPPDATA "pengj-templates\bin"
           if (Test-Path $binDir) { Add-Content -Path $env:GITHUB_PATH -Value $binDir }
       - name: Enable sccache
@@ -309,7 +345,7 @@ jobs:
           cache-on-failure: true
       - name: Extra cache
         if: matrix.job.extra_cache_path != ''
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ matrix.job.extra_cache_path }}
           key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_key }}
@@ -320,6 +356,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
+          TEST_FILTER: ${{ needs.resolve.outputs.test_filter }}
         run: python ..\worker\scripts\run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
       - name: Show sccache stats
         if: always() && matrix.job.sccache == true
@@ -327,7 +364,7 @@ jobs:
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
       - name: Report commit status
-        if: always()
+        if: always() && needs.resolve.outputs.report_status == 'true'
         shell: pwsh
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}

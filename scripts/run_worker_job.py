@@ -1,9 +1,82 @@
 #!/usr/bin/env python3
 """Execute a declared job (or dep_guard) from `.pengj-templates/ci-worker.toml`."""
 import os
+import re
 import subprocess
 import sys
 import tomllib
+
+_NEXTEST_RUN_RE = re.compile(r"(^|[;&|]\s*|\s)cargo\s+nextest\s+run(\s|$)")
+_CARGO_TEST_RE = re.compile(r"(^|[;&|]\s*|\s)cargo\s+test(\s|$)")
+_TEST_PART_RUN_RE = re.compile(r"(^|[;&|]\s*|\s)pengj-templates-cli\s+test-part\s+run(\s|$)")
+
+
+def quote_filter_arg(expr: str) -> str:
+    """Quote filter expression safely for both POSIX sh and Windows cmd/pwsh."""
+    escaped = expr.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _insert_before_double_dash(cmd: str, insertion: str) -> str:
+    m = re.search(r"\s--\s", cmd)
+    if m:
+        return f"{cmd[:m.start()]} {insertion}{cmd[m.start():]}"
+    if cmd.endswith(" --"):
+        return f"{cmd[:-3]} {insertion} --"
+    return f"{cmd} {insertion}"
+
+
+def build_partition_command(partition: str, with_doc: bool, test_filter: str = "") -> str:
+    """Build `pengj-templates-cli test-part run` command, injecting nextest -E when filtered."""
+    tf = (test_filter or "").strip()
+    if tf:
+        return (
+            f"pengj-templates-cli test-part run --dir . --partition {partition} "
+            f"--profile ci -- -E {quote_filter_arg(tf)}"
+        )
+    doc_flag = " --with-doc" if with_doc else ""
+    return f"pengj-templates-cli test-part run --dir . --partition {partition} --profile ci{doc_flag}"
+
+
+def transform_command_for_test_filter(cmd: str, test_filter: str) -> str | None:
+    """Return filtered test command, or None if cmd is a non-test command that should be skipped."""
+    raw = cmd.strip()
+    tf = (test_filter or "").strip()
+    if not raw:
+        return None
+    if not tf:
+        return raw
+
+    quoted = quote_filter_arg(tf)
+
+    if _NEXTEST_RUN_RE.search(raw):
+        return _insert_before_double_dash(raw, f"-E {quoted}")
+
+    if _TEST_PART_RUN_RE.search(raw):
+        cleaned = re.sub(r"\s+--with-doc(\s|$)", r"\1", raw).strip()
+        if re.search(r"\s--(\s|$)", cleaned):
+            return f"{cleaned} -E {quoted}"
+        return f"{cleaned} -- -E {quoted}"
+
+    if _CARGO_TEST_RE.search(raw):
+        if re.search(r"(^|\s)--no-run(\s|$)", raw):
+            return None
+        return _insert_before_double_dash(raw, quoted)
+
+    return None
+
+
+def select_commands_for_job(commands: list[str], test_filter: str = "") -> list[str]:
+    """Filter and transform a job's command list according to test_filter."""
+    selected: list[str] = []
+    for cmd in commands or []:
+        text = str(cmd).strip()
+        if not text:
+            continue
+        transformed = transform_command_for_test_filter(text, test_filter)
+        if transformed is not None:
+            selected.append(transformed)
+    return selected
 
 
 def load_github_env_updates(env: dict[str, str], env_offset: int, path_offset: int) -> tuple[int, int]:
@@ -79,6 +152,7 @@ def main():
 
     job_id = sys.argv[1]
     partition = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2].strip() else ""
+    test_filter = env.get("TEST_FILTER", "").strip()
 
     job = None
     for j in cfg.get("job") or []:
@@ -104,16 +178,35 @@ def main():
             env_offset, path_offset = load_github_env_updates(env, env_offset, path_offset)
 
     if partition:
-        with_doc = " --with-doc" if bool(job.get("with_doc", False)) else ""
-        run_cmd(
-            f"pengj-templates-cli test-part run --dir . --partition {partition} --profile ci{with_doc}",
-            env,
+        cmd = build_partition_command(
+            partition,
+            with_doc=bool(job.get("with_doc", False)),
+            test_filter=test_filter,
         )
+        run_cmd(cmd, env)
         return
 
-    for cmd in job.get("commands") or []:
-        if str(cmd).strip():
-            run_cmd(str(cmd), env)
+    raw_commands = [str(c) for c in (job.get("commands") or []) if str(c).strip()]
+    if test_filter:
+        selected = select_commands_for_job(raw_commands, test_filter=test_filter)
+        skipped_count = len(raw_commands) - len(selected)
+        if skipped_count:
+            print(
+                f"==> test_filter active ({test_filter!r}): skipped {skipped_count} non-test command(s).",
+                flush=True,
+            )
+        if not selected:
+            print(
+                f"==> test_filter active ({test_filter!r}): no test commands found in job '{job_id}'; nothing to run.",
+                flush=True,
+            )
+            return
+        for cmd in selected:
+            run_cmd(cmd, env)
+        return
+
+    for cmd in raw_commands:
+        run_cmd(cmd, env)
 
 
 if __name__ == "__main__":

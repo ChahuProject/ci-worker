@@ -41,6 +41,40 @@ gh workflow run ci-run.yml \
   -f suite="all"
 ```
 
+## Targeted Rerun & Ad-hoc Test Filtering
+
+Both `workflow_dispatch` inputs and `repository_dispatch` `client_payload` accept optional parameters for fast, isolated debugging without disrupting normal branch CI:
+
+| Parameter | Description | Default |
+| :--- | :--- | :--- |
+| `jobs` | Comma-separated `job.id` or partition names (e.g. `shell-and-backend` or `linux-test-core,win-d3d`). When empty, normal `suite`/`paths` rules apply. | `""` |
+| `test_filter` | Filter expression injected into `cargo nextest run -E "<expr>"` (or `cargo test "<expr>"`). Non-test commands (`clippy`, `bench`, `smoke`, `fmt`, `--no-run`) are automatically skipped. | `""` |
+| `skip_gate` | Skip `gate` and `dep-guard` (`true` / `false`). | `true` when `jobs` or `test_filter` is set, otherwise `false` |
+| `report_status` | Post GitHub Commit Statuses back to `TARGET_REPO` (`true` / `false`). | `false` when `jobs` or `test_filter` is set (ad-hoc mode), otherwise `true` |
+
+When `jobs` or `test_filter` is non-empty:
+- **Concurrency isolation**: `ci-run.yml` switches to `ci-adhoc-<run_id>` with `cancel-in-progress: false`, so ad-hoc runs never cancel regular branch CI.
+- **Status isolation**: unless `report_status=true` is explicitly passed, no Commit Statuses (`ci/proxy-dispatch`, `pending`, or final `ci/*`) are posted to `TARGET_REPO`.
+
+**Example via `scripts/trigger-ci.sh`**
+
+```bash
+GH_TOKEN=<pat> WORKER_REPO=<org>/<worker> \
+  JOBS="shell-and-backend" \
+  TEST_FILTER="test(navigation)" \
+  ./scripts/trigger-ci.sh
+```
+
+**Example via `gh workflow run`**
+
+```bash
+gh workflow run ci-run.yml \
+  --repo <org>/<worker> \
+  -f ref="<BRANCH_NAME>" \
+  -f jobs="shell-and-backend" \
+  -f test_filter="test(navigation)"
+```
+
 ## Suites
 
 - `all` (default): `gate` + `dep-guard` (if configured) + all jobs whose `suite` includes `all`
@@ -48,4 +82,10 @@ gh workflow run ci-run.yml \
 - `linux`: `gate` + `dep-guard` (if configured) + jobs tagged `linux`
 - `windows`: `gate` + `dep-guard` (if configured) + jobs tagged `windows`
 
-Each job reports its own native Commit Status `ci/<job.id>` back to `TARGET_REPO`.
+Each non-ad-hoc job reports its own native Commit Status `ci/<job.id>` back to `TARGET_REPO`.
+
+## Cache Maintenance
+
+`ci-watch.yml` runs `scripts/prune_caches.py` on every cycle to keep Actions caches under the 10 GiB repository quota:
+- **7-day TTL forced eviction**: entries whose `last_accessed_at` is older than 7 days are unconditionally deleted, ensuring renamed or retired cache prefixes do not occupy quota indefinitely.
+- **Per-prefix cap**: retains at most 3 newest entries per active prefix, with an 8 GiB soft cap trim.
