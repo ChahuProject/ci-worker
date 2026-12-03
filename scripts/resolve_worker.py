@@ -147,6 +147,11 @@ def main():
         is_windows = runs_on.lower().startswith("windows")
         extra_caches = job.get("extra_cache") or []
         cache0 = extra_caches[0] if extra_caches else {}
+        raw_cache_path = str(cache0.get("path") or "").strip()
+        if raw_cache_path and not raw_cache_path.startswith(("/", "~", "$")):
+            resolved_cache_path = f"target/{raw_cache_path}"
+        else:
+            resolved_cache_path = raw_cache_path
 
         base_entry = {
             "id": job_id,
@@ -157,7 +162,7 @@ def main():
             "rust_cache": bool(job.get("rust_cache", True)),
             "sccache": bool(job.get("sccache", False)),
             "nextest": bool(job.get("nextest", False)),
-            "extra_cache_path": str(cache0.get("path") or ""),
+            "extra_cache_path": resolved_cache_path,
             "extra_cache_key": str(cache0.get("key_prefix") or ""),
             "partition": "",
         }
