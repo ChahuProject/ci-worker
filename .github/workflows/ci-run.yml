@@ -119,7 +119,7 @@ jobs:
         run: |
           pengj-templates-cli gate check
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            pengj-templates-cli gate check-commits --range "${BASE_SHA}..${HEAD_SHA}" || true
+            pengj-templates-cli gate check-commits --base "$BASE_SHA" --head "$HEAD_SHA"
           fi
           if [ "$RUN_RUSTFMT" = "true" ] && [ -f Cargo.toml ]; then
             cargo fmt --all -- --check
