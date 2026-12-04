@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Generate unified SHA256SUMS.txt and publish GitHub Release + assets to TARGET_REPO."""
+import hashlib
+import json
+import mimetypes
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from resolve_worker import gh
+
+
+def compute_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def generate_sha256sums(assets_dir: str) -> tuple[str, list[tuple[str, int, str]]]:
+    """Generate SHA256SUMS.txt for all deliverable files in assets_dir.
+
+    Returns (checksums_path, [(filename, size_bytes, sha256_hex), ...]).
+    """
+    entries: list[tuple[str, int, str]] = []
+    for name in sorted(os.listdir(assets_dir)):
+        full = os.path.join(assets_dir, name)
+        if not os.path.isfile(full):
+            continue
+        if name == "SHA256SUMS.txt" or name.endswith(".sha256"):
+            continue
+        digest = compute_sha256(full)
+        size = os.path.getsize(full)
+        entries.append((name, size, digest))
+
+    if not entries:
+        raise ValueError(f"No release deliverable files found in '{assets_dir}'")
+
+    sums_path = os.path.join(assets_dir, "SHA256SUMS.txt")
+    with open(sums_path, "w", encoding="utf-8", newline="\n") as f:
+        for name, _, digest in entries:
+            f.write(f"{digest}  {name}\n")
+    return sums_path, entries
+
+
+def guess_content_type(filename: str) -> str:
+    lower = filename.lower()
+    if lower.endswith(".zip"):
+        return "application/zip"
+    if lower.endswith(".exe") or lower.endswith(".msi"):
+        return "application/octet-stream"
+    if lower.endswith(".tar.gz") or lower.endswith(".tgz"):
+        return "application/gzip"
+    if lower.endswith(".txt") or lower.endswith(".sha256"):
+        return "text/plain; charset=utf-8"
+    ctype, _ = mimetypes.guess_type(filename)
+    return ctype or "application/octet-stream"
+
+
+def upload_asset_with_retry(token: str, upload_base_url: str, file_path: str, retries: int = 3):
+    name = os.path.basename(file_path)
+    url = f"{upload_base_url}?name={urllib.parse.quote(name)}"
+    content_type = guess_content_type(name)
+    with open(file_path, "rb") as f:
+        payload = f.read()
+
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "Content-Type": content_type,
+                    "Content-Length": str(len(payload)),
+                },
+            )
+            with urllib.request.urlopen(req, timeout=180) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:
+            if attempt == retries:
+                raise
+            wait_s = attempt * 3
+            print(f"Warn: upload '{name}' attempt {attempt}/{retries} failed ({e}); retrying in {wait_s}s...", file=sys.stderr)
+            time.sleep(wait_s)
+
+
+def build_release_payload(
+    *,
+    tag: str,
+    sha: str,
+    name: str,
+    draft: bool,
+    prerelease: bool,
+    release_notes: str,
+) -> dict:
+    payload = {
+        "tag_name": tag,
+        "target_commitish": sha,
+        "name": name,
+        "draft": draft,
+        "prerelease": prerelease,
+    }
+    notes = (release_notes or "").strip()
+    if notes:
+        payload["body"] = notes
+        payload["generate_release_notes"] = False
+    else:
+        payload["generate_release_notes"] = True
+    return payload
+
+
+def write_summary(
+    *,
+    repo: str,
+    tag: str,
+    sha: str,
+    dry_run: bool,
+    draft: bool,
+    prerelease: bool,
+    release_url: str | None,
+    entries: list[tuple[str, int, str]],
+):
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    lines = [
+        f"## Cloud Release Summary (`{tag}`)",
+        "",
+        f"- **Target Repo**: `{repo}`",
+        f"- **Commit SHA**: `{sha}`",
+        f"- **Mode**: `{'DRY RUN (no tag/release created)' if dry_run else ('Draft Release' if draft else 'Published Release')}`",
+        f"- **Prerelease**: `{prerelease}`",
+    ]
+    if release_url:
+        lines.append(f"- **Release URL**: {release_url}")
+    lines.extend([
+        "",
+        "| File | Size | SHA-256 |",
+        "| :--- | ---: | :--- |",
+    ])
+    for name, size, digest in entries:
+        lines.append(f"| `{name}` | {size / (1024 * 1024):.2f} MiB | `{digest}` |")
+    text = "\n".join(lines) + "\n"
+    print("\n" + text, flush=True)
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
+def main():
+    repo = os.environ["TARGET_REPO"].strip()
+    token = os.environ["TARGET_TOKEN"].strip()
+    tag = os.environ["RELEASE_TAG"].strip()
+    release_name = os.environ.get("RELEASE_NAME", tag).strip() or tag
+    sha = os.environ["RELEASE_SHA"].strip()
+    is_prerelease = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+    is_draft = os.environ.get("IS_DRAFT", "false").strip().lower() == "true"
+    dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    release_notes = os.environ.get("RELEASE_NOTES", "")
+    assets_dir = os.environ.get("ASSETS_DIR", "release-assets").strip()
+
+    sums_path, entries = generate_sha256sums(assets_dir)
+    print(f"Generated {sums_path} covering {len(entries)} deliverable(s).")
+
+    if dry_run:
+        write_summary(
+            repo=repo,
+            tag=tag,
+            sha=sha,
+            dry_run=True,
+            draft=is_draft,
+            prerelease=is_prerelease,
+            release_url=None,
+            entries=entries,
+        )
+        print("Dry-run complete: skipped Git tag and GitHub Release creation.")
+        return
+
+    payload = build_release_payload(
+        tag=tag,
+        sha=sha,
+        name=release_name,
+        draft=is_draft,
+        prerelease=is_prerelease,
+        release_notes=release_notes,
+    )
+    print(f"Creating GitHub Release {tag} on {repo} (draft={is_draft}, prerelease={is_prerelease})...")
+    release = gh(token, "POST", f"https://api.github.com/repos/{repo}/releases", payload)
+    release_url = release.get("html_url", "")
+    upload_base = str(release["upload_url"]).split("{", 1)[0]
+    print(f"Created Release: {release_url}")
+
+    upload_files = sorted(
+        os.path.join(assets_dir, name)
+        for name in os.listdir(assets_dir)
+        if os.path.isfile(os.path.join(assets_dir, name))
+    )
+    for fp in upload_files:
+        fname = os.path.basename(fp)
+        print(f"Uploading asset: {fname} ({os.path.getsize(fp) / (1024 * 1024):.2f} MiB)...", flush=True)
+        upload_asset_with_retry(token, upload_base, fp)
+
+    write_summary(
+        repo=repo,
+        tag=tag,
+        sha=sha,
+        dry_run=False,
+        draft=is_draft,
+        prerelease=is_prerelease,
+        release_url=release_url,
+        entries=entries,
+    )
+    print(f"Release {tag} published successfully with {len(upload_files)} asset(s).")
+
+
+if __name__ == "__main__":
+    main()

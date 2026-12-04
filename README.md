@@ -1,6 +1,6 @@
 # ci-worker
 
-Generic, 100% config-driven GitHub Actions CI worker for private repositories.
+Generic, 100% config-driven GitHub Actions CI & Release worker for private repositories.
 
 ## Architecture (Zero-Diff Same-Org Forks)
 
@@ -8,8 +8,8 @@ Generic, 100% config-driven GitHub Actions CI worker for private repositories.
 2. Each private target repository pairs with a **zero-diff public fork** in the same GitHub organization (`<org>/ci-worker-<repo>` or `<org>/ci-worker`).
 3. **Never modify workflow or script files inside a fork.** Keep forks 100% synced with upstream (`Sync fork`), and configure only two Actions Secrets in each fork:
    - `TARGET_REPO`: target private repository in `owner/repo` format
-   - `TARGET_TOKEN`: GitHub PAT with target repo `Contents (Read)`, `Commit statuses (Read & Write)`, `Pull requests (Read)`, and worker repo `Actions (Write)`
-4. All project-specific jobs, runners, `apt_packages`, environment variables, setup commands, caches, and optional `test-partitions.toml` expansion are declared inside the target private repository's **`.pengj-templates/ci-worker.toml`** (Worker Manifest).
+   - `TARGET_TOKEN`: GitHub PAT with target repo `Contents (Read & Write)` (required for publishing GitHub Releases; `Read` suffices for CI-only or `dry_run`), `Commit statuses (Read & Write)`, `Pull requests (Read)`, and worker repo `Actions (Write)`
+4. All project-specific CI jobs and release targets are declared inside the target private repository's **`.pengj-templates/ci-worker.toml`** (Worker Manifest).
 
 ## Triggering CI
 
@@ -41,6 +41,61 @@ gh workflow run ci-run.yml \
   -f suite="all"
 ```
 
+## Triggering Manual Releases (`Cloud Release Runner`)
+
+Declare `[release]` and one or more `[[release.target]]` blocks inside the target repository's `.pengj-templates/ci-worker.toml`:
+
+```toml
+[release]
+tag_prefix = "v"
+name_template = "MyApp v{version}"
+stamp_cargo_version = true
+
+[[release.target]]
+id = "windows-x64"
+name = "Windows x64 Release"
+runs_on = "windows-latest"
+timeout_minutes = 45
+rust_cache = true
+cache_shared_key = "myapp-windows-release"
+sccache = true
+commands = [
+  "cargo build --release",
+]
+assets = [
+  "target/packaging/*.zip",
+]
+```
+
+**GitHub Web UI (3 clicks)**:
+Open `<org>/<worker>` -> **Actions** -> **Cloud Release Runner** -> **Run workflow**, enter `version` (e.g. `0.2.0`, `0.2.0-beta.1`, or `auto`), and click **Run workflow**.
+
+**`gh workflow run`**
+
+```bash
+# Publish a release directly from default branch HEAD
+gh workflow run release-run.yml --repo <org>/<worker> -f version="0.2.0"
+
+# Safe dry-run (build + verify + package + workflow artifact; skips tag/release)
+gh workflow run release-run.yml --repo <org>/<worker> -f version="0.2.0-dryrun" -f dry_run=true
+```
+
+**`scripts/trigger-release.sh`**
+
+```bash
+GH_TOKEN=<pat> WORKER_REPO=<org>/<worker> VERSION="0.2.0" ./scripts/trigger-release.sh
+```
+
+| Parameter | Description | Default |
+| :--- | :--- | :--- |
+| `version` | Semver version (`0.2.0`, `v0.2.0`, `0.2.0-beta.1`) or `auto` (reads root `Cargo.toml`) | `auto` |
+| `ref` | Branch, tag, or commit SHA to build | target repo `default_branch` HEAD |
+| `prerelease` | `auto` (true when `-` in version), `true`, or `false` | `auto` |
+| `draft` | Create as Draft Release for manual review | `false` |
+| `dry_run` | Build, verify & upload workflow artifact only (no Git tag / Release) | `false` |
+| `release_notes` | Custom Markdown notes (empty = GitHub auto-generated release notes) | `""` |
+| `targets` | Optional comma-separated `[[release.target]].id` filter | `""` (all) |
+
 ## Targeted Rerun & Ad-hoc Test Filtering
 
 Both `workflow_dispatch` inputs and `repository_dispatch` `client_payload` accept optional parameters for fast, isolated debugging without disrupting normal branch CI:
@@ -55,25 +110,6 @@ Both `workflow_dispatch` inputs and `repository_dispatch` `client_payload` accep
 When `jobs` or `test_filter` is non-empty:
 - **Concurrency isolation**: `ci-run.yml` switches to `ci-adhoc-<run_id>` with `cancel-in-progress: false`, so ad-hoc runs never cancel regular branch CI.
 - **Status isolation**: unless `report_status=true` is explicitly passed, no Commit Statuses (`ci/proxy-dispatch`, `pending`, or final `ci/*`) are posted to `TARGET_REPO`.
-
-**Example via `scripts/trigger-ci.sh`**
-
-```bash
-GH_TOKEN=<pat> WORKER_REPO=<org>/<worker> \
-  JOBS="shell-and-backend" \
-  TEST_FILTER="test(navigation)" \
-  ./scripts/trigger-ci.sh
-```
-
-**Example via `gh workflow run`**
-
-```bash
-gh workflow run ci-run.yml \
-  --repo <org>/<worker> \
-  -f ref="<BRANCH_NAME>" \
-  -f jobs="shell-and-backend" \
-  -f test_filter="test(navigation)"
-```
 
 ## Suites
 

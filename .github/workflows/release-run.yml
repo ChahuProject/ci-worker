@@ -1,0 +1,277 @@
+name: Cloud Release Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.0, v0.2.0, 0.2.0-beta.1, or auto to read Cargo.toml)'
+        required: true
+        default: 'auto'
+        type: string
+      ref:
+        description: 'Target branch, tag, or commit SHA (empty = target repo default branch HEAD)'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Mark as GitHub prerelease (auto = true when version contains "-")'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'false'
+          - 'true'
+      draft:
+        description: 'Create as Draft Release for manual review before publishing'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Build, verify & package only (upload workflow artifact; skip Git tag & GitHub Release)'
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: 'Custom release notes Markdown (empty = GitHub auto-generated release notes)'
+        required: false
+        default: ''
+        type: string
+      targets:
+        description: 'Optional comma-separated release target IDs (empty = all configured targets)'
+        required: false
+        default: ''
+        type: string
+  repository_dispatch:
+    types: [run-release]
+
+concurrency:
+  group: release-run-${{ inputs.version || github.event.client_payload.version || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  resolve:
+    name: Resolve Release Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      ref: ${{ steps.meta.outputs.ref }}
+      default_branch: ${{ steps.meta.outputs.default_branch }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+      release_notes: ${{ steps.meta.outputs.release_notes }}
+      stamp_cargo_version: ${{ steps.meta.outputs.stamp_cargo_version }}
+      toolchain: ${{ steps.meta.outputs.toolchain }}
+      submodules: ${{ steps.meta.outputs.submodules }}
+      repo_hash: ${{ steps.meta.outputs.repo_hash }}
+      linux_count: ${{ steps.meta.outputs.linux_count }}
+      windows_count: ${{ steps.meta.outputs.windows_count }}
+      linux_matrix: ${{ steps.meta.outputs.linux_matrix }}
+      windows_matrix: ${{ steps.meta.outputs.windows_matrix }}
+      run_url: ${{ steps.meta.outputs.run_url }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - name: Resolve release manifest & version
+        id: meta
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          IN_VERSION: ${{ inputs.version || github.event.client_payload.version || 'auto' }}
+          IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
+          IN_PRERELEASE: ${{ inputs.prerelease || github.event.client_payload.prerelease || 'auto' }}
+          IN_DRAFT: ${{ inputs.draft != '' && format('{0}', inputs.draft) || format('{0}', github.event.client_payload.draft) }}
+          IN_DRY_RUN: ${{ inputs.dry_run != '' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
+          IN_RELEASE_NOTES: ${{ inputs.release_notes || github.event.client_payload.release_notes || '' }}
+          IN_TARGETS: ${{ inputs.targets || github.event.client_payload.targets || '' }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/resolve_release.py
+
+  build-linux:
+    name: ${{ matrix.target.name || 'build-linux' }}
+    needs: resolve
+    if: needs.resolve.outputs.linux_count != '0'
+    runs-on: ${{ matrix.target.runs_on }}
+    timeout-minutes: ${{ matrix.target.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.resolve.outputs.linux_matrix) }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ secrets.TARGET_TOKEN }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          submodules: ${{ needs.resolve.outputs.submodules }}
+          path: target
+      - name: Install apt packages
+        if: matrix.target.apt_packages != ''
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ${{ matrix.target.apt_packages }}
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+      - name: Enable sccache
+        if: matrix.target.sccache == true
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Rust cache
+        if: matrix.target.rust_cache == true
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ matrix.target.cache_shared_key }}
+          save-if: true
+          cache-on-failure: true
+      - name: Extra cache
+        if: matrix.target.extra_cache_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_key }}
+      - name: Build & package release target
+        working-directory: target
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+          RUSTC_WRAPPER: ${{ matrix.target.sccache && 'sccache' || '' }}
+          SCCACHE_GHA_ENABLED: ${{ matrix.target.sccache && 'true' || '' }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
+          RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
+        run: python3 ../worker/scripts/run_release_target.py "${{ matrix.target.id }}"
+      - name: Show sccache stats
+        if: always() && matrix.target.sccache == true
+        run: sccache --show-stats || true
+      - name: Upload built release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.target.id }}
+          path: release-out/${{ matrix.target.id }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: ${{ matrix.target.name || 'build-windows' }}
+    needs: resolve
+    if: needs.resolve.outputs.windows_count != '0'
+    runs-on: ${{ matrix.target.runs_on }}
+    timeout-minutes: ${{ matrix.target.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.resolve.outputs.windows_matrix) }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ secrets.TARGET_TOKEN }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          submodules: ${{ needs.resolve.outputs.submodules }}
+          path: target
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+      - name: Enable sccache
+        if: matrix.target.sccache == true
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Rust cache
+        if: matrix.target.rust_cache == true
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ matrix.target.cache_shared_key }}
+          save-if: true
+          cache-on-failure: true
+      - name: Extra cache
+        if: matrix.target.extra_cache_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_key }}
+      - name: Build & package release target
+        working-directory: target
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+          RUSTC_WRAPPER: ${{ matrix.target.sccache && 'sccache' || '' }}
+          SCCACHE_GHA_ENABLED: ${{ matrix.target.sccache && 'true' || '' }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
+          RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
+        run: python ..\worker\scripts\run_release_target.py "${{ matrix.target.id }}"
+      - name: Show sccache stats
+        if: always() && matrix.target.sccache == true
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
+      - name: Upload built release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.target.id }}
+          path: release-out/${{ matrix.target.id }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve, build-linux, build-windows]
+    if: always() && needs.resolve.result == 'success' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - name: Download all built release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt & publish release
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_NAME: ${{ needs.resolve.outputs.release_name }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+          IS_DRAFT: ${{ needs.resolve.outputs.draft }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          RELEASE_NOTES: ${{ needs.resolve.outputs.release_notes }}
+          RUN_URL: ${{ needs.resolve.outputs.run_url }}
+          ASSETS_DIR: release-assets
+        run: python3 scripts/publish_release.py
