@@ -144,6 +144,10 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
         run: |
           pengj-templates-cli gate check
+          pengj-templates-cli gate check-adr
+          if [ -f .pengj-templates/manifest.json ]; then
+            pengj-templates-cli check-lang --dir .
+          fi
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             pengj-templates-cli gate check-commits --base "$BASE_SHA" --head "$HEAD_SHA"
           fi
@@ -256,12 +260,30 @@ jobs:
           shared-key: ${{ matrix.job.cache_shared_key }}
           save-if: ${{ matrix.job.save_cache }}
           cache-on-failure: true
-      - name: Extra cache
-        if: matrix.job.extra_cache_path != ''
+      - name: Extra cache 1
+        if: matrix.job.extra_cache_0_path != ''
         uses: actions/cache@v6
         with:
-          path: ${{ matrix.job.extra_cache_path }}
-          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_key }}
+          path: ${{ matrix.job.extra_cache_0_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_0_key }}
+      - name: Extra cache 2
+        if: matrix.job.extra_cache_1_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.job.extra_cache_1_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_1_key }}
+      - name: Extra cache 3
+        if: matrix.job.extra_cache_2_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.job.extra_cache_2_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_2_key }}
+      - name: Extra cache 4
+        if: matrix.job.extra_cache_3_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.job.extra_cache_3_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_3_key }}
       - name: Run worker job
         working-directory: target
         env:
@@ -343,12 +365,30 @@ jobs:
           shared-key: ${{ matrix.job.cache_shared_key }}
           save-if: ${{ matrix.job.save_cache }}
           cache-on-failure: true
-      - name: Extra cache
-        if: matrix.job.extra_cache_path != ''
+      - name: Extra cache 1
+        if: matrix.job.extra_cache_0_path != ''
         uses: actions/cache@v6
         with:
-          path: ${{ matrix.job.extra_cache_path }}
-          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_key }}
+          path: ${{ matrix.job.extra_cache_0_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_0_key }}
+      - name: Extra cache 2
+        if: matrix.job.extra_cache_1_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.job.extra_cache_1_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_1_key }}
+      - name: Extra cache 3
+        if: matrix.job.extra_cache_2_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.job.extra_cache_2_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_2_key }}
+      - name: Extra cache 4
+        if: matrix.job.extra_cache_3_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.job.extra_cache_3_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.job.extra_cache_3_key }}
       - name: Run worker job
         working-directory: target
         shell: pwsh

@@ -11,6 +11,37 @@ import tomllib
 import urllib.error
 import urllib.request
 
+MAX_EXTRA_CACHES = 4
+
+
+def _normalize_cache_path(raw_path: str) -> str:
+    p = str(raw_path or "").strip()
+    if not p:
+        return ""
+    if p.startswith(("/", "~", "$", "%")) or (len(p) >= 2 and p[1] == ":" and p[0].isalpha()):
+        return p
+    return f"target/{p}"
+
+
+def resolve_extra_caches(extra_caches: list[dict] | None, max_slots: int = MAX_EXTRA_CACHES) -> dict[str, str]:
+    """Normalize up to `max_slots` [[job.extra_cache]] entries into flat matrix/output fields."""
+    items = [c for c in (extra_caches or []) if isinstance(c, dict)]
+    if len(items) > max_slots:
+        print(
+            f"Warn: job defines {len(items)} extra_cache entries; only the first {max_slots} will be mounted.",
+            file=sys.stderr,
+        )
+    result: dict[str, str] = {}
+    for idx in range(max_slots):
+        entry = items[idx] if idx < len(items) else {}
+        result[f"extra_cache_{idx}_path"] = _normalize_cache_path(entry.get("path") or "")
+        result[f"extra_cache_{idx}_key"] = str(entry.get("key_prefix") or "").strip()
+    # Backward-compatible aliases for slot 0
+    result["extra_cache_path"] = result["extra_cache_0_path"]
+    result["extra_cache_key"] = result["extra_cache_0_key"]
+    return result
+
+
 DEFAULT_FULL_RUN_PATHS = [
     "Cargo.toml",
     "Cargo.lock",
@@ -283,13 +314,7 @@ def resolve_plan(
 
         is_windows = runs_on.lower().startswith("windows")
         job_paths = [str(p) for p in (job.get("paths") or []) if str(p).strip()]
-        extra_caches = job.get("extra_cache") or []
-        cache0 = extra_caches[0] if extra_caches else {}
-        raw_cache_path = str(cache0.get("path") or "").strip()
-        if raw_cache_path and not raw_cache_path.startswith(("/", "~", "$")):
-            resolved_cache_path = f"target/{raw_cache_path}"
-        else:
-            resolved_cache_path = raw_cache_path
+        extra_cache_fields = resolve_extra_caches(job.get("extra_cache") or [])
 
         shared_key = resolve_cache_shared_key(
             repo_hash, job_id, str(job.get("cache_shared_key") or "")
@@ -309,8 +334,7 @@ def resolve_plan(
             "save_cache": save_cache,
             "sccache": bool(job.get("sccache", False)),
             "nextest": bool(job.get("nextest", False)),
-            "extra_cache_path": resolved_cache_path,
-            "extra_cache_key": str(cache0.get("key_prefix") or ""),
+            **extra_cache_fields,
             "partition": "",
         }
 
