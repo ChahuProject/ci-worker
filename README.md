@@ -65,7 +65,21 @@ commands = [
 assets = [
   "target/packaging/*.zip",
 ]
+# Optional: assembled app root directory for declarative delta update manifest & patches
+delta_root = "target/packaging/myapp-portable"
+
+[release.delta]
+enabled = true
+window = 3
+patch_threshold = 0.70
+compression = "lz"
+immutable_components = ["runtime"]
+manifest_prefix = "update-manifest"
+updater_repo = "https://github.com/pengjiaxusz/pengj-updater.git"
+updater_rev = "main"
 ```
+
+When `[release.delta].enabled = true` and a target declares `delta_root`, the release runner installs/caches `pengj-updater`, fetches up to `window` recent historical releases (from `public_release_repo` if configured, otherwise `TARGET_REPO`), generates `update-manifest-<target.id>.json` with immutable component URL reuse and sliding-window binary delta patches, verifies the manifest offline, and includes all generated files in `SHA256SUMS.txt` and the published GitHub Release.
 
 **GitHub Web UI (3 clicks)**:
 Open `<org>/<worker>` -> **Actions** -> **Cloud Release Runner** -> **Run workflow**, enter `version` (e.g. `0.2.0`, `0.2.0-beta.1`, or `auto`), and click **Run workflow**.

@@ -9,14 +9,24 @@ import tomllib
 import urllib.error
 
 from resolve_worker import (
+    MAX_EXTRA_CACHES,
     detect_toolchain,
     fetch_repo_text,
     gh,
     parse_optional_bool,
     resolve_cache_shared_key,
+    resolve_extra_caches,
 )
 
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
+MANIFEST_PREFIX_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
+
+DEFAULT_DELTA_WINDOW = 3
+DEFAULT_DELTA_PATCH_THRESHOLD = 0.70
+DEFAULT_DELTA_COMPRESSION = "lz"
+DEFAULT_DELTA_MANIFEST_PREFIX = "update-manifest"
+DEFAULT_DELTA_UPDATER_REPO = "https://github.com/pengjiaxusz/pengj-updater.git"
+DEFAULT_DELTA_UPDATER_REV = "main"
 
 
 def normalize_version(raw_version: str, tag_prefix: str, cargo_toml_text: str | None = None) -> tuple[str, str]:
@@ -70,6 +80,108 @@ def parse_target_selectors(raw: str | None) -> list[str]:
     return out
 
 
+def _normalize_string_list(raw: object, field_name: str) -> list[str]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"[release.delta].{field_name} must be a list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        val = str(item).strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def resolve_delta_config(raw_delta: object) -> dict:
+    """Validate and normalize optional `[release.delta]` configuration."""
+    if raw_delta is None:
+        raw: dict = {}
+    elif isinstance(raw_delta, dict):
+        raw = raw_delta
+    else:
+        raise ValueError("[release.delta] must be a TOML table")
+
+    enabled = bool(raw.get("enabled", False))
+
+    raw_window = raw.get("window", DEFAULT_DELTA_WINDOW)
+    if isinstance(raw_window, bool):
+        raise ValueError("[release.delta].window must be an integer >= 0")
+    try:
+        window = int(raw_window)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid [release.delta].window '{raw_window}': expected integer >= 0") from exc
+    if window < 0:
+        raise ValueError(f"Invalid [release.delta].window '{window}': expected integer >= 0")
+
+    raw_threshold = raw.get("patch_threshold", DEFAULT_DELTA_PATCH_THRESHOLD)
+    if isinstance(raw_threshold, bool):
+        raise ValueError("[release.delta].patch_threshold must be a float in [0.0, 1.0]")
+    try:
+        patch_threshold = float(raw_threshold)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid [release.delta].patch_threshold '{raw_threshold}': expected float in [0.0, 1.0]"
+        ) from exc
+    if not (0.0 <= patch_threshold <= 1.0):
+        raise ValueError(
+            f"Invalid [release.delta].patch_threshold '{patch_threshold}': expected float in [0.0, 1.0]"
+        )
+
+    compression = str(raw.get("compression") or DEFAULT_DELTA_COMPRESSION).strip().lower()
+    if compression not in ("none", "lz"):
+        raise ValueError(
+            f"Invalid [release.delta].compression '{compression}': expected 'none' or 'lz'"
+        )
+
+    immutable_components = _normalize_string_list(raw.get("immutable_components"), "immutable_components")
+    delta_targets = _normalize_string_list(raw.get("delta_targets"), "delta_targets")
+
+    manifest_prefix = str(raw.get("manifest_prefix") or DEFAULT_DELTA_MANIFEST_PREFIX).strip()
+    if not MANIFEST_PREFIX_RE.match(manifest_prefix):
+        raise ValueError(
+            f"Invalid [release.delta].manifest_prefix '{manifest_prefix}': expected safe filename prefix"
+        )
+
+    updater_repo = str(raw.get("updater_repo") or DEFAULT_DELTA_UPDATER_REPO).strip()
+    if not updater_repo:
+        raise ValueError("[release.delta].updater_repo must not be empty")
+
+    updater_rev = str(raw.get("updater_rev") or DEFAULT_DELTA_UPDATER_REV).strip()
+    if not updater_rev:
+        raise ValueError("[release.delta].updater_rev must not be empty")
+
+    channel = str(raw.get("channel") or "").strip()
+
+    return {
+        "enabled": enabled,
+        "window": window,
+        "patch_threshold": patch_threshold,
+        "compression": compression,
+        "immutable_components": immutable_components,
+        "delta_targets": delta_targets,
+        "manifest_prefix": manifest_prefix,
+        "updater_repo": updater_repo,
+        "updater_rev": updater_rev,
+        "channel": channel,
+    }
+
+
+def _resolve_target_extra_caches(extra_caches: list[dict] | None, target_id: str) -> dict[str, str]:
+    """Normalize up to 4 [[release.target.extra_cache]] entries with target_id fallback keys."""
+    resolved = resolve_extra_caches(extra_caches, max_slots=MAX_EXTRA_CACHES)
+    for idx in range(MAX_EXTRA_CACHES):
+        path_key = f"extra_cache_{idx}_path"
+        key_key = f"extra_cache_{idx}_key"
+        if resolved[path_key] and not resolved[key_key]:
+            resolved[key_key] = target_id if idx == 0 else f"{target_id}-{idx}"
+    resolved["extra_cache_path"] = resolved["extra_cache_0_path"]
+    resolved["extra_cache_key"] = resolved["extra_cache_0_key"]
+    return resolved
+
+
 def resolve_release_plan(
     cfg: dict,
     *,
@@ -90,6 +202,7 @@ def resolve_release_plan(
     name_template = str(release_cfg.get("name_template", "{tag}")).strip() or "{tag}"
     stamp_cargo_version = bool(release_cfg.get("stamp_cargo_version", True))
     public_release_repo = str(release_cfg.get("public_release_repo") or "").strip()
+    delta_cfg = resolve_delta_config(release_cfg.get("delta"))
 
     version, tag = normalize_version(version_raw, tag_prefix, cargo_toml_text=cargo_toml_text)
     release_name = name_template.replace("{version}", version).replace("{tag}", tag)
@@ -132,16 +245,11 @@ def resolve_release_plan(
         sccache = bool(t.get("sccache", True))
         explicit_shared = str(t.get("cache_shared_key") or f"release-{tid}").strip()
         cache_shared_key = resolve_cache_shared_key(repo_hash, tid, explicit_shared)
+        extra_cache_fields = _resolve_target_extra_caches(t.get("extra_cache") or [], tid)
 
-        extra_caches = t.get("extra_cache") or []
-        extra_cache_path = ""
-        extra_cache_key = ""
-        if extra_caches:
-            first_ec = extra_caches[0]
-            raw_path = str(first_ec.get("path") or "").strip()
-            if raw_path:
-                extra_cache_path = raw_path if raw_path.startswith("target/") else f"target/{raw_path}"
-                extra_cache_key = str(first_ec.get("key_prefix") or tid).strip()
+        delta_root = str(t.get("delta_root") or "").strip()
+        delta_platform = str(t.get("delta_platform") or tid).strip() or tid
+        delta_enabled = bool(delta_cfg["enabled"] and delta_root)
 
         entry = {
             "id": tid,
@@ -152,8 +260,10 @@ def resolve_release_plan(
             "rust_cache": rust_cache,
             "cache_shared_key": cache_shared_key,
             "sccache": sccache,
-            "extra_cache_path": extra_cache_path,
-            "extra_cache_key": extra_cache_key,
+            **extra_cache_fields,
+            "delta_enabled": delta_enabled,
+            "delta_root": delta_root,
+            "delta_platform": delta_platform,
         }
         if runs_on.lower().startswith("windows"):
             windows_entries.append(entry)
@@ -165,6 +275,8 @@ def resolve_release_plan(
             f"No [[release.target]] matched selector '{targets_raw}'. Available: {sorted(seen_ids)}"
         )
 
+    any_delta_enabled = any(e["delta_enabled"] for e in linux_entries + windows_entries)
+
     return {
         "version": version,
         "tag": tag,
@@ -174,6 +286,8 @@ def resolve_release_plan(
         "dry_run": is_dry_run,
         "stamp_cargo_version": stamp_cargo_version,
         "public_release_repo": public_release_repo,
+        "delta": delta_cfg,
+        "delta_enabled": any_delta_enabled,
         "submodules": submodules_checkout,
         "linux_entries": linux_entries,
         "windows_entries": windows_entries,
@@ -269,10 +383,12 @@ def main():
                 raise
 
     toolchain = detect_toolchain(token, repo, sha, cfg)
+    delta_cfg = plan["delta"]
     print(
         f"Release plan: version={plan['version']} tag={plan['tag']} name='{plan['release_name']}' "
         f"prerelease={plan['is_prerelease']} draft={plan['draft']} dry_run={plan['dry_run']} "
         f"toolchain={toolchain} public_release_repo={plan['public_release_repo'] or '-'} "
+        f"delta_enabled={plan['delta_enabled']} delta_window={delta_cfg['window']} "
         f"linux={len(plan['linux_entries'])} windows={len(plan['windows_entries'])}"
     )
 
@@ -290,6 +406,10 @@ def main():
             "release_notes": in_release_notes,
             "stamp_cargo_version": "true" if plan["stamp_cargo_version"] else "false",
             "public_release_repo": plan["public_release_repo"],
+            "delta_enabled": "true" if plan["delta_enabled"] else "false",
+            "delta_updater_repo": delta_cfg["updater_repo"],
+            "delta_updater_rev": delta_cfg["updater_rev"],
+            "delta_config": json.dumps(delta_cfg, separators=(",", ":")),
             "toolchain": toolchain,
             "submodules": plan["submodules"],
             "repo_hash": repo_hash,

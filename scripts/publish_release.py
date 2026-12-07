@@ -55,6 +55,8 @@ def guess_content_type(filename: str) -> str:
         return "application/octet-stream"
     if lower.endswith(".tar.gz") or lower.endswith(".tgz"):
         return "application/gzip"
+    if lower.endswith(".json"):
+        return "application/json; charset=utf-8"
     if lower.endswith(".txt") or lower.endswith(".sha256"):
         return "text/plain; charset=utf-8"
     ctype, _ = mimetypes.guess_type(filename)

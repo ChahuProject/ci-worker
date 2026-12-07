@@ -72,6 +72,10 @@ jobs:
       release_notes: ${{ steps.meta.outputs.release_notes }}
       stamp_cargo_version: ${{ steps.meta.outputs.stamp_cargo_version }}
       public_release_repo: ${{ steps.meta.outputs.public_release_repo }}
+      delta_enabled: ${{ steps.meta.outputs.delta_enabled }}
+      delta_updater_repo: ${{ steps.meta.outputs.delta_updater_repo }}
+      delta_updater_rev: ${{ steps.meta.outputs.delta_updater_rev }}
+      delta_config: ${{ steps.meta.outputs.delta_config }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
       submodules: ${{ steps.meta.outputs.submodules }}
       repo_hash: ${{ steps.meta.outputs.repo_hash }}
@@ -144,12 +148,44 @@ jobs:
           shared-key: ${{ matrix.target.cache_shared_key }}
           save-if: true
           cache-on-failure: true
-      - name: Extra cache
-        if: matrix.target.extra_cache_path != ''
+      - name: Extra cache 1
+        if: matrix.target.extra_cache_0_path != ''
         uses: actions/cache@v6
         with:
-          path: ${{ matrix.target.extra_cache_path }}
-          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_key }}
+          path: ${{ matrix.target.extra_cache_0_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_0_key }}
+      - name: Extra cache 2
+        if: matrix.target.extra_cache_1_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_1_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_1_key }}
+      - name: Extra cache 3
+        if: matrix.target.extra_cache_2_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_2_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_2_key }}
+      - name: Extra cache 4
+        if: matrix.target.extra_cache_3_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_3_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_3_key }}
+      - name: Cache pengj-updater CLI
+        if: matrix.target.delta_enabled == true
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pengj-updater-bin
+          key: ${{ runner.os }}-pengj-updater-${{ needs.resolve.outputs.toolchain }}-${{ needs.resolve.outputs.delta_updater_rev }}
+      - name: Install pengj-updater CLI
+        if: matrix.target.delta_enabled == true
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+          DELTA_UPDATER_REPO: ${{ needs.resolve.outputs.delta_updater_repo }}
+          DELTA_UPDATER_REV: ${{ needs.resolve.outputs.delta_updater_rev }}
+          DELTA_UPDATER_INSTALL_ROOT: ${{ runner.temp }}/pengj-updater-bin
+        run: python3 worker/scripts/delta_release.py --install-only
       - name: Build & package release target
         working-directory: target
         env:
@@ -162,6 +198,19 @@ jobs:
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
         run: python3 ../worker/scripts/run_release_target.py "${{ matrix.target.id }}"
+      - name: Generate delta manifest & patches
+        if: matrix.target.delta_enabled == true
+        working-directory: target
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO: ${{ needs.resolve.outputs.public_release_repo }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+          DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
+          RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
+        run: python3 ../worker/scripts/delta_release.py "${{ matrix.target.id }}"
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         run: sccache --show-stats || true
@@ -212,12 +261,45 @@ jobs:
           shared-key: ${{ matrix.target.cache_shared_key }}
           save-if: true
           cache-on-failure: true
-      - name: Extra cache
-        if: matrix.target.extra_cache_path != ''
+      - name: Extra cache 1
+        if: matrix.target.extra_cache_0_path != ''
         uses: actions/cache@v6
         with:
-          path: ${{ matrix.target.extra_cache_path }}
-          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_key }}
+          path: ${{ matrix.target.extra_cache_0_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_0_key }}
+      - name: Extra cache 2
+        if: matrix.target.extra_cache_1_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_1_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_1_key }}
+      - name: Extra cache 3
+        if: matrix.target.extra_cache_2_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_2_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_2_key }}
+      - name: Extra cache 4
+        if: matrix.target.extra_cache_3_path != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ matrix.target.extra_cache_3_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ matrix.target.extra_cache_3_key }}
+      - name: Cache pengj-updater CLI
+        if: matrix.target.delta_enabled == true
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/pengj-updater-bin
+          key: ${{ runner.os }}-pengj-updater-${{ needs.resolve.outputs.toolchain }}-${{ needs.resolve.outputs.delta_updater_rev }}
+      - name: Install pengj-updater CLI
+        if: matrix.target.delta_enabled == true
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+          DELTA_UPDATER_REPO: ${{ needs.resolve.outputs.delta_updater_repo }}
+          DELTA_UPDATER_REV: ${{ needs.resolve.outputs.delta_updater_rev }}
+          DELTA_UPDATER_INSTALL_ROOT: ${{ runner.temp }}\pengj-updater-bin
+        run: python worker\scripts\delta_release.py --install-only
       - name: Build & package release target
         working-directory: target
         shell: pwsh
@@ -231,6 +313,20 @@ jobs:
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
         run: python ..\worker\scripts\run_release_target.py "${{ matrix.target.id }}"
+      - name: Generate delta manifest & patches
+        if: matrix.target.delta_enabled == true
+        working-directory: target
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO: ${{ needs.resolve.outputs.public_release_repo }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+          DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
+          RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
+        run: python ..\worker\scripts\delta_release.py "${{ matrix.target.id }}"
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         shell: pwsh

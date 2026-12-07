@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Generate and verify declarative delta update manifests & sliding-window patches via pengj-updater."""
+import hashlib
+import json
+import os
+import posixpath
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from resolve_release import resolve_delta_config
+
+LZ_MAGIC = b"PJLZ1"
+LZ_HEADER_LEN = 13
+DEFAULT_MAX_DECOMPRESS_BYTES = 512 * 1024 * 1024
+
+
+class NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization and GitHub API Accept headers on cross-origin redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_host = urllib.parse.urlparse(req.full_url).netloc.lower()
+        new_host = urllib.parse.urlparse(newurl).netloc.lower()
+        if old_host != new_host:
+            for header_name in list(new_req.headers.keys()):
+                if header_name.lower() in ("authorization", "accept"):
+                    del new_req.headers[header_name]
+            for header_name in list(new_req.unredirected_hdrs.keys()):
+                if header_name.lower() in ("authorization", "accept"):
+                    del new_req.unredirected_hdrs[header_name]
+        return new_req
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(NoAuthRedirectHandler())
+
+
+def compute_sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def decompress_pjlz1(data: bytes, max_output_bytes: int = DEFAULT_MAX_DECOMPRESS_BYTES) -> bytes:
+    """Decode `PJLZ1` compressed bytes emitted by `pengj-updater`."""
+    if len(data) < LZ_HEADER_LEN or data[:5] != LZ_MAGIC:
+        raise ValueError("Invalid PJLZ1 compressed payload magic header")
+    (expected_len,) = struct.unpack("<Q", data[5:13])
+    if expected_len > max_output_bytes:
+        raise ValueError(f"Compressed payload declared size {expected_len} exceeds safety limit {max_output_bytes}")
+
+    out = bytearray()
+    cursor = LZ_HEADER_LEN
+    total = len(data)
+
+    while cursor < total:
+        tag = data[cursor]
+        cursor += 1
+        if tag < 0x80:
+            length = tag + 1
+            end = cursor + length
+            if end > total:
+                raise ValueError("Truncated literal run in PJLZ1 stream")
+            if len(out) + length > expected_len:
+                raise ValueError("Decompressed PJLZ1 stream exceeds declared length")
+            out.extend(data[cursor:end])
+            cursor = end
+        elif tag < 0xC0:
+            length = (tag - 0x80) + 4
+            if cursor >= total:
+                raise ValueError("Truncated RLE byte in PJLZ1 stream")
+            val = data[cursor]
+            cursor += 1
+            if len(out) + length > expected_len:
+                raise ValueError("Decompressed PJLZ1 stream exceeds declared length")
+            out.extend(bytes([val]) * length)
+        else:
+            length = (tag - 0xC0) + 4
+            if cursor + 2 > total:
+                raise ValueError("Truncated LZ distance in PJLZ1 stream")
+            dist = (data[cursor] | (data[cursor + 1] << 8)) + 1
+            cursor += 2
+            if dist > len(out):
+                raise ValueError("Invalid LZ backreference distance in PJLZ1 stream")
+            if len(out) + length > expected_len:
+                raise ValueError("Decompressed PJLZ1 stream exceeds declared length")
+            start = len(out) - dist
+            for idx in range(length):
+                out.append(out[start + idx])
+
+    if len(out) != expected_len:
+        raise ValueError(f"Decompressed size {len(out)} does not match PJLZ1 header size {expected_len}")
+    return bytes(out)
+
+
+def normalize_safe_relpath(raw: str) -> str:
+    """Validate and normalize a manifest relative path, rejecting absolute or traversal paths."""
+    cleaned = str(raw or "").replace("\\", "/").strip()
+    if not cleaned:
+        raise ValueError("Empty relative path")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha()):
+        raise ValueError(f"Absolute path not allowed: '{raw}'")
+    norm = posixpath.normpath(cleaned)
+    if norm in (".", "..") or norm.startswith("../") or "/../" in norm:
+        raise ValueError(f"Path traversal not allowed: '{raw}'")
+    return norm
+
+
+def infer_component(rel_path: str) -> str:
+    """Match pengj-updater's component inference: top-level directory or 'app'."""
+    norm = normalize_safe_relpath(rel_path)
+    if "/" in norm:
+        top = norm.split("/", 1)[0]
+        if top:
+            return top
+    return "app"
+
+
+def is_delta_eligible(
+    rel_path: str,
+    component: str,
+    immutable_components: list[str],
+    delta_targets: list[str],
+) -> bool:
+    """Match pengj-updater's eligibility rules for generating binary delta patches."""
+    if delta_targets:
+        return rel_path in delta_targets or component in delta_targets
+    return rel_path not in immutable_components and component not in immutable_components
+
+
+def scan_directory_hashes(root_dir: str) -> dict[str, str]:
+    """Scan root_dir recursively and return {safe_rel_path: sha256_hex}."""
+    result: dict[str, str] = {}
+    root_abs = os.path.abspath(root_dir)
+    for dirpath, dirnames, filenames in os.walk(root_abs):
+        dirnames.sort()
+        for fname in sorted(filenames):
+            full = os.path.join(dirpath, fname)
+            if not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root_abs).replace(os.sep, "/")
+            safe_rel = normalize_safe_relpath(rel)
+            result[safe_rel] = compute_sha256_file(full)
+    return result
+
+
+def select_historical_releases(
+    releases: list[dict],
+    *,
+    manifest_filename: str,
+    current_tag: str,
+    window: int,
+) -> list[tuple[dict, dict]]:
+    """Select up to `window` published releases (excluding current_tag) that contain `manifest_filename`."""
+    if window <= 0 or not releases:
+        return []
+    selected: list[tuple[dict, dict]] = []
+    for rel in releases:
+        if not isinstance(rel, dict):
+            continue
+        if rel.get("draft", False):
+            continue
+        if str(rel.get("tag_name") or "").strip() == current_tag:
+            continue
+        assets = rel.get("assets") or []
+        matched_asset = None
+        for asset in assets:
+            if isinstance(asset, dict) and str(asset.get("name") or "").strip() == manifest_filename:
+                matched_asset = asset
+                break
+        if matched_asset is not None:
+            selected.append((rel, matched_asset))
+            if len(selected) >= window:
+                break
+    return selected
+
+
+def detect_full_package(out_dir: str, asset_base_url: str, explicit_name: str = "") -> dict | None:
+    """Detect primary full package archive in out_dir for manifest full_package metadata."""
+    if not out_dir or not os.path.isdir(out_dir):
+        return None
+    files = sorted(
+        name for name in os.listdir(out_dir) if os.path.isfile(os.path.join(out_dir, name))
+    )
+    chosen: str | None = None
+    if explicit_name:
+        if explicit_name in files:
+            chosen = explicit_name
+    else:
+        for name in files:
+            lower = name.lower()
+            if lower.endswith((".zip", ".tar.gz", ".tgz")):
+                chosen = name
+                break
+    if not chosen:
+        return None
+    full_path = os.path.join(out_dir, chosen)
+    lower = chosen.lower()
+    compression = "zip" if lower.endswith(".zip") else "tar.gz"
+    base = asset_base_url.rstrip("/")
+    return {
+        "url": f"{base}/{urllib.parse.quote(chosen)}",
+        "sha256": compute_sha256_file(full_path),
+        "size": os.path.getsize(full_path),
+        "compression": compression,
+    }
+
+
+def fetch_releases_list(repo: str, token: str | None, per_page: int = 30) -> list[dict]:
+    """List recent GitHub Releases for `repo`, returning [] gracefully on 404."""
+    url = f"https://api.github.com/repos/{repo}/releases?per_page={per_page}"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ci-worker-delta-release",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, method="GET", headers=headers)
+    opener = _build_opener()
+    try:
+        with opener.open(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw.strip() else []
+            return parsed if isinstance(parsed, list) else []
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print(f"Info: no releases accessible at {repo} (HTTP 404); treating as first baseline release.")
+            return []
+        raise
+
+
+def download_bytes(url: str, token: str | None = None, *, github_api_asset: bool = False) -> bytes:
+    """Download bytes with safe cross-origin redirect header stripping."""
+    headers = {"User-Agent": "ci-worker-delta-release"}
+    if github_api_asset:
+        headers["Accept"] = "application/octet-stream"
+        headers["X-GitHub-Api-Version"] = "2022-11-28"
+    if token:
+        host = urllib.parse.urlparse(url).netloc.lower()
+        if host in ("api.github.com", "github.com"):
+            headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, method="GET", headers=headers)
+    opener = _build_opener()
+    with opener.open(req, timeout=120) as resp:
+        return resp.read()
+
+
+def _download_historical_asset(
+    release_obj: dict,
+    asset_name: str,
+    fallback_url: str,
+    token: str | None,
+) -> bytes:
+    """Download a historical release asset via GitHub API asset endpoint when present, else direct URL."""
+    for asset in release_obj.get("assets") or []:
+        if isinstance(asset, dict) and str(asset.get("name") or "").strip() == asset_name:
+            api_url = str(asset.get("url") or "").strip()
+            if api_url:
+                return download_bytes(api_url, token, github_api_asset=True)
+    return download_bytes(fallback_url, token, github_api_asset=False)
+
+
+def build_pack_manifest_cmd(
+    *,
+    updater_bin: str,
+    root_dir: str,
+    version: str,
+    channel: str,
+    platform: str,
+    asset_base_url: str,
+    out_dir: str,
+    out_manifest: str,
+    delta_cfg: dict,
+    prev_manifests: list[str],
+    prev_dirs: list[str],
+    full_package: dict | None = None,
+) -> list[str]:
+    """Construct the exact `pengj-updater pack-manifest` argument vector."""
+    cmd = [
+        updater_bin,
+        "pack-manifest",
+        "--root",
+        root_dir,
+        "--version",
+        version,
+        "--channel",
+        channel,
+        "--platform",
+        platform,
+        "--asset-base-url",
+        asset_base_url,
+        "--out-dir",
+        out_dir,
+        "--out-manifest",
+        out_manifest,
+        "--patch-threshold",
+        f"{delta_cfg['patch_threshold']:.4f}",
+        "--compression",
+        delta_cfg["compression"],
+    ]
+    if delta_cfg.get("immutable_components"):
+        cmd.extend(["--immutable-components", ",".join(delta_cfg["immutable_components"])])
+    if delta_cfg.get("delta_targets"):
+        cmd.extend(["--delta-targets", ",".join(delta_cfg["delta_targets"])])
+    for pm in prev_manifests:
+        cmd.extend(["--prev-manifest", pm])
+    for pd in prev_dirs:
+        cmd.extend(["--prev-dir", pd])
+    if full_package:
+        cmd.extend([
+            "--full-package-url",
+            str(full_package["url"]),
+            "--full-package-sha256",
+            str(full_package["sha256"]),
+            "--full-package-size",
+            str(full_package["size"]),
+            "--full-package-compression",
+            str(full_package["compression"]),
+        ])
+    return cmd
+
+
+def build_verify_manifest_cmd(*, updater_bin: str, manifest_path: str, assets_dir: str) -> list[str]:
+    """Construct the exact `pengj-updater verify-manifest` argument vector."""
+    return [
+        updater_bin,
+        "verify-manifest",
+        "--manifest",
+        manifest_path,
+        "--assets-dir",
+        assets_dir,
+    ]
+
+
+def ensure_updater_cli(updater_repo: str, updater_rev: str, install_root: str) -> str:
+    """Ensure `pengj-updater` CLI binary is installed in `install_root/bin` and return its path."""
+    exe_name = "pengj-updater.exe" if os.name == "nt" else "pengj-updater"
+    bin_dir = os.path.join(install_root, "bin")
+    bin_path = os.path.join(bin_dir, exe_name)
+
+    if os.path.isfile(bin_path):
+        check = subprocess.run([bin_path, "--version"], capture_output=True, text=True)
+        if check.returncode == 0:
+            print(f"==> Using cached {check.stdout.strip()} ({bin_path})", flush=True)
+            return bin_path
+
+    os.makedirs(install_root, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="pengj-updater-src-") as src_dir:
+        print(f"==> Installing pengj-updater from {updater_repo}@{updater_rev}...", flush=True)
+        subprocess.run(["git", "init", "-q", src_dir], check=True)
+        subprocess.run(["git", "-C", src_dir, "remote", "add", "origin", updater_repo], check=True)
+        subprocess.run(
+            ["git", "-C", src_dir, "fetch", "--depth", "1", "origin", updater_rev],
+            check=True,
+        )
+        subprocess.run(["git", "-C", src_dir, "checkout", "-q", "FETCH_HEAD"], check=True)
+        subprocess.run(
+            [
+                "cargo",
+                "install",
+                "--path",
+                src_dir,
+                "--locked",
+                "--force",
+                "--root",
+                install_root,
+            ],
+            check=True,
+        )
+
+    if not os.path.isfile(bin_path):
+        raise FileNotFoundError(f"Expected pengj-updater binary not found after install: {bin_path}")
+
+    check = subprocess.run([bin_path, "--version"], capture_output=True, text=True, check=True)
+    print(f"==> Installed {check.stdout.strip()} ({bin_path})", flush=True)
+    return bin_path
+
+
+def run_delta_pack(
+    *,
+    target_id: str,
+    delta_root: str,
+    delta_platform: str,
+    version: str,
+    tag: str,
+    is_prerelease: bool,
+    delta_cfg: dict,
+    out_dir: str,
+    target_repo: str,
+    public_release_repo: str = "",
+    token: str | None = None,
+    updater_bin: str = "pengj-updater",
+    explicit_full_package: str = "",
+    releases_fetcher=fetch_releases_list,
+    asset_downloader=_download_historical_asset,
+    command_runner=None,
+) -> dict:
+    """Execute historical fetch, `pack-manifest`, `verify-manifest`, and copy outputs into `out_dir`."""
+    if not os.path.isdir(delta_root):
+        raise FileNotFoundError(f"Target '{target_id}' delta_root directory does not exist: '{delta_root}'")
+
+    os.makedirs(out_dir, exist_ok=True)
+    release_repo = (public_release_repo or "").strip() or target_repo.strip()
+    if not release_repo:
+        raise ValueError("Cannot determine release repository (both public_release_repo and target_repo are empty)")
+
+    asset_base_url = f"https://github.com/{release_repo}/releases/download/{tag}"
+    manifest_filename = f"{delta_cfg['manifest_prefix']}-{target_id}.json"
+    channel = (delta_cfg.get("channel") or "").strip() or ("prerelease" if is_prerelease else "stable")
+
+    full_package = detect_full_package(out_dir, asset_base_url, explicit_name=explicit_full_package)
+    current_hashes = scan_directory_hashes(delta_root)
+    print(
+        f"==> Delta packing target={target_id} platform={delta_platform} channel={channel} "
+        f"files={len(current_hashes)} history_repo={release_repo} window={delta_cfg['window']}",
+        flush=True,
+    )
+
+    with tempfile.TemporaryDirectory(prefix=f"delta-work-{target_id}-") as work_dir:
+        prev_manifests_dir = os.path.join(work_dir, "prev_manifests")
+        prev_dirs_root = os.path.join(work_dir, "prev_dirs")
+        staging_out = os.path.join(work_dir, "delta_out")
+        os.makedirs(prev_manifests_dir, exist_ok=True)
+        os.makedirs(prev_dirs_root, exist_ok=True)
+        os.makedirs(staging_out, exist_ok=True)
+
+        prev_manifest_paths: list[str] = []
+        prev_dir_paths: list[str] = []
+        downloaded_baselines: set[tuple[str, str]] = set()
+
+        if delta_cfg["window"] > 0:
+            try:
+                releases = releases_fetcher(release_repo, token)
+            except Exception as exc:
+                print(
+                    f"Warn: failed to query historical releases from {release_repo} ({exc}); "
+                    "continuing with baseline manifest only.",
+                    file=sys.stderr,
+                )
+                releases = []
+
+            selected = select_historical_releases(
+                releases,
+                manifest_filename=manifest_filename,
+                current_tag=tag,
+                window=delta_cfg["window"],
+            )
+            print(
+                f"==> Found {len(selected)} historical release(s) with '{manifest_filename}' "
+                f"(window={delta_cfg['window']})",
+                flush=True,
+            )
+
+            for idx, (rel_obj, manifest_asset) in enumerate(selected):
+                rel_tag = str(rel_obj.get("tag_name") or f"prev-{idx}")
+                fallback_manifest_url = str(manifest_asset.get("browser_download_url") or "")
+                try:
+                    manifest_bytes = asset_downloader(rel_obj, manifest_filename, fallback_manifest_url, token)
+                    hist_doc = json.loads(manifest_bytes.decode("utf-8"))
+                except Exception as exc:
+                    print(
+                        f"Warn: failed to fetch/parse historical manifest from {rel_tag} ({exc}); skipping.",
+                        file=sys.stderr,
+                    )
+                    continue
+
+                pm_path = os.path.join(prev_manifests_dir, f"prev_{idx}.json")
+                with open(pm_path, "wb") as f:
+                    f.write(manifest_bytes)
+                prev_manifest_paths.append(pm_path)
+
+                prev_dir = os.path.join(prev_dirs_root, f"prev_{idx}")
+                os.makedirs(prev_dir, exist_ok=True)
+                has_baseline_files = False
+
+                for hist_file in hist_doc.get("files") or []:
+                    if not isinstance(hist_file, dict):
+                        continue
+                    try:
+                        rel_path = normalize_safe_relpath(str(hist_file.get("path") or ""))
+                    except ValueError as exc:
+                        print(f"Warn: skipping unsafe path in {rel_tag} manifest ({exc})", file=sys.stderr)
+                        continue
+
+                    current_sha = current_hashes.get(rel_path)
+                    from_sha = str(hist_file.get("sha256") or "").strip().lower()
+                    if not current_sha or not from_sha or current_sha == from_sha:
+                        continue
+
+                    component = str(hist_file.get("component") or "").strip() or infer_component(rel_path)
+                    if not is_delta_eligible(
+                        rel_path,
+                        component,
+                        delta_cfg["immutable_components"],
+                        delta_cfg["delta_targets"],
+                    ):
+                        continue
+
+                    key = (rel_path, from_sha)
+                    if key in downloaded_baselines:
+                        continue
+
+                    archive_url = str(hist_file.get("archive_url") or "").strip()
+                    archive_sha = str(hist_file.get("archive_sha256") or "").strip().lower()
+                    compression = str(hist_file.get("compression") or "none").strip().lower()
+                    if not archive_url:
+                        continue
+
+                    asset_name = urllib.parse.unquote(
+                        os.path.basename(urllib.parse.urlparse(archive_url).path)
+                    )
+                    try:
+                        archive_bytes = asset_downloader(rel_obj, asset_name, archive_url, token)
+                        if archive_sha and compute_sha256_bytes(archive_bytes) != archive_sha:
+                            raise ValueError(f"archive sha256 mismatch for {asset_name}")
+                        if compression == "lz":
+                            raw_bytes = decompress_pjlz1(archive_bytes)
+                        elif compression == "none":
+                            raw_bytes = archive_bytes
+                        else:
+                            raise ValueError(f"unsupported historical compression '{compression}'")
+                        if compute_sha256_bytes(raw_bytes) != from_sha:
+                            raise ValueError(f"decompressed sha256 mismatch for {rel_path}")
+                    except Exception as exc:
+                        print(
+                            f"Warn: failed to fetch/restore baseline '{rel_path}' from {rel_tag} ({exc}); skipping delta.",
+                            file=sys.stderr,
+                        )
+                        continue
+
+                    dest_path = os.path.join(prev_dir, *rel_path.split("/"))
+                    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                    with open(dest_path, "wb") as f:
+                        f.write(raw_bytes)
+                    downloaded_baselines.add(key)
+                    has_baseline_files = True
+
+                if has_baseline_files:
+                    prev_dir_paths.append(prev_dir)
+
+        out_manifest_staged = os.path.join(staging_out, manifest_filename)
+        pack_cmd = build_pack_manifest_cmd(
+            updater_bin=updater_bin,
+            root_dir=delta_root,
+            version=version,
+            channel=channel,
+            platform=delta_platform,
+            asset_base_url=asset_base_url,
+            out_dir=staging_out,
+            out_manifest=out_manifest_staged,
+            delta_cfg=delta_cfg,
+            prev_manifests=prev_manifest_paths,
+            prev_dirs=prev_dir_paths,
+            full_package=full_package,
+        )
+        runner = command_runner or (lambda cmd: subprocess.run(cmd, check=True))
+        print(f"==> Running: {' '.join(pack_cmd)}", flush=True)
+        runner(pack_cmd)
+
+        verify_cmd = build_verify_manifest_cmd(
+            updater_bin=updater_bin,
+            manifest_path=out_manifest_staged,
+            assets_dir=staging_out,
+        )
+        print(f"==> Running: {' '.join(verify_cmd)}", flush=True)
+        runner(verify_cmd)
+
+        emitted: list[str] = []
+        for fname in sorted(os.listdir(staging_out)):
+            src = os.path.join(staging_out, fname)
+            if not os.path.isfile(src):
+                continue
+            dst = os.path.join(out_dir, fname)
+            if os.path.exists(dst):
+                raise ValueError(
+                    f"Delta asset filename collision in release output directory: '{fname}'"
+                )
+            shutil.copy2(src, dst)
+            emitted.append(fname)
+
+    print(
+        f"==> Staged {len(emitted)} delta release file(s) (manifest={manifest_filename}) into {out_dir}",
+        flush=True,
+    )
+    return {
+        "manifest_filename": manifest_filename,
+        "emitted_files": emitted,
+        "prev_manifests_count": len(prev_manifest_paths),
+        "prev_baselines_count": len(downloaded_baselines),
+    }
+
+
+def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--install-only":
+        updater_repo = os.environ["DELTA_UPDATER_REPO"].strip()
+        updater_rev = os.environ["DELTA_UPDATER_REV"].strip()
+        install_root = os.environ["DELTA_UPDATER_INSTALL_ROOT"].strip()
+        bin_path = ensure_updater_cli(updater_repo, updater_rev, install_root)
+        bin_dir = os.path.dirname(bin_path)
+        gh_path = os.environ.get("GITHUB_PATH", "").strip()
+        if gh_path:
+            with open(gh_path, "a", encoding="utf-8") as f:
+                f.write(bin_dir + "\n")
+        return
+
+    if len(sys.argv) < 2:
+        print("Usage: delta_release.py <target_id> | --install-only", file=sys.stderr)
+        sys.exit(2)
+
+    target_id = sys.argv[1].strip()
+    cwd = os.getcwd()
+    manifest_path = os.path.join(cwd, ".pengj-templates", "ci-worker.toml")
+    if not os.path.isfile(manifest_path):
+        print(f"Missing worker manifest: {manifest_path}", file=sys.stderr)
+        sys.exit(1)
+
+    with open(manifest_path, "rb") as f:
+        cfg = tomllib.load(f)
+
+    release_cfg = cfg.get("release") or {}
+    delta_cfg_env = os.environ.get("DELTA_CONFIG_JSON", "").strip()
+    delta_cfg = (
+        resolve_delta_config(json.loads(delta_cfg_env))
+        if delta_cfg_env
+        else resolve_delta_config(release_cfg.get("delta"))
+    )
+    if not delta_cfg["enabled"]:
+        print("Delta release is disabled; skipping.")
+        return
+
+    target = None
+    for t in release_cfg.get("target") or []:
+        if str(t.get("id") or "").strip() == target_id:
+            target = t
+            break
+    if target is None:
+        print(f"Release target '{target_id}' not found in {manifest_path}", file=sys.stderr)
+        sys.exit(1)
+
+    raw_delta_root = str(target.get("delta_root") or "").strip()
+    if not raw_delta_root:
+        print(f"Release target '{target_id}' does not declare delta_root; skipping delta packing.")
+        return
+
+    delta_root = raw_delta_root if os.path.isabs(raw_delta_root) else os.path.join(cwd, raw_delta_root)
+    delta_platform = str(target.get("delta_platform") or target_id).strip() or target_id
+    explicit_full_pkg = str(target.get("full_package_asset") or "").strip()
+
+    version = os.environ["RELEASE_VERSION"].strip()
+    tag = os.environ["RELEASE_TAG"].strip()
+    is_prerelease = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+    out_dir = os.environ.get("RELEASE_OUT_DIR", "").strip() or os.path.join(cwd, "..", "release-out", target_id)
+    target_repo = os.environ.get("TARGET_REPO", "").strip()
+    public_release_repo = os.environ.get("PUBLIC_RELEASE_REPO", "").strip()
+    token = os.environ.get("TARGET_TOKEN", "").strip() or None
+    updater_bin = os.environ.get("PENGJ_UPDATER_BIN", "").strip() or shutil.which("pengj-updater") or "pengj-updater"
+
+    run_delta_pack(
+        target_id=target_id,
+        delta_root=delta_root,
+        delta_platform=delta_platform,
+        version=version,
+        tag=tag,
+        is_prerelease=is_prerelease,
+        delta_cfg=delta_cfg,
+        out_dir=out_dir,
+        target_repo=target_repo,
+        public_release_repo=public_release_repo,
+        token=token,
+        updater_bin=updater_bin,
+        explicit_full_package=explicit_full_pkg,
+    )
+
+
+if __name__ == "__main__":
+    main()
