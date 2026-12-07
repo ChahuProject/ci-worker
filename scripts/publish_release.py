@@ -95,19 +95,20 @@ def upload_asset_with_retry(token: str, upload_base_url: str, file_path: str, re
 def build_release_payload(
     *,
     tag: str,
-    sha: str,
+    sha: str | None,
     name: str,
     draft: bool,
     prerelease: bool,
     release_notes: str,
 ) -> dict:
-    payload = {
+    payload: dict = {
         "tag_name": tag,
-        "target_commitish": sha,
         "name": name,
         "draft": draft,
         "prerelease": prerelease,
     }
+    if sha and sha.strip():
+        payload["target_commitish"] = sha.strip()
     notes = (release_notes or "").strip()
     if notes:
         payload["body"] = notes
@@ -127,6 +128,7 @@ def write_summary(
     prerelease: bool,
     release_url: str | None,
     entries: list[tuple[str, int, str]],
+    mirror_release_url: str | None = None,
 ):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [
@@ -139,6 +141,8 @@ def write_summary(
     ]
     if release_url:
         lines.append(f"- **Release URL**: {release_url}")
+    if mirror_release_url:
+        lines.append(f"- **Public Mirror Release URL**: {mirror_release_url}")
     lines.extend([
         "",
         "| File | Size | SHA-256 |",
@@ -164,6 +168,7 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
     release_notes = os.environ.get("RELEASE_NOTES", "")
     assets_dir = os.environ.get("ASSETS_DIR", "release-assets").strip()
+    public_release_repo = os.environ.get("PUBLIC_RELEASE_REPO", "").strip()
 
     sums_path, entries = generate_sha256sums(assets_dir)
     print(f"Generated {sums_path} covering {len(entries)} deliverable(s).")
@@ -206,6 +211,39 @@ def main():
         print(f"Uploading asset: {fname} ({os.path.getsize(fp) / (1024 * 1024):.2f} MiB)...", flush=True)
         upload_asset_with_retry(token, upload_base, fp)
 
+    mirror_release_url: str | None = None
+    if public_release_repo and public_release_repo.lower() != repo.lower():
+        mirror_notes = str(release.get("body") or release_notes or "")
+        mirror_payload = build_release_payload(
+            tag=tag,
+            sha=None,
+            name=release_name,
+            draft=is_draft,
+            prerelease=is_prerelease,
+            release_notes=mirror_notes,
+        )
+        print(
+            f"Creating Public Mirror Release {tag} on {public_release_repo} "
+            f"(draft={is_draft}, prerelease={is_prerelease})..."
+        )
+        mirror_release = gh(
+            token,
+            "POST",
+            f"https://api.github.com/repos/{public_release_repo}/releases",
+            mirror_payload,
+        )
+        mirror_release_url = mirror_release.get("html_url", "")
+        mirror_upload_base = str(mirror_release["upload_url"]).split("{", 1)[0]
+        print(f"Created Public Mirror Release: {mirror_release_url}")
+
+        for fp in upload_files:
+            fname = os.path.basename(fp)
+            print(
+                f"Uploading mirror asset: {fname} ({os.path.getsize(fp) / (1024 * 1024):.2f} MiB)...",
+                flush=True,
+            )
+            upload_asset_with_retry(token, mirror_upload_base, fp)
+
     write_summary(
         repo=repo,
         tag=tag,
@@ -215,6 +253,7 @@ def main():
         prerelease=is_prerelease,
         release_url=release_url,
         entries=entries,
+        mirror_release_url=mirror_release_url,
     )
     print(f"Release {tag} published successfully with {len(upload_files)} asset(s).")
 

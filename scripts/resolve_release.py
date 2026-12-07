@@ -89,6 +89,7 @@ def resolve_release_plan(
     tag_prefix = str(release_cfg.get("tag_prefix", "v"))
     name_template = str(release_cfg.get("name_template", "{tag}")).strip() or "{tag}"
     stamp_cargo_version = bool(release_cfg.get("stamp_cargo_version", True))
+    public_release_repo = str(release_cfg.get("public_release_repo") or "").strip()
 
     version, tag = normalize_version(version_raw, tag_prefix, cargo_toml_text=cargo_toml_text)
     release_name = name_template.replace("{version}", version).replace("{tag}", tag)
@@ -172,6 +173,7 @@ def resolve_release_plan(
         "draft": is_draft,
         "dry_run": is_dry_run,
         "stamp_cargo_version": stamp_cargo_version,
+        "public_release_repo": public_release_repo,
         "submodules": submodules_checkout,
         "linux_entries": linux_entries,
         "windows_entries": windows_entries,
@@ -270,7 +272,8 @@ def main():
     print(
         f"Release plan: version={plan['version']} tag={plan['tag']} name='{plan['release_name']}' "
         f"prerelease={plan['is_prerelease']} draft={plan['draft']} dry_run={plan['dry_run']} "
-        f"toolchain={toolchain} linux={len(plan['linux_entries'])} windows={len(plan['windows_entries'])}"
+        f"toolchain={toolchain} public_release_repo={plan['public_release_repo'] or '-'} "
+        f"linux={len(plan['linux_entries'])} windows={len(plan['windows_entries'])}"
     )
 
     write_outputs(
@@ -286,6 +289,7 @@ def main():
             "dry_run": "true" if plan["dry_run"] else "false",
             "release_notes": in_release_notes,
             "stamp_cargo_version": "true" if plan["stamp_cargo_version"] else "false",
+            "public_release_repo": plan["public_release_repo"],
             "toolchain": toolchain,
             "submodules": plan["submodules"],
             "repo_hash": repo_hash,

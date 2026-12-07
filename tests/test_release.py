@@ -100,6 +100,28 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(len(plan["windows_entries"]), 1)
         self.assertEqual(len(plan["linux_entries"]), 0)
 
+    def test_resolve_release_plan_public_release_repo_optional(self):
+        default_plan = resolve_release.resolve_release_plan(
+            SAMPLE_MANIFEST,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+        )
+        self.assertEqual(default_plan["public_release_repo"], "")
+
+        cfg_with_mirror = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "public_release_repo": "  example-org/example-releases  ",
+            },
+        }
+        mirror_plan = resolve_release.resolve_release_plan(
+            cfg_with_mirror,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+        )
+        self.assertEqual(mirror_plan["public_release_repo"], "example-org/example-releases")
+
 
 class TestRunReleaseTarget(unittest.TestCase):
     def test_stamp_cargo_toml_version_updates_only_package_section(self):
@@ -179,6 +201,31 @@ class TestPublishRelease(unittest.TestCase):
         )
         self.assertFalse(custom_p["generate_release_notes"])
         self.assertEqual(custom_p["body"], "Custom changelog")
+
+    def test_build_release_payload_omits_target_commitish_when_sha_is_none(self):
+        mirror_p = publish_release.build_release_payload(
+            tag="v0.2.0",
+            sha=None,
+            name="Example v0.2.0",
+            draft=False,
+            prerelease=False,
+            release_notes="Mirrored notes",
+        )
+        self.assertNotIn("target_commitish", mirror_p)
+        self.assertEqual(mirror_p["tag_name"], "v0.2.0")
+        self.assertEqual(mirror_p["body"], "Mirrored notes")
+        self.assertFalse(mirror_p["generate_release_notes"])
+
+        empty_sha_p = publish_release.build_release_payload(
+            tag="v0.2.0",
+            sha="   ",
+            name="Example v0.2.0",
+            draft=True,
+            prerelease=True,
+            release_notes="",
+        )
+        self.assertNotIn("target_commitish", empty_sha_p)
+        self.assertTrue(empty_sha_p["generate_release_notes"])
 
 
 if __name__ == "__main__":

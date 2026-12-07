@@ -71,6 +71,7 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
       release_notes: ${{ steps.meta.outputs.release_notes }}
       stamp_cargo_version: ${{ steps.meta.outputs.stamp_cargo_version }}
+      public_release_repo: ${{ steps.meta.outputs.public_release_repo }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
       submodules: ${{ steps.meta.outputs.submodules }}
       repo_hash: ${{ steps.meta.outputs.repo_hash }}
@@ -264,6 +265,7 @@ jobs:
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO: ${{ needs.resolve.outputs.public_release_repo }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_NAME: ${{ needs.resolve.outputs.release_name }}
