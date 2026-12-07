@@ -71,7 +71,7 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
       release_notes: ${{ steps.meta.outputs.release_notes }}
       stamp_cargo_version: ${{ steps.meta.outputs.stamp_cargo_version }}
-      public_release_repo: ${{ steps.meta.outputs.public_release_repo }}
+      public_release_repo_b64: ${{ steps.meta.outputs.public_release_repo_b64 }}
       delta_enabled: ${{ steps.meta.outputs.delta_enabled }}
       delta_updater_repo: ${{ steps.meta.outputs.delta_updater_repo }}
       delta_updater_rev: ${{ steps.meta.outputs.delta_updater_rev }}
@@ -204,7 +204,7 @@ jobs:
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
-          PUBLIC_RELEASE_REPO: ${{ needs.resolve.outputs.public_release_repo }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
@@ -320,7 +320,7 @@ jobs:
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
-          PUBLIC_RELEASE_REPO: ${{ needs.resolve.outputs.public_release_repo }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
@@ -361,7 +361,7 @@ jobs:
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
-          PUBLIC_RELEASE_REPO: ${{ needs.resolve.outputs.public_release_repo }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_NAME: ${{ needs.resolve.outputs.release_name }}

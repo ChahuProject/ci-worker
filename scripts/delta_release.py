@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from resolve_release import resolve_delta_config
+from resolve_release import decode_public_release_repo, resolve_delta_config
 
 LZ_MAGIC = b"PJLZ1"
 LZ_HEADER_LEN = 13
@@ -667,7 +667,13 @@ def main():
     is_prerelease = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
     out_dir = os.environ.get("RELEASE_OUT_DIR", "").strip() or os.path.join(cwd, "..", "release-out", target_id)
     target_repo = os.environ.get("TARGET_REPO", "").strip()
-    public_release_repo = os.environ.get("PUBLIC_RELEASE_REPO", "").strip()
+    public_release_repo = (
+        decode_public_release_repo(
+            os.environ.get("PUBLIC_RELEASE_REPO", ""),
+            os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
+        )
+        or str(release_cfg.get("public_release_repo") or "").strip()
+    )
     token = os.environ.get("TARGET_TOKEN", "").strip() or None
     updater_bin = os.environ.get("PENGJ_UPDATER_BIN", "").strip() or shutil.which("pengj-updater") or "pengj-updater"
 

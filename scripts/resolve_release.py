@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Resolve target commit, release version, and `[release]` manifest into dynamic GHA matrices."""
+import base64
 import hashlib
 import json
 import os
@@ -27,6 +28,32 @@ DEFAULT_DELTA_COMPRESSION = "lz"
 DEFAULT_DELTA_MANIFEST_PREFIX = "update-manifest"
 DEFAULT_DELTA_UPDATER_REPO = "https://github.com/pengjiaxusz/pengj-updater.git"
 DEFAULT_DELTA_UPDATER_REV = "main"
+
+
+
+def encode_public_release_repo(repo: str) -> str:
+    """Base64-encode public_release_repo for GHA job outputs.
+
+    GitHub Actions silently drops any job output whose plaintext value contains a
+    registered secret as a substring (e.g. TARGET_REPO='org/app' inside
+    public_release_repo='org/app-releases'). Base64 encoding prevents false-positive
+    secret masking across job boundaries.
+    """
+    cleaned = (repo or "").strip()
+    if not cleaned:
+        return ""
+    return base64.b64encode(cleaned.encode("utf-8")).decode("ascii")
+
+
+def decode_public_release_repo(raw_plain: str = "", raw_b64: str = "") -> str:
+    """Resolve public_release_repo from plaintext or Base64-encoded env value."""
+    plain = (raw_plain or "").strip()
+    if plain:
+        return plain
+    encoded = (raw_b64 or "").strip()
+    if not encoded:
+        return ""
+    return base64.b64decode(encoded.encode("ascii")).decode("utf-8").strip()
 
 
 def normalize_version(raw_version: str, tag_prefix: str, cargo_toml_text: str | None = None) -> tuple[str, str]:
@@ -382,6 +409,32 @@ def main():
             if e.code != 404:
                 raise
 
+        pub_repo = plan["public_release_repo"]
+        if pub_repo and pub_repo.lower() != repo.lower():
+            pub_info = gh(token, "GET", f"https://api.github.com/repos/{pub_repo}")
+            pub_perms = pub_info.get("permissions")
+            pub_push = pub_perms.get("push") if isinstance(pub_perms, dict) else None
+            if pub_push is False:
+                print(
+                    f"Error: TARGET_TOKEN lacks write (Contents: Read and write) permission on "
+                    f"public_release_repo '{pub_repo}'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            try:
+                pub_existing = gh(token, "GET", f"https://api.github.com/repos/{pub_repo}/releases/tags/{plan['tag']}")
+                if pub_existing and not pub_existing.get("draft", False):
+                    print(
+                        f"Error: Published GitHub Release already exists on public_release_repo '{pub_repo}' "
+                        f"for tag '{plan['tag']}' ({pub_existing.get('html_url')}). "
+                        "Bump the version or delete the existing release first.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+
     toolchain = detect_toolchain(token, repo, sha, cfg)
     delta_cfg = plan["delta"]
     print(
@@ -405,7 +458,7 @@ def main():
             "dry_run": "true" if plan["dry_run"] else "false",
             "release_notes": in_release_notes,
             "stamp_cargo_version": "true" if plan["stamp_cargo_version"] else "false",
-            "public_release_repo": plan["public_release_repo"],
+            "public_release_repo_b64": encode_public_release_repo(plan["public_release_repo"]),
             "delta_enabled": "true" if plan["delta_enabled"] else "false",
             "delta_updater_repo": delta_cfg["updater_repo"],
             "delta_updater_rev": delta_cfg["updater_rev"],

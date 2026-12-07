@@ -127,6 +127,17 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(len(plan["windows_entries"]), 1)
         self.assertEqual(len(plan["linux_entries"]), 0)
 
+    def test_encode_decode_public_release_repo_avoids_target_repo_substring(self):
+        target_repo = "example-org/app"
+        public_repo = "example-org/app-releases"
+        encoded = resolve_release.encode_public_release_repo(public_repo)
+        self.assertTrue(encoded)
+        self.assertNotIn(target_repo, encoded)
+        self.assertEqual(resolve_release.decode_public_release_repo("", encoded), public_repo)
+        self.assertEqual(resolve_release.decode_public_release_repo("example-org/override", encoded), "example-org/override")
+        self.assertEqual(resolve_release.encode_public_release_repo(""), "")
+        self.assertEqual(resolve_release.decode_public_release_repo("", ""), "")
+
     def test_resolve_release_plan_public_release_repo_optional(self):
         default_plan = resolve_release.resolve_release_plan(
             SAMPLE_MANIFEST,
@@ -588,6 +599,13 @@ class TestWorkflowYamlValidity(unittest.TestCase):
         self.assertIn('delta_release.py "${{ matrix.target.id }}"', release_wf)
         for slot in range(4):
             self.assertIn(f"matrix.target.extra_cache_{slot}_path", release_wf)
+        self.assertIn("public_release_repo_b64: ${{ steps.meta.outputs.public_release_repo_b64 }}", release_wf)
+        self.assertNotIn("steps.meta.outputs.public_release_repo}", release_wf)
+        self.assertNotIn("steps.meta.outputs.public_release_repo ", release_wf)
+        self.assertEqual(
+            release_wf.count("PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}"),
+            3,
+        )
 
 
 if __name__ == "__main__":

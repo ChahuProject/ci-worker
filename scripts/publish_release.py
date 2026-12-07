@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from resolve_release import decode_public_release_repo
 from resolve_worker import gh
 
 
@@ -170,7 +171,10 @@ def main():
     dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
     release_notes = os.environ.get("RELEASE_NOTES", "")
     assets_dir = os.environ.get("ASSETS_DIR", "release-assets").strip()
-    public_release_repo = os.environ.get("PUBLIC_RELEASE_REPO", "").strip()
+    public_release_repo = decode_public_release_repo(
+        os.environ.get("PUBLIC_RELEASE_REPO", ""),
+        os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
+    )
 
     sums_path, entries = generate_sha256sums(assets_dir)
     print(f"Generated {sums_path} covering {len(entries)} deliverable(s).")
