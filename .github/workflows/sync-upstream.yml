@@ -1,0 +1,29 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge Upstream main
+    if: github.repository != 'pengjiaxusz/ci-worker'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync fork main branch with pengjiaxusz/ci-worker
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "Syncing ${REPO}:main with upstream pengjiaxusz/ci-worker..."
+          gh api -X POST "repos/${REPO}/merge-upstream" -f branch=main

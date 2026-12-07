@@ -252,6 +252,42 @@ jobs:
       - name: Enable sccache
         if: matrix.job.sccache == true
         uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Configure sccache backend
+        if: matrix.job.sccache == true
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_REGION: ${{ secrets.R2_REGION }}
+          R2_RW_ACCESS_KEY_ID: ${{ secrets.R2_RW_ACCESS_KEY_ID }}
+          R2_RW_SECRET_ACCESS_KEY: ${{ secrets.R2_RW_SECRET_ACCESS_KEY }}
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          SAVE_CACHE: ${{ matrix.job.save_cache }}
+          REPO_HASH: ${{ needs.resolve.outputs.repo_hash }}
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          if [ -n "$R2_BUCKET" ]; then
+            echo "SCCACHE_BUCKET=$R2_BUCKET" >> "$GITHUB_ENV"
+            if [ -n "$R2_ENDPOINT" ]; then
+              echo "SCCACHE_ENDPOINT=$R2_ENDPOINT" >> "$GITHUB_ENV"
+            fi
+            echo "SCCACHE_REGION=${R2_REGION:-auto}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=sccache/${REPO_HASH}/" >> "$GITHUB_ENV"
+            if [ "$SAVE_CACHE" = "true" ]; then
+              echo "SCCACHE_S3_RW_MODE=READ_WRITE" >> "$GITHUB_ENV"
+              echo "AWS_ACCESS_KEY_ID=$R2_RW_ACCESS_KEY_ID" >> "$GITHUB_ENV"
+              echo "AWS_SECRET_ACCESS_KEY=$R2_RW_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
+              echo "Configured R2/S3 sccache backend (READ_WRITE)"
+            else
+              echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+              echo "AWS_ACCESS_KEY_ID=$R2_RO_ACCESS_KEY_ID" >> "$GITHUB_ENV"
+              echo "AWS_SECRET_ACCESS_KEY=$R2_RO_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
+              echo "Configured R2/S3 sccache backend (READ_ONLY)"
+            fi
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "Configured GitHub Actions sccache backend (fallback)"
+          fi
       - name: Rust cache
         if: matrix.job.rust_cache == true
         uses: Swatinem/rust-cache@v2
@@ -259,6 +295,7 @@ jobs:
           workspaces: target
           shared-key: ${{ matrix.job.cache_shared_key }}
           save-if: ${{ matrix.job.save_cache }}
+          cache-targets: ${{ matrix.job.rust_cache_targets }}
           cache-on-failure: true
       - name: Extra cache 1
         if: matrix.job.extra_cache_0_path != ''
@@ -288,13 +325,24 @@ jobs:
         working-directory: target
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
-          RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
-          SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
           TEST_FILTER: ${{ needs.resolve.outputs.test_filter }}
         run: python3 ../worker/scripts/run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
       - name: Show sccache stats
         if: always() && matrix.job.sccache == true
         run: sccache --show-stats || true
+      - name: Upload private artifacts
+        if: always() && (toJSON(matrix.job.artifacts) != '[]' || toJSON(matrix.job.artifacts_on_failure) != '[]')
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          JOB_ID: ${{ matrix.job.id }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACTS_JSON: ${{ toJSON(matrix.job.artifacts) }}
+          ARTIFACTS_ON_FAILURE_JSON: ${{ toJSON(matrix.job.artifacts_on_failure) }}
+          WORKSPACE_DIR: target
+        run: python3 worker/scripts/upload_private_artifacts.py
       - name: Report commit status
         if: always() && needs.resolve.outputs.report_status == 'true'
         env:
@@ -357,6 +405,44 @@ jobs:
       - name: Enable sccache
         if: matrix.job.sccache == true
         uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Configure sccache backend
+        if: matrix.job.sccache == true
+        shell: pwsh
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_REGION: ${{ secrets.R2_REGION }}
+          R2_RW_ACCESS_KEY_ID: ${{ secrets.R2_RW_ACCESS_KEY_ID }}
+          R2_RW_SECRET_ACCESS_KEY: ${{ secrets.R2_RW_SECRET_ACCESS_KEY }}
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          SAVE_CACHE: ${{ matrix.job.save_cache }}
+          REPO_HASH: ${{ needs.resolve.outputs.repo_hash }}
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTC_WRAPPER=sccache"
+          if (-not [string]::IsNullOrEmpty($env:R2_BUCKET)) {
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_BUCKET=$env:R2_BUCKET"
+            if (-not [string]::IsNullOrEmpty($env:R2_ENDPOINT)) {
+              Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_ENDPOINT=$env:R2_ENDPOINT"
+            }
+            $region = if ([string]::IsNullOrEmpty($env:R2_REGION)) { "auto" } else { $env:R2_REGION }
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_REGION=$region"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_S3_KEY_PREFIX=sccache/$env:REPO_HASH/"
+            if ($env:SAVE_CACHE -eq "true") {
+              Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_S3_RW_MODE=READ_WRITE"
+              Add-Content -Path $env:GITHUB_ENV -Value "AWS_ACCESS_KEY_ID=$env:R2_RW_ACCESS_KEY_ID"
+              Add-Content -Path $env:GITHUB_ENV -Value "AWS_SECRET_ACCESS_KEY=$env:R2_RW_SECRET_ACCESS_KEY"
+              Write-Output "Configured R2/S3 sccache backend (READ_WRITE)"
+            } else {
+              Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_S3_RW_MODE=READ_ONLY"
+              Add-Content -Path $env:GITHUB_ENV -Value "AWS_ACCESS_KEY_ID=$env:R2_RO_ACCESS_KEY_ID"
+              Add-Content -Path $env:GITHUB_ENV -Value "AWS_SECRET_ACCESS_KEY=$env:R2_RO_SECRET_ACCESS_KEY"
+              Write-Output "Configured R2/S3 sccache backend (READ_ONLY)"
+            }
+          } else {
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_GHA_ENABLED=true"
+            Write-Output "Configured GitHub Actions sccache backend (fallback)"
+          }
       - name: Rust cache
         if: matrix.job.rust_cache == true
         uses: Swatinem/rust-cache@v2
@@ -364,6 +450,7 @@ jobs:
           workspaces: target
           shared-key: ${{ matrix.job.cache_shared_key }}
           save-if: ${{ matrix.job.save_cache }}
+          cache-targets: ${{ matrix.job.rust_cache_targets }}
           cache-on-failure: true
       - name: Extra cache 1
         if: matrix.job.extra_cache_0_path != ''
@@ -394,8 +481,6 @@ jobs:
         shell: pwsh
         env:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
-          RUSTC_WRAPPER: ${{ matrix.job.sccache && 'sccache' || '' }}
-          SCCACHE_GHA_ENABLED: ${{ matrix.job.sccache && 'true' || '' }}
           TEST_FILTER: ${{ needs.resolve.outputs.test_filter }}
         run: python ..\worker\scripts\run_worker_job.py "${{ matrix.job.source_job_id }}" "${{ matrix.job.partition }}"
       - name: Show sccache stats
@@ -403,6 +488,20 @@ jobs:
         shell: pwsh
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
+      - name: Upload private artifacts
+        if: always() && (toJSON(matrix.job.artifacts) != '[]' || toJSON(matrix.job.artifacts_on_failure) != '[]')
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          JOB_ID: ${{ matrix.job.id }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACTS_JSON: ${{ toJSON(matrix.job.artifacts) }}
+          ARTIFACTS_ON_FAILURE_JSON: ${{ toJSON(matrix.job.artifacts_on_failure) }}
+          WORKSPACE_DIR: target
+        run: python worker\scripts\upload_private_artifacts.py
       - name: Report commit status
         if: always() && needs.resolve.outputs.report_status == 'true'
         shell: pwsh

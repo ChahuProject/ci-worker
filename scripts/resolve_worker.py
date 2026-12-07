@@ -23,6 +23,17 @@ def _normalize_cache_path(raw_path: str) -> str:
     return f"target/{p}"
 
 
+def _normalize_str_list(raw) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        val = raw.strip()
+        return [val] if val else []
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return []
+
+
 def resolve_extra_caches(extra_caches: list[dict] | None, max_slots: int = MAX_EXTRA_CACHES) -> dict[str, str]:
     """Normalize up to `max_slots` [[job.extra_cache]] entries into flat matrix/output fields."""
     items = [c for c in (extra_caches or []) if isinstance(c, dict)]
@@ -323,6 +334,9 @@ def resolve_plan(
             ref, default_branch, save_cache_branches, job.get("save_cache")
         )
 
+        artifacts = _normalize_str_list(job.get("artifacts"))
+        artifacts_on_failure = _normalize_str_list(job.get("artifacts_on_failure"))
+
         base_entry = {
             "id": job_id,
             "name": str(job.get("name") or job_id),
@@ -330,10 +344,13 @@ def resolve_plan(
             "timeout_minutes": int(job.get("timeout_minutes") or 30),
             "apt_packages": " ".join(job.get("apt_packages") or []),
             "rust_cache": bool(job.get("rust_cache", True)),
+            "rust_cache_targets": bool(job.get("rust_cache_targets", True)),
             "cache_shared_key": shared_key,
             "save_cache": save_cache,
             "sccache": bool(job.get("sccache", False)),
             "nextest": bool(job.get("nextest", False)),
+            "artifacts": artifacts,
+            "artifacts_on_failure": artifacts_on_failure,
             **extra_cache_fields,
             "partition": "",
         }

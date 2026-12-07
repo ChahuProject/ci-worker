@@ -11,13 +11,23 @@ DEFAULT_TTL_DAYS = 7
 DEFAULT_KEEP_PER_PREFIX = 3
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB soft cap
 
+_SCCACHE_KEY_RE = re.compile(r"^sccache(?:[-_/]|$)", re.IGNORECASE)
+
+
+def is_sccache_key(key: str) -> bool:
+    """Return True if a GitHub Actions cache key belongs to sccache."""
+    return bool(_SCCACHE_KEY_RE.match((key or "").strip()))
+
 
 def prefix_of(key: str) -> str:
-    """Group Swatinem/rust-cache keys by stripping trailing lock/commit hashes."""
-    m = re.match(r"^(v0-rust-.+?-(?:Linux|Windows_NT|macOS)-[a-zA-Z0-9_]+)", key)
+    """Group Swatinem/rust-cache and sccache keys into logical cache prefixes."""
+    raw = (key or "").strip()
+    m = re.match(r"^(v0-rust-.+?-(?:Linux|Windows_NT|macOS)-[a-zA-Z0-9_]+)", raw)
     if m:
         return m.group(1)
-    return key
+    if is_sccache_key(raw):
+        return "sccache"
+    return raw
 
 
 def parse_utc_timestamp(ts: str | None) -> datetime | None:
@@ -46,9 +56,11 @@ def select_caches_to_delete(
     """Select stale caches to delete:
     1. Force-evict any cache whose last_accessed_at (fallback created_at) is older than ttl_days
        (even if it is the sole entry for a renamed/abandoned prefix).
-    2. Keep at most keep_per_prefix newest entries per prefix among remaining active caches.
-    3. If remaining kept bytes still exceed max_bytes, trim oldest trimmable entries
-       (preserving at least 1 newest entry per active prefix).
+    2. For non-sccache prefixes, keep at most keep_per_prefix newest entries per prefix among
+       remaining active caches. Active sccache entries are kept intact unless total bytes exceed
+       max_bytes, since sccache stores many fine-grained object entries.
+    3. If remaining kept bytes still exceed max_bytes, trim oldest trimmable entries (LRU)
+       across both non-newest rust-cache entries and all sccache entries until <= max_bytes.
     """
     if now is None:
         now = datetime.now(timezone.utc)
@@ -67,10 +79,15 @@ def select_caches_to_delete(
             active.append(c)
 
     groups: dict[str, list[dict]] = {}
+    sccache_entries: list[dict] = []
     for c in active:
-        groups.setdefault(prefix_of(c.get("key", "")), []).append(c)
+        key = c.get("key", "")
+        if is_sccache_key(key):
+            sccache_entries.append(c)
+        else:
+            groups.setdefault(prefix_of(key), []).append(c)
 
-    kept: list[dict] = []
+    kept: list[dict] = list(sccache_entries)
     for items in groups.values():
         items.sort(key=lambda x: x.get("last_accessed_at") or x.get("created_at") or "", reverse=True)
         kept.extend(items[:keep_per_prefix])
@@ -78,7 +95,7 @@ def select_caches_to_delete(
 
     kept_bytes = sum(c.get("size_in_bytes", 0) for c in kept)
     if kept_bytes > max_bytes:
-        trimmable: list[dict] = []
+        trimmable: list[dict] = list(sccache_entries)
         for items in groups.values():
             items.sort(key=lambda x: x.get("last_accessed_at") or x.get("created_at") or "", reverse=True)
             trimmable.extend(items[1:keep_per_prefix])

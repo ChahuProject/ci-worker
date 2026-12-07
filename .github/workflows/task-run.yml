@@ -1,0 +1,355 @@
+name: Named On-Demand Task Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'Task ID declared under [[task]] in .pengj-templates/ci-worker.toml'
+        required: true
+        type: string
+      params:
+        description: 'JSON object string of task parameters (injected as TASK_PARAM_<UPPER_KEY>)'
+        required: false
+        default: '{}'
+        type: string
+      sha:
+        description: 'Target commit SHA (leave empty for ref or default branch HEAD)'
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: 'Target branch or ref (leave empty for target repo default branch)'
+        required: false
+        default: ''
+        type: string
+  repository_dispatch:
+    types: [run-task]
+
+permissions: {}
+
+concurrency:
+  group: task-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  resolve:
+    name: Resolve Task Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      task_id: ${{ steps.meta.outputs.task_id }}
+      task_name: ${{ steps.meta.outputs.task_name }}
+      sha: ${{ steps.meta.outputs.sha }}
+      ref: ${{ steps.meta.outputs.ref }}
+      repo_hash: ${{ steps.meta.outputs.repo_hash }}
+      env_preset: ${{ steps.meta.outputs.env_preset }}
+      runs_on: ${{ steps.meta.outputs.runs_on }}
+      is_windows: ${{ steps.meta.outputs.is_windows }}
+      setup_rust: ${{ steps.meta.outputs.setup_rust }}
+      toolchain: ${{ steps.meta.outputs.toolchain }}
+      submodules: ${{ steps.meta.outputs.submodules }}
+      apt_packages: ${{ steps.meta.outputs.apt_packages }}
+      rust_cache: ${{ steps.meta.outputs.rust_cache }}
+      rust_cache_targets: ${{ steps.meta.outputs.rust_cache_targets }}
+      cache_shared_key: ${{ steps.meta.outputs.cache_shared_key }}
+      sccache: ${{ steps.meta.outputs.sccache }}
+      nextest: ${{ steps.meta.outputs.nextest }}
+      timeout_minutes: ${{ steps.meta.outputs.timeout_minutes }}
+      params_env_json: ${{ steps.meta.outputs.params_env_json }}
+      artifacts_json: ${{ steps.meta.outputs.artifacts_json }}
+      artifacts_on_failure_json: ${{ steps.meta.outputs.artifacts_on_failure_json }}
+      run_url: ${{ steps.meta.outputs.run_url }}
+      extra_cache_0_path: ${{ steps.meta.outputs.extra_cache_0_path }}
+      extra_cache_0_key: ${{ steps.meta.outputs.extra_cache_0_key }}
+      extra_cache_1_path: ${{ steps.meta.outputs.extra_cache_1_path }}
+      extra_cache_1_key: ${{ steps.meta.outputs.extra_cache_1_key }}
+      extra_cache_2_path: ${{ steps.meta.outputs.extra_cache_2_path }}
+      extra_cache_2_key: ${{ steps.meta.outputs.extra_cache_2_key }}
+      extra_cache_3_path: ${{ steps.meta.outputs.extra_cache_3_path }}
+      extra_cache_3_key: ${{ steps.meta.outputs.extra_cache_3_key }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Resolve task manifest & validate params
+        id: meta
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          IN_TASK: ${{ inputs.task || github.event.client_payload.task || '' }}
+          IN_PARAMS: ${{ inputs.params != '' && inputs.params || (github.event.client_payload.params && toJSON(github.event.client_payload.params)) || '{}' }}
+          IN_SHA: ${{ inputs.sha || github.event.client_payload.sha || '' }}
+          IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
+          RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/resolve_task.py
+
+  run-linux:
+    name: Task Linux (${{ needs.resolve.outputs.task_name || needs.resolve.outputs.task_id }})
+    needs: resolve
+    if: needs.resolve.outputs.is_windows == 'false'
+    runs-on: ${{ needs.resolve.outputs.runs_on }}
+    timeout-minutes: ${{ fromJSON(needs.resolve.outputs.timeout_minutes) }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ secrets.TARGET_TOKEN }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          submodules: ${{ needs.resolve.outputs.submodules }}
+          path: target
+          persist-credentials: false
+      - name: Scrub git credentials from target checkout
+        run: |
+          python3 -c 'import sys; sys.path.insert(0, "worker/scripts"); import run_adhoc; run_adhoc.sanitize_git_config("target/.git/config")'
+      - name: Install apt packages
+        if: needs.resolve.outputs.apt_packages != ''
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ${{ needs.resolve.outputs.apt_packages }}
+      - name: Install Rust toolchain
+        if: needs.resolve.outputs.setup_rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+          components: clippy, rustfmt
+      - name: Install cargo-nextest
+        if: needs.resolve.outputs.nextest == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Enable sccache
+        if: needs.resolve.outputs.sccache == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Configure sccache backend (read-only)
+        if: needs.resolve.outputs.sccache == 'true'
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_REGION: ${{ secrets.R2_REGION }}
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          REPO_HASH: ${{ needs.resolve.outputs.repo_hash }}
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          if [ -n "$R2_BUCKET" ]; then
+            echo "SCCACHE_BUCKET=$R2_BUCKET" >> "$GITHUB_ENV"
+            if [ -n "$R2_ENDPOINT" ]; then
+              echo "SCCACHE_ENDPOINT=$R2_ENDPOINT" >> "$GITHUB_ENV"
+            fi
+            echo "SCCACHE_REGION=${R2_REGION:-auto}" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_KEY_PREFIX=sccache/${REPO_HASH}/" >> "$GITHUB_ENV"
+            echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"
+            echo "AWS_ACCESS_KEY_ID=$R2_RO_ACCESS_KEY_ID" >> "$GITHUB_ENV"
+            echo "AWS_SECRET_ACCESS_KEY=$R2_RO_SECRET_ACCESS_KEY" >> "$GITHUB_ENV"
+            echo "Configured R2/S3 sccache backend (READ_ONLY)"
+          else
+            echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+            echo "Configured GitHub Actions sccache backend (fallback)"
+          fi
+      - name: Rust cache (read-only)
+        if: needs.resolve.outputs.rust_cache == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ needs.resolve.outputs.cache_shared_key }}
+          save-if: false
+          cache-targets: ${{ needs.resolve.outputs.rust_cache_targets == 'true' }}
+      - name: Extra cache 1 (read-only)
+        if: needs.resolve.outputs.extra_cache_0_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_0_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_0_key }}
+      - name: Extra cache 2 (read-only)
+        if: needs.resolve.outputs.extra_cache_1_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_1_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_1_key }}
+      - name: Extra cache 3 (read-only)
+        if: needs.resolve.outputs.extra_cache_2_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_2_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_2_key }}
+      - name: Extra cache 4 (read-only)
+        if: needs.resolve.outputs.extra_cache_3_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_3_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_3_key }}
+      - name: Run named task
+        working-directory: target
+        env:
+          TASK_ID: ${{ needs.resolve.outputs.task_id }}
+          TASK_ENV_PRESET: ${{ needs.resolve.outputs.env_preset }}
+          TASK_SHA: ${{ needs.resolve.outputs.sha }}
+          TASK_REF: ${{ needs.resolve.outputs.ref }}
+          TASK_RUNNER: ${{ needs.resolve.outputs.runs_on }}
+          TASK_PARAMS_ENV_JSON: ${{ needs.resolve.outputs.params_env_json }}
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+        run: python3 ../worker/scripts/run_task.py "${{ needs.resolve.outputs.task_id }}"
+      - name: Show sccache stats
+        if: always() && needs.resolve.outputs.sccache == 'true'
+        run: sccache --show-stats || true
+      - name: Upload private artifacts
+        if: always() && (needs.resolve.outputs.artifacts_json != '[]' || needs.resolve.outputs.artifacts_on_failure_json != '[]')
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          JOB_ID: task-${{ needs.resolve.outputs.task_id }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACTS_JSON: ${{ needs.resolve.outputs.artifacts_json }}
+          ARTIFACTS_ON_FAILURE_JSON: ${{ needs.resolve.outputs.artifacts_on_failure_json }}
+          WORKSPACE_DIR: target
+        run: python3 worker/scripts/upload_private_artifacts.py
+
+  run-windows:
+    name: Task Windows (${{ needs.resolve.outputs.task_name || needs.resolve.outputs.task_id }})
+    needs: resolve
+    if: needs.resolve.outputs.is_windows == 'true'
+    runs-on: ${{ needs.resolve.outputs.runs_on }}
+    timeout-minutes: ${{ fromJSON(needs.resolve.outputs.timeout_minutes) }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ secrets.TARGET_TOKEN }}
+          ref: ${{ needs.resolve.outputs.sha }}
+          submodules: ${{ needs.resolve.outputs.submodules }}
+          path: target
+          persist-credentials: false
+      - name: Scrub git credentials from target checkout
+        shell: pwsh
+        run: |
+          python -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+      - name: Install Rust toolchain
+        if: needs.resolve.outputs.setup_rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ needs.resolve.outputs.toolchain }}
+          components: clippy, rustfmt
+      - name: Install cargo-nextest
+        if: needs.resolve.outputs.nextest == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Enable sccache
+        if: needs.resolve.outputs.sccache == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Configure sccache backend (read-only)
+        if: needs.resolve.outputs.sccache == 'true'
+        shell: pwsh
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_REGION: ${{ secrets.R2_REGION }}
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          REPO_HASH: ${{ needs.resolve.outputs.repo_hash }}
+        run: |
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTC_WRAPPER=sccache"
+          if (-not [string]::IsNullOrEmpty($env:R2_BUCKET)) {
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_BUCKET=$env:R2_BUCKET"
+            if (-not [string]::IsNullOrEmpty($env:R2_ENDPOINT)) {
+              Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_ENDPOINT=$env:R2_ENDPOINT"
+            }
+            $region = if ([string]::IsNullOrEmpty($env:R2_REGION)) { "auto" } else { $env:R2_REGION }
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_REGION=$region"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_S3_KEY_PREFIX=sccache/$env:REPO_HASH/"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_S3_RW_MODE=READ_ONLY"
+            Add-Content -Path $env:GITHUB_ENV -Value "AWS_ACCESS_KEY_ID=$env:R2_RO_ACCESS_KEY_ID"
+            Add-Content -Path $env:GITHUB_ENV -Value "AWS_SECRET_ACCESS_KEY=$env:R2_RO_SECRET_ACCESS_KEY"
+            Write-Output "Configured R2/S3 sccache backend (READ_ONLY)"
+          } else {
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_GHA_ENABLED=true"
+            Write-Output "Configured GitHub Actions sccache backend (fallback)"
+          }
+      - name: Rust cache (read-only)
+        if: needs.resolve.outputs.rust_cache == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ needs.resolve.outputs.cache_shared_key }}
+          save-if: false
+          cache-targets: ${{ needs.resolve.outputs.rust_cache_targets == 'true' }}
+      - name: Extra cache 1 (read-only)
+        if: needs.resolve.outputs.extra_cache_0_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_0_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_0_key }}
+      - name: Extra cache 2 (read-only)
+        if: needs.resolve.outputs.extra_cache_1_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_1_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_1_key }}
+      - name: Extra cache 3 (read-only)
+        if: needs.resolve.outputs.extra_cache_2_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_2_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_2_key }}
+      - name: Extra cache 4 (read-only)
+        if: needs.resolve.outputs.extra_cache_3_path != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ needs.resolve.outputs.extra_cache_3_path }}
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_3_key }}
+      - name: Run named task
+        working-directory: target
+        shell: pwsh
+        env:
+          TASK_ID: ${{ needs.resolve.outputs.task_id }}
+          TASK_ENV_PRESET: ${{ needs.resolve.outputs.env_preset }}
+          TASK_SHA: ${{ needs.resolve.outputs.sha }}
+          TASK_REF: ${{ needs.resolve.outputs.ref }}
+          TASK_RUNNER: ${{ needs.resolve.outputs.runs_on }}
+          TASK_PARAMS_ENV_JSON: ${{ needs.resolve.outputs.params_env_json }}
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+        run: python ..\worker\scripts\run_task.py "${{ needs.resolve.outputs.task_id }}"
+      - name: Show sccache stats
+        if: always() && needs.resolve.outputs.sccache == 'true'
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
+      - name: Upload private artifacts
+        if: always() && (needs.resolve.outputs.artifacts_json != '[]' || needs.resolve.outputs.artifacts_on_failure_json != '[]')
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          JOB_ID: task-${{ needs.resolve.outputs.task_id }}
+          COMMIT_SHA: ${{ needs.resolve.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACTS_JSON: ${{ needs.resolve.outputs.artifacts_json }}
+          ARTIFACTS_ON_FAILURE_JSON: ${{ needs.resolve.outputs.artifacts_on_failure_json }}
+          WORKSPACE_DIR: target
+        run: python worker\scripts\upload_private_artifacts.py
