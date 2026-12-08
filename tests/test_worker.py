@@ -437,6 +437,7 @@ commands = [
             self.assertIn(chinese_filter, stdout_text)
             self.assertIn("skipped 1 non-test command(s)", stdout_text)
 
+    @unittest.skipUnless((Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci-run.yml").exists(), "ci-run.yml retired in favor of Live DevBox Pool")
     def test_ci_run_workflow_enforces_pythonutf8(self):
         repo_root = Path(__file__).resolve().parent.parent
         wf = (repo_root / ".github" / "workflows" / "ci-run.yml").read_text(encoding="utf-8")

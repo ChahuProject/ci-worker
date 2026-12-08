@@ -333,6 +333,7 @@ class TestWatchCiFiltering(unittest.TestCase):
 
 
 class TestAdhocWorkflowGuardrails(unittest.TestCase):
+    @unittest.skipUnless((REPO_ROOT / ".github" / "workflows" / "adhoc-run.yml").exists(), "adhoc-run.yml retired in favor of Live DevBox Pool")
     def test_adhoc_workflow_static_security_guardrails(self):
         wf = (REPO_ROOT / ".github" / "workflows" / "adhoc-run.yml").read_text(encoding="utf-8")
         self.assertIn("permissions: {}", wf)

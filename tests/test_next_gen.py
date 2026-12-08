@@ -463,6 +463,7 @@ class TestWatchCiCommentCommands(unittest.TestCase):
 
 
 class TestWorkflowGuardrailsNextGen(unittest.TestCase):
+    @unittest.skipUnless((REPO_ROOT / ".github" / "workflows" / "ci-run.yml").exists(), "ci-run.yml retired in favor of Live DevBox Pool")
     def test_ci_run_r2_sccache_and_private_artifacts(self):
         wf = (REPO_ROOT / ".github" / "workflows" / "ci-run.yml").read_text(encoding="utf-8")
         for needle in (
@@ -482,6 +483,7 @@ class TestWorkflowGuardrailsNextGen(unittest.TestCase):
         ):
             self.assertIn(needle, wf)
 
+    @unittest.skipUnless((REPO_ROOT / ".github" / "workflows" / "task-run.yml").exists(), "task-run.yml retired in favor of Live DevBox Pool")
     def test_task_run_security_guardrails(self):
         wf = (REPO_ROOT / ".github" / "workflows" / "task-run.yml").read_text(encoding="utf-8")
         self.assertIn("permissions: {}", wf)
