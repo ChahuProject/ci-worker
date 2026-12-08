@@ -1,7 +1,11 @@
 from datetime import datetime, timedelta, timezone
+import io
 import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
 if SCRIPTS_DIR not in sys.path:
@@ -292,6 +296,152 @@ class TestPruneCachesTTL(unittest.TestCase):
         )
         self.assertEqual([c["id"] for c in to_delete], [4, 3, 2])
 
+
+
+class TestRunWorkerJobUtf8(unittest.TestCase):
+    def test_chinese_test_filter_selection_and_partition_command(self):
+        chinese_filter = "test(中文渲染_字体回退)"
+        cmds = [
+            "cargo clippy --workspace -- -D warnings",
+            "cargo nextest run --workspace --profile ci",
+            "cargo test -p ui -- --nocapture",
+            "pengj-templates-cli test-part run --dir . --partition ui --profile ci --with-doc",
+        ]
+        selected = rwj.select_commands_for_job(cmds, chinese_filter)
+        self.assertEqual(
+            selected,
+            [
+                f'cargo nextest run --workspace --profile ci -E "{chinese_filter}"',
+                f'cargo test -p ui "{chinese_filter}" -- --nocapture',
+                f'pengj-templates-cli test-part run --dir . --partition ui --profile ci -- -E "{chinese_filter}"',
+            ],
+        )
+        self.assertEqual(
+            rwj.build_partition_command("ui-core", with_doc=True, test_filter=chinese_filter),
+            f'pengj-templates-cli test-part run --dir . --partition ui-core --profile ci -- -E "{chinese_filter}"',
+        )
+
+    def test_ensure_utf8_env_forces_pythonutf8(self):
+        env = rwj.ensure_utf8_env({"TEST_FILTER": "test(中文用例)", "PYTHONUTF8": "0"})
+        self.assertEqual(env["PYTHONUTF8"], "1")
+        self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(env["TEST_FILTER"], "test(中文用例)")
+
+    def test_safe_print_handles_cp1252_stream_without_unicode_encode_error(self):
+        raw_buf = io.BytesIO()
+        cp1252_stream = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+        with self.assertRaises(UnicodeEncodeError):
+            cp1252_stream.write("test(中文用例)\n")
+        cp1252_stream.flush()
+        raw_buf.seek(0)
+        raw_buf.truncate(0)
+
+        rwj.safe_print('==> cargo nextest run -E "test(中文用例)"', file=cp1252_stream, flush=True)
+        self.assertIn("test(中文用例)", raw_buf.getvalue().decode("utf-8"))
+
+    def test_load_github_env_updates_reads_utf8_chinese_values_by_byte_offset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_env = os.path.join(tmp, "github_env")
+            gh_path = os.path.join(tmp, "github_path")
+            with open(gh_env, "w", encoding="utf-8") as f:
+                f.write("EXISTING=初始值\n")
+            with open(gh_path, "w", encoding="utf-8") as f:
+                f.write("/tmp/初始路径\n")
+
+            env_offset = os.path.getsize(gh_env)
+            path_offset = os.path.getsize(gh_path)
+
+            with open(gh_env, "a", encoding="utf-8") as f:
+                f.write("TEST_FILTER=test(中文过滤)\n")
+                f.write("MULTI<<EOF\n第一行\n第二行\nEOF\n")
+            with open(gh_path, "a", encoding="utf-8") as f:
+                f.write("/tmp/中文工具目录\n")
+
+            env = {"GITHUB_ENV": gh_env, "GITHUB_PATH": gh_path, "PATH": "/usr/bin"}
+            new_env_off, new_path_off = rwj.load_github_env_updates(env, env_offset, path_offset)
+            self.assertEqual(new_env_off, os.path.getsize(gh_env))
+            self.assertEqual(new_path_off, os.path.getsize(gh_path))
+            self.assertEqual(env["TEST_FILTER"], "test(中文过滤)")
+            self.assertEqual(env["MULTI"], "第一行\n第二行")
+            self.assertTrue(env["PATH"].startswith("/tmp/中文工具目录" + os.pathsep))
+
+    def test_run_cmd_sets_pythonutf8_and_streams_chinese_output_under_cp1252(self):
+        raw_buf = io.BytesIO()
+        cp1252_stdout = io.TextIOWrapper(raw_buf, encoding="cp1252", errors="strict")
+        script = (
+            "import os; "
+            "print('FILTER=' + os.environ.get('TEST_FILTER', '') + '|UTF8=' + os.environ.get('PYTHONUTF8', ''))"
+        )
+        cmd = f'"{sys.executable}" -c "{script}"'
+        env = os.environ.copy()
+        env["TEST_FILTER"] = "test(中文子进程测试)"
+        env.pop("PYTHONUTF8", None)
+
+        with mock.patch.object(sys, "stdout", cp1252_stdout):
+            rwj.run_cmd(cmd, env)
+
+        output = raw_buf.getvalue().decode("utf-8")
+        self.assertIn("FILTER=test(中文子进程测试)|UTF8=1", output)
+
+    def test_main_reconfigures_cp1252_stdout_and_runs_chinese_test_filter_end_to_end(self):
+        chinese_filter = "test(中文端到端测试)"
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_dir = os.path.join(tmp, ".pengj-templates")
+            os.makedirs(manifest_dir, exist_ok=True)
+            manifest_path = os.path.join(manifest_dir, "ci-worker.toml")
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                f.write(
+                    """
+[[job]]
+id = "win-ui"
+runs_on = "windows-latest"
+commands = [
+  "cargo clippy --workspace",
+  "cargo nextest run --workspace --profile ci",
+]
+"""
+                )
+
+            raw_stdout = io.BytesIO()
+            raw_stderr = io.BytesIO()
+            cp1252_stdout = io.TextIOWrapper(raw_stdout, encoding="cp1252", errors="strict")
+            cp1252_stderr = io.TextIOWrapper(raw_stderr, encoding="cp1252", errors="strict")
+            executed: list[tuple[str, dict[str, str]]] = []
+
+            def fake_run_cmd(cmd: str, env: dict[str, str]):
+                executed.append((cmd, env.copy()))
+                rwj.safe_print(f"==> {cmd}", flush=True)
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with mock.patch.object(sys, "stdout", cp1252_stdout), \
+                     mock.patch.object(sys, "stderr", cp1252_stderr), \
+                     mock.patch.object(sys, "argv", ["run_worker_job.py", "win-ui"]), \
+                     mock.patch.dict(os.environ, {"TEST_FILTER": chinese_filter}, clear=False), \
+                     mock.patch.object(rwj, "run_cmd", side_effect=fake_run_cmd):
+                    rwj.main()
+                    self.assertEqual(cp1252_stdout.encoding.lower(), "utf-8")
+                    self.assertEqual(os.environ.get("PYTHONUTF8"), "1")
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(len(executed), 1)
+            self.assertEqual(
+                executed[0][0],
+                f'cargo nextest run --workspace --profile ci -E "{chinese_filter}"',
+            )
+            self.assertEqual(executed[0][1].get("PYTHONUTF8"), "1")
+            self.assertEqual(executed[0][1].get("PYTHONIOENCODING"), "utf-8")
+            stdout_text = raw_stdout.getvalue().decode("utf-8")
+            self.assertIn(chinese_filter, stdout_text)
+            self.assertIn("skipped 1 non-test command(s)", stdout_text)
+
+    def test_ci_run_workflow_enforces_pythonutf8(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        wf = (repo_root / ".github" / "workflows" / "ci-run.yml").read_text(encoding="utf-8")
+        self.assertIn("PYTHONUTF8: 1", wf)
+        self.assertIn("PYTHONIOENCODING: utf-8", wf)
 
 if __name__ == "__main__":
     unittest.main()
