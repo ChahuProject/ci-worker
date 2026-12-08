@@ -50,6 +50,8 @@ CLOUDFLARED_LINUX_URL = (
 TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 SENSITIVE_ENV_EXACT = {
     "TARGET_TOKEN",
+    "TARGET_APP_ID",
+    "TARGET_APP_PRIVATE_KEY",
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "ACTIONS_RUNTIME_TOKEN",
@@ -108,6 +110,61 @@ def redact_sensitive(text: str, *, secrets_to_mask: list[str]) -> str:
     return masked
 
 
+def _parse_rate_limit_headers(headers) -> dict[str, int | None]:
+    if not headers:
+        return {"remaining": None, "reset": None, "retry_after": None}
+    def _to_int(key: str) -> int | None:
+        val = headers.get(key)
+        if val is None:
+            return None
+        try:
+            return int(str(val).strip())
+        except ValueError:
+            return None
+    return {
+        "remaining": _to_int("X-RateLimit-Remaining"),
+        "reset": _to_int("X-RateLimit-Reset"),
+        "retry_after": _to_int("Retry-After"),
+    }
+
+
+def _gh_api_conditional(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    etag: str | None = None,
+    body: bytes | None = None,
+    content_type: str = "application/json",
+    timeout: int = 30,
+) -> tuple[int, dict | list | None, str | None, dict[str, int | None]]:
+    """Perform a GitHub REST API call supporting If-None-Match (304 costs 0 primary rate limit)."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": UA,
+    }
+    if etag and method.upper() == "GET":
+        headers["If-None-Match"] = etag
+    if body is not None:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            new_etag = resp.headers.get("ETag") or etag
+            rl = _parse_rate_limit_headers(resp.headers)
+            data = json.loads(raw.decode("utf-8")) if raw else None
+            return resp.status, data, new_etag, rl
+    except urllib.error.HTTPError as err:
+        if err.code == 304:
+            new_etag = (err.headers.get("ETag") if err.headers else None) or etag
+            rl = _parse_rate_limit_headers(err.headers)
+            return 304, None, new_etag, rl
+        raise
+
+
 def _gh_api(
     method: str,
     url: str,
@@ -120,6 +177,7 @@ def _gh_api(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": UA,
     }
     if body is not None:
@@ -181,8 +239,13 @@ def publish_handshake_asset(
                 pass
     upload_tmpl = str(release.get("upload_url") or "")
     upload_base = upload_tmpl.split("{", 1)[0]
+    enriched = dict(handshake)
+    if release.get("id") is not None:
+        enriched.setdefault("release_id", release["id"])
+    if upload_base:
+        enriched.setdefault("upload_base", upload_base)
     upload_url = f"{upload_base}?name={urllib.parse.quote(asset_name)}"
-    data = json.dumps(handshake, ensure_ascii=False, indent=2).encode("utf-8")
+    data = json.dumps(enriched, ensure_ascii=False, indent=2).encode("utf-8")
     uploaded = _gh_api(
         "POST",
         upload_url,
@@ -2198,6 +2261,27 @@ def upload_release_asset_bytes(
     return int(uploaded["id"])
 
 
+def compute_relay_poll_interval(
+    base_interval: float,
+    idle_secs: float,
+    *,
+    remaining: int | None = None,
+) -> float:
+    """Adaptive relay poll interval: fast when active, backs off when idle or low on quota."""
+    if idle_secs >= 180.0:
+        interval = max(base_interval, 15.0)
+    elif idle_secs >= 30.0:
+        interval = max(base_interval, 5.0)
+    else:
+        interval = base_interval
+    if remaining is not None:
+        if remaining < 100:
+            interval = max(interval, 60.0)
+        elif remaining < 500:
+            interval = max(interval, 15.0)
+    return interval
+
+
 def run_github_relay_loop(
     state: BridgeState,
     *,
@@ -2207,36 +2291,62 @@ def run_github_relay_loop(
     local_port: int,
     bearer: str,
     poll_interval: float = 1.5,
+    token_getter=None,
 ) -> None:
-    """Poll TARGET_REPO's private draft release `ci-live-sessions` for cmd-<run_id>-*.json assets."""
+    """Poll TARGET_REPO's private draft release `ci-live-sessions` for cmd-<run_id>-*.json assets.
+
+    Uses If-None-Match (ETag) conditional GETs so unchanged 304 responses consume
+    0 primary rate limit, plus adaptive idle backoff and rate-limit header throttling.
+    """
     cmd_prefix = f"cmd-{run_id}-"
-    release = ensure_session_draft_release(repo, token)
+    cur_token = token_getter() if token_getter else token
+    release = ensure_session_draft_release(repo, cur_token)
     release_id = release["id"]
     upload_base = str(release.get("upload_url") or "").split("{", 1)[0]
+    assets_url = f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100"
+
+    cached_etag: str | None = None
+    last_token = cur_token
+    last_activity = time.monotonic()
+    last_remaining: int | None = None
 
     while not state.shutdown_event.is_set():
+        sleep_override: float | None = None
         try:
-            assets = _gh_api(
+            cur_token = token_getter() if token_getter else token
+            if cur_token != last_token:
+                # ETags are scoped per token on GitHub; clear cached ETag on token rotation.
+                cached_etag = None
+                last_token = cur_token
+
+            status, data, cached_etag, rl = _gh_api_conditional(
                 "GET",
-                f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100",
-                token,
+                assets_url,
+                cur_token,
+                etag=cached_etag,
                 timeout=20,
-            ) or []
+            )
+            if rl.get("remaining") is not None:
+                last_remaining = rl["remaining"]
+
+            assets = [] if status == 304 else (data or [])
             cmd_assets = [
                 a for a in assets
                 if str(a.get("name") or "").startswith(cmd_prefix) and str(a.get("name") or "").endswith(".json")
             ]
             cmd_assets.sort(key=lambda a: a.get("created_at") or "")
+            if cmd_assets:
+                last_activity = time.monotonic()
             for asset in cmd_assets:
                 if state.shutdown_event.is_set():
                     break
                 name = str(asset["name"])
                 req_id = name[len(cmd_prefix):-len(".json")]
                 try:
-                    raw_cmd = download_release_asset_bytes(asset["url"], token)
+                    raw_cmd = download_release_asset_bytes(asset["url"], cur_token)
                     cmd_obj = json.loads(raw_cmd.decode("utf-8"))
                 finally:
-                    delete_handshake_asset(repo, token, int(asset["id"]))
+                    delete_handshake_asset(repo, cur_token, int(asset["id"]))
 
                 method = str(cmd_obj.get("method") or "GET").upper()
                 path = str(cmd_obj.get("path") or "/status")
@@ -2266,14 +2376,40 @@ def run_github_relay_loop(
                 ext = "png" if "image/png" in ct else "json"
                 upload_release_asset_bytes(
                     upload_base,
-                    token,
+                    cur_token,
                     f"resp-{run_id}-{req_id}.{ext}",
                     resp_bytes,
                     content_type="image/png" if ext == "png" else "application/json",
                 )
+                # Force fresh list on next poll since we mutated the release assets.
+                cached_etag = None
+                last_activity = time.monotonic()
+        except urllib.error.HTTPError as err:
+            rl = _parse_rate_limit_headers(err.headers)
+            if err.code == 401 and token_getter is not None:
+                try:
+                    token_getter(force_refresh=True)
+                    cached_etag = None
+                except Exception:
+                    pass
+            elif err.code in (403, 429):
+                retry_after = rl.get("retry_after")
+                reset_ts = rl.get("reset")
+                if retry_after:
+                    sleep_override = float(max(retry_after, 5))
+                elif rl.get("remaining") == 0 and reset_ts:
+                    sleep_override = float(max(min(reset_ts - int(time.time()) + 2, 300), 15))
+                else:
+                    sleep_override = 60.0
+            print(f"Warn: github-relay HTTP {err.code}: {err.reason}", file=sys.stderr, flush=True)
         except Exception as exc:
             print(f"Warn: github-relay poll error: {exc}", file=sys.stderr, flush=True)
-        state.shutdown_event.wait(poll_interval)
+
+        idle_secs = time.monotonic() - last_activity
+        wait_sec = sleep_override if sleep_override is not None else compute_relay_poll_interval(
+            poll_interval, idle_secs, remaining=last_remaining
+        )
+        state.shutdown_event.wait(wait_sec)
 
 
 def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
@@ -2312,7 +2448,19 @@ def main() -> int:
     raw_inc = os.environ.get("LIVE_DESKTOP_CARGO_INCREMENTAL", "true").strip().lower()
     enforce_incremental = raw_inc in ("", "true", "1", "yes", "on")
     cache_dir = os.environ.get("LIVE_DESKTOP_CACHE_DIR") or None
-    transport = (os.environ.get("LIVE_DESKTOP_TRANSPORT") or "github-relay").strip().lower()
+    transport = (os.environ.get("LIVE_DESKTOP_TRANSPORT") or "auto").strip().lower()
+    app_id = os.environ.get("TARGET_APP_ID", "").strip()
+    app_private_key = os.environ.get("TARGET_APP_PRIVATE_KEY", "").strip()
+
+    from gh_app_token import TokenProvider
+    token_provider = TokenProvider(
+        static_token=target_token,
+        app_id=app_id,
+        private_key_pem=app_private_key,
+        target_repo=target_repo,
+    )
+    if target_repo and (target_token or token_provider.can_refresh):
+        target_token = token_provider.get_token()
 
     bearer = secrets.token_urlsafe(32)
     publish_lock = threading.Lock()
@@ -2320,13 +2468,14 @@ def main() -> int:
     asset_name = f"session-{run_id}.json"
 
     def _republish_metadata(pool_meta: dict) -> None:
-        if not target_repo or not target_token or not handshake_base:
+        tok = token_provider.get_token() if (target_repo and (target_token or token_provider.can_refresh)) else ""
+        if not target_repo or not tok or not handshake_base:
             return
         with publish_lock:
             merged = dict(handshake_base)
             merged.update(pool_meta)
             merged["updated_at"] = int(time.time())
-            publish_handshake_asset(target_repo, target_token, asset_name, merged)
+            publish_handshake_asset(target_repo, tok, asset_name, merged)
 
     state = BridgeState(
         workspace_dir=workspace_dir,
@@ -2360,50 +2509,64 @@ def main() -> int:
             flush=True,
         )
         tunnel_url = ""
-        if transport == "cloudflared":
+        effective_transport = transport
+        if transport in ("auto", "cloudflared"):
             print("==> Opening ephemeral HTTPS tunnel (URL & token kept strictly private)...", flush=True)
-            tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
+            try:
+                tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
+                effective_transport = "cloudflared"
+            except Exception as exc:
+                if transport == "auto":
+                    print(
+                        f"Warn: cloudflared unavailable ({exc}); falling back to ETag-enabled github-relay.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    effective_transport = "github-relay"
+                else:
+                    raise
 
         handshake_base.update(
             {
                 "session_id": f"live-{run_id}",
                 "run_id": run_id,
-                "transport": transport,
+                "transport": effective_transport,
                 "sha": sha,
                 "ref": ref,
                 "url": tunnel_url,
-                "token": bearer if transport == "cloudflared" else "",
+                "token": bearer if effective_transport == "cloudflared" else "",
                 "created_at": int(time.time()),
                 "platform": sys.platform,
             }
         )
         handshake = {**handshake_base, **state.pool_metadata()}
-        publish_handshake_asset(target_repo, target_token, asset_name, handshake)
+        publish_handshake_asset(target_repo, token_provider.get_token(), asset_name, handshake)
         print(
             f"==> Published private handshake asset '{asset_name}' to draft release '{SESSION_RELEASE_TAG}'.",
             flush=True,
         )
         print(
-            f"==> Session READY (pool_state=idle, transport={transport}, "
+            f"==> Session READY (pool_state=idle, transport={effective_transport}, "
             f"idle_timeout={idle_min}m, max_duration={max_min}m).",
             flush=True,
         )
 
-        if transport == "github-relay":
+        if effective_transport == "github-relay":
             run_github_relay_loop(
                 state,
                 repo=target_repo,
-                token=target_token,
+                token=token_provider.get_token(),
                 run_id=run_id,
                 local_port=actual_port,
                 bearer=bearer,
+                token_getter=token_provider.get_token if token_provider.can_refresh else None,
             )
         else:
             state.shutdown_event.wait()
         print(f"==> Live-devbox session stopping (reason: {state.shutdown_reason or 'done'}).", flush=True)
     finally:
-        if target_repo and target_token:
-            cleanup_run_assets(target_repo, target_token, run_id)
+        if target_repo and (target_token or token_provider.can_refresh):
+            cleanup_run_assets(target_repo, token_provider.get_token(), run_id)
             print("==> Cleaned up ephemeral private session assets.", flush=True)
         state.stop_all_apps()
         server.shutdown()

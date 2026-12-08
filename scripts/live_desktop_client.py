@@ -37,6 +37,40 @@ def load_gh_token() -> str:
     raise RuntimeError("No GitHub token found in GH_TOKEN, GITHUB_TOKEN, or ~/.config/gh_token")
 
 
+def _gh_json_conditional(
+    method: str,
+    url: str,
+    token: str,
+    *,
+    etag: str | None = None,
+    body: bytes | None = None,
+    content_type: str = "application/json",
+) -> tuple[int, dict | list | None, str | None]:
+    """GitHub REST API call supporting If-None-Match (304 costs 0 primary rate limit)."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": UA,
+    }
+    if etag and method.upper() == "GET":
+        headers["If-None-Match"] = etag
+    if body is not None:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            new_etag = resp.headers.get("ETag") or etag
+            data = json.loads(raw.decode("utf-8")) if raw else None
+            return resp.status, data, new_etag
+    except urllib.error.HTTPError as err:
+        if err.code == 304:
+            new_etag = (err.headers.get("ETag") if err.headers else None) or etag
+            return 304, None, new_etag
+        raise
+
+
 def _gh_json(
     method: str,
     url: str,
@@ -48,6 +82,7 @@ def _gh_json(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": UA,
     }
     if body is not None:
@@ -105,10 +140,17 @@ def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
 
 def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 180) -> dict:
     deadline = time.time() + timeout_sec
+    releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
+    target_name = f"session-{run_id}.json"
+    etag: str | None = None
     while time.time() < deadline:
-        hs = fetch_handshake(repo, run_id, token)
-        if hs:
-            return hs
+        status, releases, etag = _gh_json_conditional("GET", releases_url, token, etag=etag)
+        if status != 304 and releases:
+            for rel in releases:
+                if rel.get("tag_name") == SESSION_RELEASE_TAG and rel.get("draft"):
+                    for asset in rel.get("assets") or []:
+                        if asset.get("name") == target_name:
+                            return _download_asset_json(asset["url"], token)
         time.sleep(4)
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
@@ -142,12 +184,15 @@ def call_bridge(
 
     run_id = str(handshake["run_id"])
     req_id = f"{int(time.time() * 1000)}-{secrets.token_hex(3)}"
-    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=30", gh_token) or []
-    rel = next((r for r in releases if r.get("tag_name") == SESSION_RELEASE_TAG and r.get("draft")), None)
-    if not rel:
-        raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {repo}")
-    rel_id = rel["id"]
-    upload_base = str(rel["upload_url"]).split("{", 1)[0]
+    rel_id = handshake.get("release_id")
+    upload_base = str(handshake.get("upload_base") or "").strip()
+    if not rel_id or not upload_base:
+        releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=30", gh_token) or []
+        rel = next((r for r in releases if r.get("tag_name") == SESSION_RELEASE_TAG and r.get("draft")), None)
+        if not rel:
+            raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {repo}")
+        rel_id = rel["id"]
+        upload_base = str(rel["upload_url"]).split("{", 1)[0]
     cmd_asset_name = f"cmd-{run_id}-{req_id}.json"
     cmd_body = json.dumps(
         {"method": method, "path": path, "payload": payload, "timeout": timeout},
@@ -162,14 +207,15 @@ def call_bridge(
     )
 
     resp_prefix = f"resp-{run_id}-{req_id}."
+    assets_url = f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100"
+    etag: str | None = None
     deadline = time.time() + timeout + 30
     while time.time() < deadline:
         time.sleep(1.5)
-        assets = _gh_json(
-            "GET",
-            f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100",
-            gh_token,
-        ) or []
+        status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
+        if status == 304:
+            continue
+        assets = data or []
         hit = next((a for a in assets if str(a.get("name") or "").startswith(resp_prefix)), None)
         if hit:
             dl_req = urllib.request.Request(

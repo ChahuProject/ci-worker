@@ -66,13 +66,14 @@ on:
         default: '20'
         type: string
       transport:
-        description: 'Control transport: github-relay (zero external deps, default) or cloudflared (HTTPS tunnel)'
+        description: 'Control transport: auto (cloudflared first with ETag github-relay fallback, default), cloudflared, or github-relay'
         required: false
-        default: 'github-relay'
+        default: 'auto'
         type: choice
         options:
-          - github-relay
+          - auto
           - cloudflared
+          - github-relay
       max_duration_minutes:
         description: 'Soft wall-clock session limit before draining (5..345, default 330)'
         required: false
@@ -135,11 +136,31 @@ jobs:
         with:
           sparse-checkout: scripts
           persist-credentials: false
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App installation token (isolated 5,000+/h quota)
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Resolve live-devbox inputs & preset
         id: meta
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           IN_OS_MODE: ${{ inputs.os_mode || github.event.client_payload.os_mode || '' }}
           IN_ENABLE_DESKTOP: ${{ inputs.enable_desktop != '' && inputs.enable_desktop || github.event.client_payload.enable_desktop || '' }}
           IN_SHA: ${{ inputs.sha || github.event.client_payload.sha || '' }}
@@ -166,11 +187,31 @@ jobs:
           path: worker
           sparse-checkout: scripts
           persist-credentials: false
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App installation token (isolated 5,000+/h quota)
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Checkout target repo
         uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
-          token: ${{ secrets.TARGET_TOKEN }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
@@ -289,7 +330,9 @@ jobs:
         shell: bash
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+          TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           LIVE_DESKTOP_SHA: ${{ needs.resolve.outputs.sha }}
           LIVE_DESKTOP_REF: ${{ needs.resolve.outputs.ref }}
           LIVE_DESKTOP_OS_MODE: linux
@@ -298,7 +341,7 @@ jobs:
           LIVE_DESKTOP_CARGO_INCREMENTAL: ${{ needs.resolve.outputs.cargo_incremental }}
           LIVE_DESKTOP_IDLE_MINUTES: ${{ needs.resolve.outputs.idle_timeout_minutes }}
           LIVE_DESKTOP_MAX_MINUTES: ${{ needs.resolve.outputs.max_duration_minutes }}
-          LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'github-relay' }}
+          LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'auto' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           CARGO_INCREMENTAL: 1
           RUSTC_WRAPPER: ''
@@ -309,7 +352,9 @@ jobs:
         shell: pwsh
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+          TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           LIVE_DESKTOP_SHA: ${{ needs.resolve.outputs.sha }}
           LIVE_DESKTOP_REF: ${{ needs.resolve.outputs.ref }}
           LIVE_DESKTOP_OS_MODE: windows
@@ -319,7 +364,7 @@ jobs:
           LIVE_DESKTOP_IDLE_MINUTES: ${{ needs.resolve.outputs.idle_timeout_minutes }}
           LIVE_DESKTOP_MAX_MINUTES: ${{ needs.resolve.outputs.max_duration_minutes }}
           LIVE_DESKTOP_CACHE_DIR: C:\ci-win-desktop-cache
-          LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'github-relay' }}
+          LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'auto' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           CARGO_INCREMENTAL: 1
           RUSTC_WRAPPER: ''

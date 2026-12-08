@@ -100,7 +100,7 @@ jobs:
         id: meta
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           IN_VERSION: ${{ inputs.version || github.event.client_payload.version || 'auto' }}
           IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
           IN_PRERELEASE: ${{ inputs.prerelease || github.event.client_payload.prerelease || 'auto' }}
@@ -128,11 +128,31 @@ jobs:
         with:
           path: worker
           sparse-checkout: scripts
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App installation token (isolated 5,000+/h quota)
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Checkout target repo
         uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
-          token: ${{ secrets.TARGET_TOKEN }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
@@ -211,7 +231,7 @@ jobs:
         working-directory: target
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -246,11 +266,31 @@ jobs:
         with:
           path: worker
           sparse-checkout: scripts
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App installation token (isolated 5,000+/h quota)
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Checkout target repo
         uses: actions/checkout@v7
         with:
           repository: ${{ secrets.TARGET_REPO }}
-          token: ${{ secrets.TARGET_TOKEN }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
@@ -327,7 +367,7 @@ jobs:
         shell: pwsh
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -355,6 +395,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App installation token (isolated 5,000+/h quota)
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Checkout worker scripts
         uses: actions/checkout@v7
         with:
@@ -368,7 +428,7 @@ jobs:
       - name: Generate SHA256SUMS.txt & publish release
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
