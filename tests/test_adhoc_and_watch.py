@@ -332,24 +332,13 @@ class TestWatchCiFiltering(unittest.TestCase):
         self.assertIn("skip-ci", reasons["6"])
 
 
-class TestAdhocWorkflowGuardrails(unittest.TestCase):
-    def test_adhoc_workflow_static_security_guardrails(self):
-        wf = (REPO_ROOT / ".github" / "workflows" / "adhoc-run.yml").read_text(encoding="utf-8")
-        self.assertIn("permissions: {}", wf)
-        self.assertIn("group: adhoc-${{ github.run_id }}", wf)
-        self.assertIn("cancel-in-progress: false", wf)
-        self.assertNotIn("report_status.py", wf)
-        self.assertNotIn("/statuses/", wf)
-        self.assertIn("save-if: false", wf)
-        self.assertIn("include-hidden-files: false", wf)
-        self.assertIn("retention-days: 1", wf)
-        self.assertIn("actions/upload-artifact@v7", wf)
-        # Every actions/checkout@v7 must have persist-credentials: false
-        self.assertEqual(wf.count("uses: actions/checkout@v7"), wf.count("persist-credentials: false"))
-        # Never interpolate inputs.cmd directly into a run: line
-        for line in wf.splitlines():
-            if "run:" in line:
-                self.assertNotIn("inputs.cmd", line)
+class TestRetiredColdStartWorkflows(unittest.TestCase):
+    def test_cold_start_workflows_retired_and_core_workflows_retained(self):
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        for retired in ("ci-watch.yml", "ci-run.yml", "adhoc-run.yml", "task-run.yml"):
+            self.assertFalse((wf_dir / retired).exists(), f"{retired} should be retired")
+        for kept in ("live-desktop.yml", "release-run.yml", "self-test.yml", "sync-upstream.yml"):
+            self.assertTrue((wf_dir / kept).exists(), f"{kept} should be retained")
 
 
 if __name__ == "__main__":
