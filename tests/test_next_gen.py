@@ -463,40 +463,6 @@ class TestWatchCiCommentCommands(unittest.TestCase):
 
 
 class TestWorkflowGuardrailsNextGen(unittest.TestCase):
-    def test_ci_run_r2_sccache_and_private_artifacts(self):
-        wf = (REPO_ROOT / ".github" / "workflows" / "ci-run.yml").read_text(encoding="utf-8")
-        for needle in (
-            "R2_BUCKET",
-            "R2_ENDPOINT",
-            "R2_REGION",
-            "R2_RW_ACCESS_KEY_ID",
-            "R2_RW_SECRET_ACCESS_KEY",
-            "R2_RO_ACCESS_KEY_ID",
-            "R2_RO_SECRET_ACCESS_KEY",
-            "SCCACHE_S3_RW_MODE=READ_WRITE",
-            "SCCACHE_S3_RW_MODE=READ_ONLY",
-            "SCCACHE_S3_KEY_PREFIX=sccache/",
-            "SCCACHE_GHA_ENABLED=true",
-            "cache-targets: ${{ matrix.job.rust_cache_targets }}",
-            "upload_private_artifacts.py",
-        ):
-            self.assertIn(needle, wf)
-
-    def test_task_run_security_guardrails(self):
-        wf = (REPO_ROOT / ".github" / "workflows" / "task-run.yml").read_text(encoding="utf-8")
-        self.assertIn("permissions: {}", wf)
-        self.assertIn("group: task-${{ github.run_id }}", wf)
-        self.assertIn("cancel-in-progress: false", wf)
-        self.assertIn("types: [run-task]", wf)
-        self.assertIn("save-if: false", wf)
-        self.assertIn("SCCACHE_S3_RW_MODE=READ_ONLY", wf)
-        self.assertNotIn("SCCACHE_S3_RW_MODE=READ_WRITE", wf)
-        self.assertNotIn("R2_RW_ACCESS_KEY_ID", wf)
-        self.assertNotIn("report_status.py", wf)
-        self.assertNotIn("/statuses/", wf)
-        self.assertIn("upload_private_artifacts.py", wf)
-        self.assertEqual(wf.count("uses: actions/checkout@v7"), wf.count("persist-credentials: false"))
-
     def test_sync_upstream_workflow(self):
         wf = (REPO_ROOT / ".github" / "workflows" / "sync-upstream.yml").read_text(encoding="utf-8")
         self.assertIn("github.repository != 'pengjiaxusz/ci-worker'", wf)

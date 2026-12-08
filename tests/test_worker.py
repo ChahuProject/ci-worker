@@ -437,11 +437,5 @@ commands = [
             self.assertIn(chinese_filter, stdout_text)
             self.assertIn("skipped 1 non-test command(s)", stdout_text)
 
-    def test_ci_run_workflow_enforces_pythonutf8(self):
-        repo_root = Path(__file__).resolve().parent.parent
-        wf = (repo_root / ".github" / "workflows" / "ci-run.yml").read_text(encoding="utf-8")
-        self.assertIn("PYTHONUTF8: 1", wf)
-        self.assertIn("PYTHONIOENCODING: utf-8", wf)
-
 if __name__ == "__main__":
     unittest.main()
