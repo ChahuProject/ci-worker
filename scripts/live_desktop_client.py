@@ -75,25 +75,100 @@ def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 18
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
 
+import secrets
+
+
+def _gh_json(method: str, url: str, token: str, *, body: bytes | None = None, content_type: str = "application/json") -> dict | list | None:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": UA,
+    }
+    if body is not None:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        return json.loads(raw.decode("utf-8")) if raw else None
+
+
 def call_bridge(
     handshake: dict,
     method: str,
     path: str,
     *,
+    repo: str = "",
+    gh_token: str = "",
     payload: dict | None = None,
     timeout: int = 120,
 ) -> tuple[bytes, str]:
-    url = handshake["url"].rstrip("/") + path
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {
-        "Authorization": f"Bearer {handshake['token']}",
-        "User-Agent": UA,
-    }
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read(), resp.headers.get("Content-Type", "")
+    transport = (handshake.get("transport") or ("cloudflared" if handshake.get("url") else "github-relay")).lower()
+    if transport == "cloudflared":
+        url = handshake["url"].rstrip("/") + path
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {
+            "Authorization": f"Bearer {handshake['token']}",
+            "User-Agent": UA,
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(), resp.headers.get("Content-Type", "")
+
+    # github-relay transport via TARGET_REPO's private draft release `ci-live-sessions`
+    run_id = str(handshake["run_id"])
+    req_id = f"{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=30", gh_token) or []
+    rel = next((r for r in releases if r.get("tag_name") == SESSION_RELEASE_TAG and r.get("draft")), None)
+    if not rel:
+        raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {repo}")
+    rel_id = rel["id"]
+    upload_base = str(rel["upload_url"]).split("{", 1)[0]
+    cmd_asset_name = f"cmd-{run_id}-{req_id}.json"
+    cmd_body = json.dumps(
+        {"method": method, "path": path, "payload": payload, "timeout": timeout},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    _gh_json(
+        "POST",
+        f"{upload_base}?name={urllib.parse.quote(cmd_asset_name)}",
+        gh_token,
+        body=cmd_body,
+        content_type="application/json",
+    )
+
+    resp_prefix = f"resp-{run_id}-{req_id}."
+    deadline = time.time() + timeout + 30
+    while time.time() < deadline:
+        time.sleep(1.5)
+        assets = _gh_json(
+            "GET",
+            f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100",
+            gh_token,
+        ) or []
+        hit = next((a for a in assets if str(a.get("name") or "").startswith(resp_prefix)), None)
+        if hit:
+            dl_req = urllib.request.Request(
+                hit["url"],
+                headers={
+                    "Authorization": f"Bearer {gh_token}",
+                    "Accept": "application/octet-stream",
+                    "User-Agent": UA,
+                },
+            )
+            opener = urllib.request.build_opener(_NoAuthRedirect())
+            try:
+                with opener.open(dl_req, timeout=60) as dl_resp:
+                    raw = dl_resp.read()
+            finally:
+                try:
+                    _gh_json("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{hit['id']}", gh_token)
+                except Exception:
+                    pass
+            ct = "image/png" if str(hit["name"]).endswith(".png") else "application/json"
+            return raw, ct
+    raise TimeoutError(f"Timed out waiting for relay response {resp_prefix}* on {repo}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -155,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError(f"Session handshake session-{args.run_id}.json not found on {args.repo}")
 
     if args.cmd == "status":
-        raw, _ = call_bridge(hs, "GET", "/status")
+        raw, _ = call_bridge(hs, "GET", "/status", repo=args.repo, gh_token=gh_token)
         print(raw.decode("utf-8"))
         return 0
 
@@ -163,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         params = {"mode": args.mode}
         if args.hwnd is not None:
             params["hwnd"] = str(args.hwnd)
-        raw, _ = call_bridge(hs, "GET", f"/screenshot?{urllib.parse.urlencode(params)}")
+        raw, _ = call_bridge(hs, "GET", f"/screenshot?{urllib.parse.urlencode(params)}", repo=args.repo, gh_token=gh_token)
         with open(args.out, "wb") as fh:
             fh.write(raw)
         print(json.dumps({"ok": True, "out": args.out, "bytes": len(raw)}))
@@ -174,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/window",
+            repo=args.repo,
+            gh_token=gh_token,
             payload={
                 "action": args.action,
                 "hwnd": args.hwnd,
@@ -191,6 +268,8 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/input",
+            repo=args.repo,
+            gh_token=gh_token,
             payload={
                 "action": args.action,
                 "x": args.x,
@@ -207,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/app",
+            repo=args.repo,
+            gh_token=gh_token,
             payload={
                 "action": args.action,
                 "app_id": args.app_id,
@@ -222,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/exec",
+            repo=args.repo,
+            gh_token=gh_token,
             payload={"cmd": args.command, "timeout_sec": args.timeout},
             timeout=args.timeout + 30,
         )
@@ -229,12 +312,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "git-sync":
-        raw, _ = call_bridge(hs, "POST", "/git-sync", payload={"ref": args.ref})
+        raw, _ = call_bridge(hs, "POST", "/git-sync", repo=args.repo, gh_token=gh_token, payload={"ref": args.ref})
         print(raw.decode("utf-8"))
         return 0
 
     if args.cmd == "shutdown":
-        raw, _ = call_bridge(hs, "POST", "/shutdown", payload={})
+        raw, _ = call_bridge(hs, "POST", "/shutdown", repo=args.repo, gh_token=gh_token, payload={})
         print(raw.decode("utf-8"))
         return 0
 

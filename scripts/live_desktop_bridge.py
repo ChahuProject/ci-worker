@@ -883,6 +883,136 @@ def start_watchdog(state: BridgeState, check_interval: float = 1.0) -> threading
     return t
 
 
+
+class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return urllib.request.Request(newurl, headers={"User-Agent": UA})
+
+
+def download_release_asset_bytes(asset_url: str, token: str, timeout: int = 30) -> bytes:
+    req = urllib.request.Request(
+        asset_url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/octet-stream",
+            "User-Agent": UA,
+        },
+    )
+    opener = urllib.request.build_opener(_NoAuthRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def upload_release_asset_bytes(
+    upload_base: str,
+    token: str,
+    asset_name: str,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+) -> int:
+    upload_url = f"{upload_base}?name={urllib.parse.quote(asset_name)}"
+    uploaded = _gh_api("POST", upload_url, token, body=data, content_type=content_type, timeout=60)
+    assert isinstance(uploaded, dict)
+    return int(uploaded["id"])
+
+
+def run_github_relay_loop(
+    state: "BridgeState",
+    *,
+    repo: str,
+    token: str,
+    run_id: str,
+    local_port: int,
+    bearer: str,
+    poll_interval: float = 1.5,
+) -> None:
+    """Poll TARGET_REPO's private draft release `ci-live-sessions` for cmd-<run_id>-*.json assets."""
+    cmd_prefix = f"cmd-{run_id}-"
+    release = ensure_session_draft_release(repo, token)
+    release_id = release["id"]
+    upload_base = str(release.get("upload_url") or "").split("{", 1)[0]
+
+    while not state.shutdown_event.is_set():
+        try:
+            assets = _gh_api(
+                "GET",
+                f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100",
+                token,
+                timeout=20,
+            ) or []
+            cmd_assets = [
+                a for a in assets
+                if str(a.get("name") or "").startswith(cmd_prefix) and str(a.get("name") or "").endswith(".json")
+            ]
+            cmd_assets.sort(key=lambda a: a.get("created_at") or "")
+            for asset in cmd_assets:
+                if state.shutdown_event.is_set():
+                    break
+                name = str(asset["name"])
+                req_id = name[len(cmd_prefix):-len(".json")]
+                try:
+                    raw_cmd = download_release_asset_bytes(asset["url"], token)
+                    cmd_obj = json.loads(raw_cmd.decode("utf-8"))
+                finally:
+                    delete_handshake_asset(repo, token, int(asset["id"]))
+
+                method = str(cmd_obj.get("method") or "GET").upper()
+                path = str(cmd_obj.get("path") or "/status")
+                payload = cmd_obj.get("payload")
+                timeout_sec = min(max(int(cmd_obj.get("timeout") or 180), 5), 930)
+                body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+                headers = {"Authorization": f"Bearer {bearer}"}
+                if body_bytes is not None:
+                    headers["Content-Type"] = "application/json"
+                local_req = urllib.request.Request(
+                    f"http://127.0.0.1:{local_port}{path}",
+                    data=body_bytes,
+                    method=method,
+                    headers=headers,
+                )
+                try:
+                    with urllib.request.urlopen(local_req, timeout=timeout_sec) as resp:
+                        resp_bytes = resp.read()
+                        ct = resp.headers.get("Content-Type", "application/json")
+                except urllib.error.HTTPError as err:
+                    resp_bytes = err.read()
+                    ct = "application/json"
+                except Exception as exc:
+                    resp_bytes = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                    ct = "application/json"
+
+                ext = "png" if "image/png" in ct else "json"
+                upload_release_asset_bytes(
+                    upload_base,
+                    token,
+                    f"resp-{run_id}-{req_id}.{ext}",
+                    resp_bytes,
+                    content_type="image/png" if ext == "png" else "application/json",
+                )
+        except Exception as exc:
+            print(f"Warn: github-relay poll error: {exc}", file=sys.stderr, flush=True)
+        state.shutdown_event.wait(poll_interval)
+
+
+def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
+    """Remove all ephemeral session/cmd/resp assets belonging to run_id."""
+    try:
+        release = ensure_session_draft_release(repo, token)
+        release_id = release["id"]
+        assets = _gh_api(
+            "GET",
+            f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100",
+            token,
+            timeout=20,
+        ) or []
+        prefixes = (f"session-{run_id}.", f"cmd-{run_id}-", f"resp-{run_id}-")
+        for a in assets:
+            if str(a.get("name") or "").startswith(prefixes):
+                delete_handshake_asset(repo, token, int(a["id"]))
+    except Exception:
+        pass
+
+
 def main() -> int:
     workspace_dir = os.environ.get("LIVE_DESKTOP_WORKSPACE") or os.getcwd()
     port = int(os.environ.get("LIVE_DESKTOP_PORT") or "8787")
@@ -911,45 +1041,59 @@ def main() -> int:
     srv_thread.start()
     start_watchdog(state)
 
+    transport = (os.environ.get("LIVE_DESKTOP_TRANSPORT") or "github-relay").strip().lower()
     tunnel_proc = None
     asset_id = None
     try:
-        print(f"==> Live-desktop bridge listening locally on 127.0.0.1:{actual_port}", flush=True)
-        print("==> Opening ephemeral HTTPS tunnel (URL & token kept strictly private)...", flush=True)
-        tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
+        if not target_repo or not target_token:
+            raise RuntimeError("TARGET_REPO and TARGET_TOKEN are required to publish private session handshake.")
+
+        print(f"==> Live-desktop bridge listening locally on 127.0.0.1:{actual_port} (transport={transport})", flush=True)
+        tunnel_url = ""
+        if transport == "cloudflared":
+            print("==> Opening ephemeral HTTPS tunnel (URL & token kept strictly private)...", flush=True)
+            tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
 
         asset_name = f"session-{run_id}.json"
         handshake = {
             "session_id": f"live-{run_id}",
             "run_id": run_id,
+            "transport": transport,
             "sha": sha,
             "ref": ref,
             "url": tunnel_url,
-            "token": bearer,
+            "token": bearer if transport == "cloudflared" else "",
             "created_at": int(time.time()),
             "idle_timeout_sec": state.idle_timeout_sec,
             "max_duration_sec": state.max_duration_sec,
             "platform": sys.platform,
         }
-        if target_repo and target_token:
-            asset_id = publish_handshake_asset(target_repo, target_token, asset_name, handshake)
-            print(
-                f"==> Published private handshake asset '{asset_name}' to draft release '{SESSION_RELEASE_TAG}'.",
-                flush=True,
-            )
-            print(
-                f"==> Session READY (idle_timeout={idle_min}m, max_duration={max_min}m). Waiting for Agent commands...",
-                flush=True,
+        asset_id = publish_handshake_asset(target_repo, target_token, asset_name, handshake)
+        print(
+            f"==> Published private handshake asset '{asset_name}' to draft release '{SESSION_RELEASE_TAG}'.",
+            flush=True,
+        )
+        print(
+            f"==> Session READY (transport={transport}, idle_timeout={idle_min}m, max_duration={max_min}m).",
+            flush=True,
+        )
+
+        if transport == "github-relay":
+            run_github_relay_loop(
+                state,
+                repo=target_repo,
+                token=target_token,
+                run_id=run_id,
+                local_port=actual_port,
+                bearer=bearer,
             )
         else:
-            raise RuntimeError("TARGET_REPO and TARGET_TOKEN are required to publish private session handshake.")
-
-        state.shutdown_event.wait()
+            state.shutdown_event.wait()
         print(f"==> Live-desktop session stopping (reason: {state.shutdown_reason or 'done'}).", flush=True)
     finally:
-        if target_repo and target_token and asset_id:
-            delete_handshake_asset(target_repo, target_token, asset_id)
-            print("==> Deleted ephemeral private handshake asset.", flush=True)
+        if target_repo and target_token:
+            cleanup_run_assets(target_repo, target_token, run_id)
+            print("==> Cleaned up ephemeral private session assets.", flush=True)
         state.stop_all_apps()
         server.shutdown()
         server.server_close()

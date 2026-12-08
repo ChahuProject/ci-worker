@@ -52,6 +52,14 @@ on:
         required: false
         default: '10'
         type: string
+      transport:
+        description: 'Control transport: github-relay (zero external deps, default) or cloudflared (HTTPS tunnel)'
+        required: false
+        default: 'github-relay'
+        type: choice
+        options:
+          - github-relay
+          - cloudflared
       max_duration_minutes:
         description: 'Hard wall-clock session limit in minutes (5..90, default 45)'
         required: false
@@ -235,6 +243,7 @@ jobs:
           LIVE_DESKTOP_IDLE_MINUTES: ${{ needs.resolve.outputs.idle_timeout_minutes }}
           LIVE_DESKTOP_MAX_MINUTES: ${{ needs.resolve.outputs.max_duration_minutes }}
           LIVE_DESKTOP_CACHE_DIR: C:\ci-win-desktop-cache
+          LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'github-relay' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ needs.resolve.outputs.sccache == 'true' && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ needs.resolve.outputs.sccache == 'true' && 'true' || '' }}
