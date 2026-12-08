@@ -8,6 +8,7 @@ the live Windows runner bridge over HTTPS.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sys
@@ -187,6 +188,18 @@ def main(argv: list[str] | None = None) -> int:
     p_shot.add_argument("--mode", default="desktop", help="desktop | display1 | display2 | window")
     p_shot.add_argument("--hwnd", type=int, default=None)
 
+    p_uia = sub.add_parser("uia", help="Dump Windows UI Automation control tree for a window")
+    p_uia.add_argument("--hwnd", type=int, default=None)
+    p_uia.add_argument("--max-depth", type=int, default=5)
+    p_uia.add_argument("--max-nodes", type=int, default=200)
+
+    p_burst = sub.add_parser("burst-shot", help="Capture a rapid sequence of PNG frames into a directory")
+    p_burst.add_argument("-o", "--out-dir", required=True, help="Directory to write frame_XX.png files")
+    p_burst.add_argument("--mode", default="desktop", help="desktop | display1 | display2 | window")
+    p_burst.add_argument("--hwnd", type=int, default=None)
+    p_burst.add_argument("--count", type=int, default=5)
+    p_burst.add_argument("--interval-ms", type=int, default=250)
+
     p_win = sub.add_parser("window", help="Inspect or manipulate real Win32 windows")
     p_win.add_argument("action", choices=["list", "focus", "maximize", "restore", "minimize", "move", "close"])
     p_win.add_argument("--hwnd", type=int, default=0)
@@ -242,6 +255,41 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.out, "wb") as fh:
             fh.write(raw)
         print(json.dumps({"ok": True, "out": args.out, "bytes": len(raw)}))
+        return 0
+
+    if args.cmd == "uia":
+        params = {"max_depth": str(args.max_depth), "max_nodes": str(args.max_nodes)}
+        if args.hwnd is not None:
+            params["hwnd"] = str(args.hwnd)
+        raw, _ = call_bridge(hs, "GET", f"/uia?{urllib.parse.urlencode(params)}", repo=args.repo, gh_token=gh_token)
+        print(raw.decode("utf-8"))
+        return 0
+
+    if args.cmd == "burst-shot":
+        raw, _ = call_bridge(
+            hs,
+            "POST",
+            "/burst-shot",
+            repo=args.repo,
+            gh_token=gh_token,
+            payload={
+                "mode": args.mode,
+                "hwnd": args.hwnd,
+                "count": args.count,
+                "interval_ms": args.interval_ms,
+            },
+            timeout=180,
+        )
+        res = json.loads(raw.decode("utf-8"))
+        os.makedirs(args.out_dir, exist_ok=True)
+        summary = []
+        for f in res.get("frames") or []:
+            idx = f["index"]
+            out_path = os.path.join(args.out_dir, f"frame_{idx:02d}.png")
+            with open(out_path, "wb") as fh:
+                fh.write(base64.b64decode(f["png_b64"]))
+            summary.append({"index": idx, "path": out_path, "bytes": f["bytes"], "changed_from_prev": f["changed_from_prev"]})
+        print(json.dumps({"ok": True, "count": len(summary), "frames": summary}, ensure_ascii=False))
         return 0
 
     if args.cmd == "window":

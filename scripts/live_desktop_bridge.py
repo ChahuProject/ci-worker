@@ -379,6 +379,134 @@ if ($action -eq "list") {{
     return json.loads(out.strip() or "{}")
 
 
+
+
+def win_uia_tree(
+    *,
+    hwnd: int | None = None,
+    max_depth: int = 5,
+    max_nodes: int = 200,
+) -> dict:
+    """Inspect Windows UI Automation tree for a given HWND (or current foreground window)."""
+    if sys.platform != "win32":
+        raise RuntimeError("UI Automation tree inspection is only supported on Windows runners.")
+    depth = min(max(int(max_depth), 1), 12)
+    limit = min(max(int(max_nodes), 1), 1000)
+    hwnd_val = int(hwnd) if hwnd else 0
+    ps = rf"""
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaWin32 {{
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}}
+"@
+$target = [IntPtr]{hwnd_val}
+if ($target -eq [IntPtr]::Zero) {{
+    $target = [UiaWin32]::GetForegroundWindow()
+}}
+if ($target -eq [IntPtr]::Zero) {{
+    throw "No foreground window available for UIA inspection"
+}}
+$root = [System.Windows.Automation.AutomationElement]::FromHandle($target)
+if (-not $root) {{
+    throw "AutomationElement.FromHandle returned null"
+}}
+
+$maxDepth = {depth}
+$maxNodes = {limit}
+$nodes = New-Object System.Collections.Generic.List[object]
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+
+function Walk-Node($el, $d) {{
+    if (-not $el -or $nodes.Count -ge $maxNodes -or $d -gt $maxDepth) {{ return }}
+    try {{
+        $c = $el.Current
+        $r = $c.BoundingRectangle
+        $rectArr = if ([double]::IsInfinity($r.X) -or [double]::IsNaN($r.X)) {{ $null }} else {{
+            @([int][Math]::Round($r.X), [int][Math]::Round($r.Y), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
+        }}
+        $nodes.Add(@{{
+            depth = $d
+            name = $c.Name
+            automation_id = $c.AutomationId
+            control_type = $c.ControlType.ProgrammaticName
+            class_name = $c.ClassName
+            enabled = $c.IsEnabled
+            offscreen = $c.IsOffscreen
+            focused = $c.HasKeyboardFocus
+            rect = $rectArr
+        }})
+    }} catch {{ return }}
+    if ($d -lt $maxDepth -and $nodes.Count -lt $maxNodes) {{
+        $child = $null
+        try {{ $child = $walker.GetFirstChild($el) }} catch {{ $child = $null }}
+        while ($child -and $nodes.Count -lt $maxNodes) {{
+            Walk-Node $child ($d + 1)
+            try {{ $child = $walker.GetNextSibling($child) }} catch {{ $child = $null }}
+        }}
+    }}
+}}
+
+Walk-Node $root 0
+@{{
+    ok = $true
+    hwnd = [int64]$target
+    count = $nodes.Count
+    truncated = ($nodes.Count -ge $maxNodes)
+    nodes = $nodes
+}} | ConvertTo-Json -Depth 5 -Compress
+"""
+    rc, out, err = _run_pwsh(ps, timeout=25)
+    if rc != 0:
+        raise RuntimeError(f"UIA inspection failed: {err.strip()}")
+    return json.loads(out.strip() or "{}")
+
+
+def win_burst_screenshot(payload: dict) -> dict:
+    """Capture a rapid sequence of desktop/display/window PNG frames for animation/flicker checks."""
+    count = min(max(int(payload.get("count") or 5), 1), 15)
+    interval_ms = min(max(int(payload.get("interval_ms") or 250), 50), 5000)
+    mode = str(payload.get("mode") or "desktop").strip()
+    hwnd = int(payload["hwnd"]) if payload.get("hwnd") else None
+    x = int(payload["x"]) if payload.get("x") is not None else None
+    y = int(payload["y"]) if payload.get("y") is not None else None
+    w = int(payload["w"]) if payload.get("w") is not None else None
+    h = int(payload["h"]) if payload.get("h") is not None else None
+
+    frames = []
+    prev_bytes = None
+    for idx in range(count):
+        t0 = time.time()
+        png = win_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
+        changed = (prev_bytes is None) or (png != prev_bytes)
+        prev_bytes = png
+        frames.append(
+            {
+                "index": idx,
+                "ts_ms": int(t0 * 1000),
+                "bytes": len(png),
+                "changed_from_prev": changed,
+                "png_b64": base64.b64encode(png).decode("ascii"),
+            }
+        )
+        if idx + 1 < count:
+            elapsed_ms = (time.time() - t0) * 1000.0
+            sleep_sec = max(0.0, (interval_ms - elapsed_ms) / 1000.0)
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
+    return {
+        "ok": True,
+        "mode": mode,
+        "count": len(frames),
+        "interval_ms": interval_ms,
+        "frames": frames,
+    }
+
+
 def win_input_action(payload: dict) -> dict:
     if sys.platform != "win32":
         raise RuntimeError("Desktop input simulation is only supported on Windows runners.")
@@ -751,6 +879,13 @@ def make_handler(state: BridgeState):
                 if parsed.path == "/status":
                     self._send_json(200, state.status_snapshot())
                     return
+                if parsed.path == "/uia":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    hwnd = int(qs["hwnd"][0]) if "hwnd" in qs and qs["hwnd"][0] else None
+                    max_depth = int(qs["max_depth"][0]) if "max_depth" in qs and qs["max_depth"][0] else 5
+                    max_nodes = int(qs["max_nodes"][0]) if "max_nodes" in qs and qs["max_nodes"][0] else 200
+                    self._send_json(200, win_uia_tree(hwnd=hwnd, max_depth=max_depth, max_nodes=max_nodes))
+                    return
                 if parsed.path == "/screenshot":
                     qs = urllib.parse.parse_qs(parsed.query)
                     mode = (qs.get("mode") or ["desktop"])[0]
@@ -777,6 +912,9 @@ def make_handler(state: BridgeState):
                     return
                 if parsed.path == "/git-sync":
                     self._send_json(200, state.run_git_sync(payload))
+                    return
+                if parsed.path == "/burst-shot":
+                    self._send_json(200, win_burst_screenshot(payload))
                     return
                 if parsed.path == "/window":
                     self._send_json(200, win_window_action(payload))

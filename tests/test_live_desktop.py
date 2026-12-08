@@ -185,6 +185,30 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
         self.assertEqual(self.state.shutdown_reason, "client_requested")
 
 
+
+    def test_uia_and_burst_shot_routes(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(
+            live_desktop_bridge,
+            "win_uia_tree",
+            return_value={"ok": True, "hwnd": 123, "count": 1, "truncated": False, "nodes": [{"name": "Save"}]},
+        ):
+            code, body = self._req("GET", "/uia?hwnd=123&max_depth=4")
+            self.assertEqual(code, 200)
+            self.assertEqual(body["count"], 1)
+            self.assertEqual(body["nodes"][0]["name"], "Save")
+
+        fake_frames = [b"PNG1", b"PNG1", b"PNG2"]
+        with mock.patch.object(live_desktop_bridge, "win_capture_screenshot", side_effect=fake_frames):
+            code, body = self._req("POST", "/burst-shot", body={"mode": "display2", "count": 3, "interval_ms": 50})
+            self.assertEqual(code, 200)
+            self.assertEqual(body["count"], 3)
+            self.assertTrue(body["frames"][0]["changed_from_prev"])
+            self.assertFalse(body["frames"][1]["changed_from_prev"])
+            self.assertTrue(body["frames"][2]["changed_from_prev"])
+
+
 class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
     def test_static_security_guardrails(self) -> None:
         wf_path = os.path.join(WORKFLOWS_DIR, "live-desktop.yml")
