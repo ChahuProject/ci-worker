@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Resolve inputs and optional env_preset for the live-desktop interactive session workflow.
+"""Resolve inputs and optional env_preset for the cross-platform live-devbox / live-desktop workflow.
 
 Guardrails:
 - NEVER writes GitHub Commit Statuses to TARGET_REPO.
-- Enforces bounded idle timeout (1..30 min) and hard max duration (5..90 min).
+- Supports both Linux (ubuntu-24.04) and Windows (windows-2025) runners.
+- Enforces CARGO_INCREMENTAL=1 and disables sccache during persistent devbox builds.
+- Enforces bounded idle timeout (1..120 min, default 20) and soft max duration (5..345 min, default 330).
 """
 import hashlib
 import os
@@ -21,12 +23,14 @@ from resolve_worker import (
     resolve_extra_caches,
 )
 
-DEFAULT_DESKTOP_RUNNER = "windows-2025"
-DEFAULT_IDLE_TIMEOUT_MINUTES = 10
-MAX_IDLE_TIMEOUT_MINUTES = 30
-DEFAULT_MAX_DURATION_MINUTES = 45
+DEFAULT_LINUX_RUNNER = "ubuntu-24.04"
+DEFAULT_WINDOWS_RUNNER = "windows-2025"
+DEFAULT_DESKTOP_RUNNER = DEFAULT_WINDOWS_RUNNER
+DEFAULT_IDLE_TIMEOUT_MINUTES = 20
+MAX_IDLE_TIMEOUT_MINUTES = 120
+DEFAULT_MAX_DURATION_MINUTES = 330
 MIN_MAX_DURATION_MINUTES = 5
-MAX_MAX_DURATION_MINUTES = 90
+MAX_MAX_DURATION_MINUTES = 345
 
 
 def parse_bool_flag(raw: str | bool | None, *, default: bool = True) -> bool:
@@ -63,40 +67,84 @@ def parse_bounded_minutes(
     return val
 
 
+def infer_os_from_runner(runner: str) -> str:
+    low = (runner or "").strip().lower()
+    if low.startswith(("ubuntu", "linux")):
+        return "linux"
+    if low.startswith("windows"):
+        return "windows"
+    raise ValueError(
+        f"Unsupported runner OS for live-devbox: {runner!r} (expected linux/ubuntu-* or windows-*)"
+    )
+
+
 def resolve_live_desktop_plan(
     cfg: dict | None,
     *,
     repo_hash: str,
+    os_mode: str = "",
+    enable_desktop: str | bool | None = None,
     env_preset: str = "",
     runner: str = "",
     setup_rust: str = "auto",
+    enable_incremental: str | bool = True,
     enable_lavapipe: str | bool = True,
     enable_vdd: str | bool = True,
     idle_timeout_minutes: str | int | None = DEFAULT_IDLE_TIMEOUT_MINUTES,
     max_duration_minutes: str | int | None = DEFAULT_MAX_DURATION_MINUTES,
     has_cargo_toml: bool = False,
 ) -> dict:
-    """Resolve live-desktop workflow inputs and optional [[job]] preset into a run plan."""
+    """Resolve live-devbox / live-desktop workflow inputs and optional [[job]] preset into a run plan."""
     preset_id = (env_preset or "").strip()
     preset = find_preset_job(cfg, preset_id)
 
+    raw_os = (os_mode or "").strip().lower()
+    if raw_os not in ("", "linux", "windows"):
+        raise ValueError(f"Invalid os_mode: {os_mode!r} (expected 'linux' or 'windows')")
+
     runner_in = (runner or "").strip()
     preset_runs_on = str(preset.get("runs_on") or "").strip() if preset else ""
-    if runner_in and runner_in != DEFAULT_DESKTOP_RUNNER:
-        runs_on = runner_in
-    elif preset_runs_on and preset_runs_on.lower().startswith("windows"):
+
+    # Determine os_mode first (explicit os_mode > explicit runner > preset runs_on > default windows for compat)
+    if raw_os:
+        resolved_os = raw_os
+    elif runner_in:
+        resolved_os = infer_os_from_runner(runner_in)
+    elif preset_runs_on:
+        resolved_os = infer_os_from_runner(preset_runs_on)
+    else:
+        resolved_os = "windows"
+
+    default_runner = DEFAULT_LINUX_RUNNER if resolved_os == "linux" else DEFAULT_WINDOWS_RUNNER
+
+    if runner_in:
+        runner_os = infer_os_from_runner(runner_in)
+        if raw_os and runner_os != resolved_os:
+            # If caller explicitly passed os_mode=linux while leaving workflow default runner=windows-2025,
+            # switch to the default runner for resolved_os instead of failing unexpectedly;
+            # reject only when caller passed a non-default mismatched runner.
+            if runner_in in (DEFAULT_LINUX_RUNNER, DEFAULT_WINDOWS_RUNNER):
+                runs_on = default_runner
+            else:
+                raise ValueError(
+                    f"Runner {runner_in!r} (os={runner_os}) conflicts with os_mode={resolved_os!r}"
+                )
+        else:
+            runs_on = runner_in
+    elif preset_runs_on and infer_os_from_runner(preset_runs_on) == resolved_os:
         runs_on = preset_runs_on
     else:
-        runs_on = runner_in or DEFAULT_DESKTOP_RUNNER
+        runs_on = default_runner
 
-    if not runs_on.lower().startswith("windows"):
-        raise ValueError(
-            f"live-desktop requires a Windows runner (e.g., windows-2025), got {runs_on!r}"
-        )
+    # Default desktop: False on Linux (headless fast-compile), True on Windows (backward compat)
+    default_desktop = resolved_os == "windows"
+    desktop_bool = parse_bool_flag(enable_desktop, default=default_desktop)
 
     setup_rust_bool = resolve_setup_rust(setup_rust, has_cargo_toml=has_cargo_toml, preset=preset)
-    lavapipe_bool = parse_bool_flag(enable_lavapipe, default=True)
-    vdd_bool = parse_bool_flag(enable_vdd, default=True)
+    incremental_bool = parse_bool_flag(enable_incremental, default=True)
+    lavapipe_bool = parse_bool_flag(enable_lavapipe, default=True) if desktop_bool else False
+    vdd_bool = parse_bool_flag(enable_vdd, default=True) if (desktop_bool and resolved_os == "windows") else False
+
     idle_min = parse_bounded_minutes(
         idle_timeout_minutes,
         name="idle_timeout_minutes",
@@ -121,10 +169,13 @@ def resolve_live_desktop_plan(
             str(preset.get("cache_shared_key") or ""),
         )
     else:
-        cache_shared_key = f"{repo_hash}-live-desktop"
+        cache_shared_key = f"{repo_hash}-live-devbox-{resolved_os}"
 
     rust_cache = bool(setup_rust_bool and (preset.get("rust_cache", True) if preset else True))
-    sccache = bool(setup_rust_bool and (preset.get("sccache", False) if preset else False))
+    # Persistent devbox sessions enforce CARGO_INCREMENTAL=1 and disable sccache during builds
+    sccache = False if incremental_bool else bool(
+        setup_rust_bool and (preset.get("sccache", False) if preset else False)
+    )
     nextest = bool(setup_rust_bool and (preset.get("nextest", False) if preset else False))
     extra_caches = resolve_extra_caches(preset.get("extra_cache") if preset else [])
 
@@ -135,10 +186,13 @@ def resolve_live_desktop_plan(
         "recursive": "recursive",
     }.get(submodules_mode, "false")
 
-    # Add 10 minutes buffer to GitHub job timeout for checkout + desktop setup + clean teardown
-    job_timeout_minutes = min(max_dur_min + 10, 120)
+    # Add 15 minutes buffer to GitHub job timeout for checkout + setup + clean teardown (stay < 360m hard kill)
+    job_timeout_minutes = min(max_dur_min + 15, 355)
 
     plan = {
+        "os_mode": resolved_os,
+        "enable_desktop": desktop_bool,
+        "cargo_incremental": incremental_bool,
         "env_preset": preset_id,
         "runs_on": runs_on,
         "setup_rust": setup_rust_bool,
@@ -171,9 +225,12 @@ def main() -> int:
     token = os.environ["TARGET_TOKEN"].strip()
     in_sha = os.environ.get("IN_SHA", "").strip()
     in_ref = os.environ.get("IN_REF", "").strip()
+    in_os_mode = os.environ.get("IN_OS_MODE", "").strip()
+    in_enable_desktop = os.environ.get("IN_ENABLE_DESKTOP", "").strip()
     in_env_preset = os.environ.get("IN_ENV_PRESET", "").strip()
     in_runner = os.environ.get("IN_RUNNER", "").strip()
     in_setup_rust = os.environ.get("IN_SETUP_RUST", "auto").strip()
+    in_enable_incremental = os.environ.get("IN_ENABLE_INCREMENTAL", "true").strip()
     in_enable_lavapipe = os.environ.get("IN_ENABLE_LAVAPIPE", "true").strip()
     in_enable_vdd = os.environ.get("IN_ENABLE_VDD", "true").strip()
     in_idle_min = os.environ.get("IN_IDLE_TIMEOUT_MINUTES", "").strip()
@@ -193,9 +250,12 @@ def main() -> int:
     plan = resolve_live_desktop_plan(
         cfg,
         repo_hash=repo_hash,
+        os_mode=in_os_mode,
+        enable_desktop=in_enable_desktop if in_enable_desktop != "" else None,
         env_preset=in_env_preset,
         runner=in_runner,
         setup_rust=in_setup_rust,
+        enable_incremental=in_enable_incremental,
         enable_lavapipe=in_enable_lavapipe,
         enable_vdd=in_enable_vdd,
         idle_timeout_minutes=in_idle_min or DEFAULT_IDLE_TIMEOUT_MINUTES,
@@ -209,6 +269,9 @@ def main() -> int:
         "sha": sha,
         "ref": ref,
         "repo_hash": repo_hash,
+        "os_mode": plan["os_mode"],
+        "enable_desktop": "true" if plan["enable_desktop"] else "false",
+        "cargo_incremental": "true" if plan["cargo_incremental"] else "false",
         "env_preset": plan["env_preset"],
         "runs_on": plan["runs_on"],
         "setup_rust": "true" if plan["setup_rust"] else "false",
@@ -231,9 +294,9 @@ def main() -> int:
 
     write_outputs(outputs)
     print(
-        f"Resolved live-desktop {sha[:8]} ref={ref} runner={plan['runs_on']} "
-        f"preset={plan['env_preset'] or '-'} rust={plan['setup_rust']} "
-        f"lavapipe={plan['enable_lavapipe']} vdd={plan['enable_vdd']} "
+        f"Resolved live-devbox {sha[:8]} ref={ref} os={plan['os_mode']} desktop={plan['enable_desktop']} "
+        f"runner={plan['runs_on']} preset={plan['env_preset'] or '-'} rust={plan['setup_rust']} "
+        f"incremental={plan['cargo_incremental']} lavapipe={plan['enable_lavapipe']} vdd={plan['enable_vdd']} "
         f"idle={plan['idle_timeout_minutes']}m max={plan['max_duration_minutes']}m"
     )
     return 0

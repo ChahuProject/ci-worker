@@ -1,8 +1,21 @@
-name: Live Interactive Windows Desktop Session
+name: Live DevBox & Interactive Desktop Session
 
 on:
   workflow_dispatch:
     inputs:
+      os_mode:
+        description: 'Target OS mode: linux (fast headless default) or windows (interactive desktop)'
+        required: false
+        default: 'linux'
+        type: choice
+        options:
+          - linux
+          - windows
+      enable_desktop:
+        description: 'Enable interactive desktop (empty = auto: false on linux, true on windows; or true/false)'
+        required: false
+        default: ''
+        type: string
       sha:
         description: 'Target commit SHA (leave empty for ref or default branch HEAD)'
         required: false
@@ -14,14 +27,14 @@ on:
         default: ''
         type: string
       env_preset:
-        description: 'Optional Windows [[job]] id from .pengj-templates/ci-worker.toml to reuse caches & toolchain'
+        description: 'Optional [[job]] id from .pengj-templates/ci-worker.toml to reuse caches & toolchain'
         required: false
         default: ''
         type: string
       runner:
-        description: 'Windows GitHub-hosted runner label (default windows-2025)'
+        description: 'Optional runner label override (default: ubuntu-24.04 for linux, windows-2025 for windows)'
         required: false
-        default: 'windows-2025'
+        default: ''
         type: string
       setup_rust:
         description: 'Install Rust toolchain (auto detects Cargo.toml / preset)'
@@ -33,24 +46,24 @@ on:
           - 'true'
           - 'false'
       enable_lavapipe:
-        description: 'Install & register Mesa3D Windows Lavapipe Vulkan 1.3 ICD'
+        description: 'Enable Mesa Lavapipe software Vulkan ICD when desktop is enabled'
         required: false
         default: true
         type: boolean
       enable_vdd:
-        description: 'Install Virtual Display Driver (IDD) for 1920x1080@60Hz secondary monitor'
+        description: 'Windows only: Install Virtual Display Driver (IDD) for 1920x1080@60Hz secondary monitor'
         required: false
         default: true
         type: boolean
       startup_cmd:
-        description: 'Optional one-time PowerShell command before opening the bridge (e.g., initial cargo build)'
+        description: 'Optional one-time command before opening the bridge (e.g., initial cargo build)'
         required: false
         default: ''
         type: string
       idle_timeout_minutes:
-        description: 'Auto-shutdown after N idle minutes (1..30, default 10)'
+        description: 'Smart idle auto-shutdown minutes (1..120, default 20; paused during active exec)'
         required: false
-        default: '10'
+        default: '20'
         type: string
       transport:
         description: 'Control transport: github-relay (zero external deps, default) or cloudflared (HTTPS tunnel)'
@@ -61,9 +74,9 @@ on:
           - github-relay
           - cloudflared
       max_duration_minutes:
-        description: 'Hard wall-clock session limit in minutes (5..90, default 45)'
+        description: 'Soft wall-clock session limit before draining (5..345, default 330)'
         required: false
-        default: '45'
+        default: '330'
         type: string
   repository_dispatch:
     types: [run-live-desktop]
@@ -76,20 +89,23 @@ concurrency:
 
 env:
   PYTHONUTF8: '1'
-  CARGO_INCREMENTAL: 0
+  CARGO_INCREMENTAL: 1
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
   resolve:
-    name: Resolve Live-Desktop Plan
+    name: Resolve Live-DevBox Plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.meta.outputs.sha }}
       ref: ${{ steps.meta.outputs.ref }}
       repo_hash: ${{ steps.meta.outputs.repo_hash }}
+      os_mode: ${{ steps.meta.outputs.os_mode }}
+      enable_desktop: ${{ steps.meta.outputs.enable_desktop }}
+      cargo_incremental: ${{ steps.meta.outputs.cargo_incremental }}
       env_preset: ${{ steps.meta.outputs.env_preset }}
       runs_on: ${{ steps.meta.outputs.runs_on }}
       setup_rust: ${{ steps.meta.outputs.setup_rust }}
@@ -119,11 +135,13 @@ jobs:
         with:
           sparse-checkout: scripts
           persist-credentials: false
-      - name: Resolve live-desktop inputs & preset
+      - name: Resolve live-devbox inputs & preset
         id: meta
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          IN_OS_MODE: ${{ inputs.os_mode || github.event.client_payload.os_mode || '' }}
+          IN_ENABLE_DESKTOP: ${{ inputs.enable_desktop != '' && inputs.enable_desktop || github.event.client_payload.enable_desktop || '' }}
           IN_SHA: ${{ inputs.sha || github.event.client_payload.sha || '' }}
           IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
           IN_ENV_PRESET: ${{ inputs.env_preset || github.event.client_payload.env_preset || '' }}
@@ -131,13 +149,13 @@ jobs:
           IN_SETUP_RUST: ${{ inputs.setup_rust || github.event.client_payload.setup_rust || 'auto' }}
           IN_ENABLE_LAVAPIPE: ${{ inputs.enable_lavapipe != '' && inputs.enable_lavapipe || github.event.client_payload.enable_lavapipe || 'true' }}
           IN_ENABLE_VDD: ${{ inputs.enable_vdd != '' && inputs.enable_vdd || github.event.client_payload.enable_vdd || 'true' }}
-          IN_IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || github.event.client_payload.idle_timeout_minutes || '10' }}
-          IN_MAX_DURATION_MINUTES: ${{ inputs.max_duration_minutes || github.event.client_payload.max_duration_minutes || '45' }}
+          IN_IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || github.event.client_payload.idle_timeout_minutes || '20' }}
+          IN_MAX_DURATION_MINUTES: ${{ inputs.max_duration_minutes || github.event.client_payload.max_duration_minutes || '330' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_live_desktop.py
 
   desktop:
-    name: Live Windows Desktop (${{ needs.resolve.outputs.env_preset || needs.resolve.outputs.runs_on }})
+    name: Live DevBox (${{ needs.resolve.outputs.os_mode }}, desktop=${{ needs.resolve.outputs.enable_desktop }})
     needs: resolve
     runs-on: ${{ needs.resolve.outputs.runs_on }}
     timeout-minutes: ${{ fromJSON(needs.resolve.outputs.job_timeout_minutes) }}
@@ -157,16 +175,30 @@ jobs:
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
           persist-credentials: false
-      - name: Scrub git credentials from target checkout
+      - name: Scrub git credentials from target checkout (Linux)
+        if: needs.resolve.outputs.os_mode == 'linux'
+        shell: bash
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+      - name: Scrub git credentials from target checkout (Windows)
+        if: needs.resolve.outputs.os_mode == 'windows'
         shell: pwsh
         run: |
           python -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+      - name: Provision Linux interactive desktop (Xvfb + openbox + Lavapipe)
+        if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.enable_desktop == 'true'
+        shell: bash
+        env:
+          ENABLE_LAVAPIPE: ${{ needs.resolve.outputs.enable_lavapipe }}
+        run: bash worker/scripts/setup_linux_desktop.sh
       - name: Cache Windows desktop toolkit (Lavapipe + VDD + cloudflared)
+        if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.enable_desktop == 'true'
         uses: actions/cache@v6
         with:
           path: C:\ci-win-desktop-cache
           key: win-desktop-toolkit-v1-mesa26.3.1-vdd26.12.3-nefcon1.21.1
       - name: Provision Windows interactive desktop (Lavapipe + VDD)
+        if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.enable_desktop == 'true'
         shell: pwsh
         run: |
           $desktopParams = @{
@@ -186,10 +218,19 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: Enable sccache
-        if: needs.resolve.outputs.sccache == 'true'
-        uses: mozilla-actions/sccache-action@v0.0.11
-      - name: Rust cache (read-only)
+      - name: Restore third-party Cargo dependency cache (Cargo.lock hash)
+        id: cargo-deps-cache
+        if: needs.resolve.outputs.rust_cache == 'true' && hashFiles('target/Cargo.lock') != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.cache_shared_key }}-cargo-deps-${{ hashFiles('target/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ needs.resolve.outputs.cache_shared_key }}-cargo-deps-
+      - name: Rust cache (read-only warm start)
         if: needs.resolve.outputs.rust_cache == 'true'
         uses: Swatinem/rust-cache@v2
         with:
@@ -220,19 +261,50 @@ jobs:
         with:
           path: ${{ needs.resolve.outputs.extra_cache_3_path }}
           key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_3_key }}
-      - name: Optional one-time startup command
-        if: (inputs.startup_cmd || github.event.client_payload.startup_cmd || '') != ''
+      - name: Optional one-time startup command (Linux)
+        if: needs.resolve.outputs.os_mode == 'linux' && (inputs.startup_cmd || github.event.client_payload.startup_cmd || '') != ''
+        working-directory: target
+        shell: bash
+        env:
+          STARTUP_CMD: ${{ inputs.startup_cmd || github.event.client_payload.startup_cmd || '' }}
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+          CARGO_INCREMENTAL: 1
+          RUSTC_WRAPPER: ''
+        run: bash -lc "$STARTUP_CMD"
+      - name: Optional one-time startup command (Windows)
+        if: needs.resolve.outputs.os_mode == 'windows' && (inputs.startup_cmd || github.event.client_payload.startup_cmd || '') != ''
         working-directory: target
         shell: pwsh
         env:
           STARTUP_CMD: ${{ inputs.startup_cmd || github.event.client_payload.startup_cmd || '' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
-          RUSTC_WRAPPER: ${{ needs.resolve.outputs.sccache == 'true' && 'sccache' || '' }}
-          SCCACHE_GHA_ENABLED: ${{ needs.resolve.outputs.sccache == 'true' && 'true' || '' }}
+          CARGO_INCREMENTAL: 1
+          RUSTC_WRAPPER: ''
         run: |
           $ErrorActionPreference = "Stop"
           Invoke-Expression $env:STARTUP_CMD
-      - name: Run live-desktop control bridge
+      - name: Run live-devbox control bridge (Linux)
+        if: needs.resolve.outputs.os_mode == 'linux'
+        working-directory: target
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          LIVE_DESKTOP_SHA: ${{ needs.resolve.outputs.sha }}
+          LIVE_DESKTOP_REF: ${{ needs.resolve.outputs.ref }}
+          LIVE_DESKTOP_OS_MODE: linux
+          LIVE_DESKTOP_ENABLE_DESKTOP: ${{ needs.resolve.outputs.enable_desktop }}
+          LIVE_DESKTOP_RUNNER: ${{ needs.resolve.outputs.runs_on }}
+          LIVE_DESKTOP_CARGO_INCREMENTAL: ${{ needs.resolve.outputs.cargo_incremental }}
+          LIVE_DESKTOP_IDLE_MINUTES: ${{ needs.resolve.outputs.idle_timeout_minutes }}
+          LIVE_DESKTOP_MAX_MINUTES: ${{ needs.resolve.outputs.max_duration_minutes }}
+          LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'github-relay' }}
+          RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
+          CARGO_INCREMENTAL: 1
+          RUSTC_WRAPPER: ''
+        run: python3 ../worker/scripts/live_desktop_bridge.py
+      - name: Run live-devbox control bridge (Windows)
+        if: needs.resolve.outputs.os_mode == 'windows'
         working-directory: target
         shell: pwsh
         env:
@@ -240,11 +312,24 @@ jobs:
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
           LIVE_DESKTOP_SHA: ${{ needs.resolve.outputs.sha }}
           LIVE_DESKTOP_REF: ${{ needs.resolve.outputs.ref }}
+          LIVE_DESKTOP_OS_MODE: windows
+          LIVE_DESKTOP_ENABLE_DESKTOP: ${{ needs.resolve.outputs.enable_desktop }}
+          LIVE_DESKTOP_RUNNER: ${{ needs.resolve.outputs.runs_on }}
+          LIVE_DESKTOP_CARGO_INCREMENTAL: ${{ needs.resolve.outputs.cargo_incremental }}
           LIVE_DESKTOP_IDLE_MINUTES: ${{ needs.resolve.outputs.idle_timeout_minutes }}
           LIVE_DESKTOP_MAX_MINUTES: ${{ needs.resolve.outputs.max_duration_minutes }}
           LIVE_DESKTOP_CACHE_DIR: C:\ci-win-desktop-cache
           LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'github-relay' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
-          RUSTC_WRAPPER: ${{ needs.resolve.outputs.sccache == 'true' && 'sccache' || '' }}
-          SCCACHE_GHA_ENABLED: ${{ needs.resolve.outputs.sccache == 'true' && 'true' || '' }}
+          CARGO_INCREMENTAL: 1
+          RUSTC_WRAPPER: ''
         run: python ..\worker\scripts\live_desktop_bridge.py
+      - name: Save third-party Cargo dependency cache on exit (never caches workspace incremental)
+        if: always() && needs.resolve.outputs.rust_cache == 'true' && hashFiles('target/Cargo.lock') != '' && steps.cargo-deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ needs.resolve.outputs.cache_shared_key }}-cargo-deps-${{ hashFiles('target/Cargo.lock') }}

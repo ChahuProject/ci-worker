@@ -1,6 +1,8 @@
-"""Unit tests and static security guardrails for live-desktop interactive Windows sessions."""
+"""Unit tests and static security guardrails for cross-platform Warm DevBox Pool & live-desktop sessions."""
+import base64
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -8,6 +10,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
 WORKFLOWS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".github", "workflows"))
@@ -16,6 +19,23 @@ if SCRIPTS_DIR not in sys.path:
 
 import live_desktop_bridge  # noqa: E402
 import resolve_live_desktop  # noqa: E402
+
+
+def _init_git_repo(path: str) -> None:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, env=env, check=True, capture_output=True)
+    with open(os.path.join(path, "hello.txt"), "w", encoding="utf-8") as fh:
+        fh.write("line1\nline2\n")
+    with open(os.path.join(path, ".gitignore"), "w", encoding="utf-8") as fh:
+        fh.write("target/\n")
+    subprocess.run(["git", "add", "."], cwd=path, env=env, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=path, env=env, check=True, capture_output=True)
 
 
 class TestResolveLiveDesktop(unittest.TestCase):
@@ -40,36 +60,72 @@ class TestResolveLiveDesktop(unittest.TestCase):
             env_preset="windows-check",
             has_cargo_toml=True,
         )
+        self.assertEqual(plan["os_mode"], "windows")
         self.assertEqual(plan["runs_on"], "windows-latest")
+        self.assertTrue(plan["enable_desktop"])
         self.assertTrue(plan["setup_rust"])
+        self.assertTrue(plan["cargo_incremental"])
+        self.assertFalse(plan["sccache"])  # sccache disabled when incremental is active
         self.assertTrue(plan["enable_lavapipe"])
         self.assertTrue(plan["enable_vdd"])
-        self.assertTrue(plan["sccache"])
         self.assertTrue(plan["nextest"])
         self.assertEqual(plan["submodules"], "true")
-        self.assertEqual(plan["idle_timeout_minutes"], 10)
-        self.assertEqual(plan["max_duration_minutes"], 45)
-        self.assertEqual(plan["job_timeout_minutes"], 55)
+        self.assertEqual(plan["idle_timeout_minutes"], 20)
+        self.assertEqual(plan["max_duration_minutes"], 330)
+        self.assertEqual(plan["job_timeout_minutes"], 345)
         self.assertEqual(plan["extra_cache_0_path"], "target/.ci-cache/win")
 
-    def test_rejects_non_windows_runner_and_out_of_range_timeouts(self) -> None:
+    def test_linux_headless_and_desktop_modes(self) -> None:
+        headless = resolve_live_desktop.resolve_live_desktop_plan(
+            None,
+            repo_hash="abc123",
+            os_mode="linux",
+            has_cargo_toml=True,
+        )
+        self.assertEqual(headless["os_mode"], "linux")
+        self.assertEqual(headless["runs_on"], "ubuntu-24.04")
+        self.assertFalse(headless["enable_desktop"])
+        self.assertFalse(headless["enable_lavapipe"])
+        self.assertFalse(headless["enable_vdd"])
+        self.assertTrue(headless["cargo_incremental"])
+
+        desktop = resolve_live_desktop.resolve_live_desktop_plan(
+            None,
+            repo_hash="abc123",
+            os_mode="linux",
+            enable_desktop=True,
+            has_cargo_toml=True,
+        )
+        self.assertEqual(desktop["os_mode"], "linux")
+        self.assertTrue(desktop["enable_desktop"])
+        self.assertTrue(desktop["enable_lavapipe"])
+        self.assertFalse(desktop["enable_vdd"])
+
+    def test_rejects_unsupported_runner_conflicts_and_out_of_range_timeouts(self) -> None:
         with self.assertRaises(ValueError):
             resolve_live_desktop.resolve_live_desktop_plan(
                 None,
                 repo_hash="abc123",
-                runner="ubuntu-24.04",
+                runner="macos-15",
             )
         with self.assertRaises(ValueError):
             resolve_live_desktop.resolve_live_desktop_plan(
                 None,
                 repo_hash="abc123",
-                idle_timeout_minutes=60,
+                os_mode="windows",
+                runner="ubuntu-22.04",
             )
         with self.assertRaises(ValueError):
             resolve_live_desktop.resolve_live_desktop_plan(
                 None,
                 repo_hash="abc123",
-                max_duration_minutes=120,
+                idle_timeout_minutes=180,
+            )
+        with self.assertRaises(ValueError):
+            resolve_live_desktop.resolve_live_desktop_plan(
+                None,
+                repo_hash="abc123",
+                max_duration_minutes=400,
             )
 
     def test_idle_timeout_clamped_to_max_duration(self) -> None:
@@ -86,14 +142,21 @@ class TestResolveLiveDesktop(unittest.TestCase):
 class TestLiveDesktopBridgeServer(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        _init_git_repo(self.tmp.name)
         self.token = "test-secret-bearer-token-123"
+        self.metadata_updates: list[dict] = []
         self.state = live_desktop_bridge.BridgeState(
             workspace_dir=self.tmp.name,
             bearer_token=self.token,
             idle_timeout_sec=30,
             max_duration_sec=60,
-            target_repo="example-org/private-app",
+            target_repo="example-org/sample-repo",
             target_token="ghp_super_secret_should_not_leak",
+            os_mode="linux",
+            enable_desktop=True,
+            runner_label="ubuntu-24.04",
+            run_id="999",
+            on_metadata_change=lambda meta: self.metadata_updates.append(meta),
         )
         self.server = live_desktop_bridge.ThreadingHTTPServer(
             ("127.0.0.1", 0),
@@ -124,7 +187,7 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             return err.code, json.loads(err.read().decode("utf-8"))
@@ -138,24 +201,247 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
         self.assertEqual(body["workspace_dir"], os.path.abspath(self.tmp.name))
+        self.assertEqual(body["pool_state"], "idle")
+        self.assertEqual(body["capabilities"]["os"], "linux")
+        self.assertTrue(body["cargo_incremental"])
 
-    def test_exec_strips_sensitive_env_vars(self) -> None:
+    def test_exec_strips_sensitive_env_and_enforces_incremental(self) -> None:
         old_tok = os.environ.get("TARGET_TOKEN")
+        old_wrap = os.environ.get("RUSTC_WRAPPER")
+        old_inc = os.environ.get("CARGO_INCREMENTAL")
         os.environ["TARGET_TOKEN"] = "should_never_reach_child"
+        os.environ["RUSTC_WRAPPER"] = "sccache"
+        os.environ["CARGO_INCREMENTAL"] = "0"
         try:
             code, body = self._req(
                 "POST",
                 "/exec",
-                body={"cmd": "python3 -c \"import os; print('TOK=' + os.environ.get('TARGET_TOKEN', ''))\""},
+                body={
+                    "cmd": (
+                        "python3 -c \"import os; print("
+                        "'TOK=' + os.environ.get('TARGET_TOKEN', '') + '|' + "
+                        "'INC=' + os.environ.get('CARGO_INCREMENTAL', '') + '|' + "
+                        "'WRAP=' + os.environ.get('RUSTC_WRAPPER', ''))\""
+                    )
+                },
             )
             self.assertEqual(code, 200)
             self.assertEqual(body["exit_code"], 0)
-            self.assertEqual(body["stdout"].strip(), "TOK=")
+            self.assertEqual(body["stdout"].strip(), "TOK=|INC=1|WRAP=")
         finally:
-            if old_tok is None:
-                os.environ.pop("TARGET_TOKEN", None)
-            else:
-                os.environ["TARGET_TOKEN"] = old_tok
+            for k, old in (("TARGET_TOKEN", old_tok), ("RUSTC_WRAPPER", old_wrap), ("CARGO_INCREMENTAL", old_inc)):
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+
+    def test_exec_timeout_kill_and_output_pagination(self) -> None:
+        # 1. Timeout handling
+        code, body = self._req("POST", "/exec", body={"cmd": "sleep 5", "timeout_sec": 1})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["timed_out"])
+        self.assertEqual(body["exit_code"], -1)
+
+        # 2. Output truncation & pagination
+        code, body = self._req(
+            "POST",
+            "/exec",
+            body={
+                "cmd": "python3 -c \"print('A' * 200 + 'B' * 200, end='')\"",
+                "max_bytes": 100,
+                "offset": 0,
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(body["stdout_truncated"])
+        self.assertEqual(body["stdout_total_chars"], 400)
+        self.assertEqual(body["stdout"], "A" * 100)
+        exec_id = body["exec_id"]
+
+        code, page = self._req("GET", f"/exec/output?exec_id={exec_id}&stream=stdout&offset=200&limit=150")
+        self.assertEqual(code, 200)
+        self.assertEqual(page["data"], "B" * 150)
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["next_offset"], 350)
+
+        # 3. Kill active exec
+        result_holder: dict = {}
+
+        def _run_slow() -> None:
+            result_holder["res"] = self._req("POST", "/exec", body={"cmd": "sleep 30", "exec_id": "slow-1", "timeout_sec": 30})
+
+        t = threading.Thread(target=_run_slow, daemon=True)
+        t.start()
+        deadline = time.time() + 3
+        while "slow-1" not in self.state.active_execs and time.time() < deadline:
+            time.sleep(0.05)
+        kcode, kbody = self._req("POST", "/exec/kill", body={"exec_id": "slow-1"})
+        self.assertEqual(kcode, 200)
+        self.assertEqual(kbody["killed"], ["slow-1"])
+        t.join(timeout=5)
+        self.assertIn("res", result_holder)
+
+    def test_sync_apply_patch_and_merge_main_cleanliness(self) -> None:
+        patch = (
+            "--- a/hello.txt\n"
+            "+++ b/hello.txt\n"
+            "@@ -1,2 +1,2 @@\n"
+            " line1\n"
+            "-line2\n"
+            "+line2-patched\n"
+        )
+        code, body = self._req("POST", "/sync", body={"action": "apply_patch", "patch": patch})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        with open(os.path.join(self.tmp.name, "hello.txt"), encoding="utf-8") as fh:
+            self.assertIn("line2-patched", fh.read())
+
+        # merge_main must reject dirty working tree
+        code, err = self._req("POST", "/sync", body={"action": "merge_main", "base_ref": "main", "fetch": False})
+        self.assertEqual(code, 400)
+        self.assertIn("not clean", err["error"])
+
+        # Commit change on feature branch and merge local main cleanly
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        subprocess.run(["git", "checkout", "-b", "feat/demo"], cwd=self.tmp.name, env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-am", "patch hello"], cwd=self.tmp.name, env=env, check=True, capture_output=True)
+        code, res = self._req("POST", "/sync", body={"action": "merge_main", "base_ref": "main", "fetch": False})
+        self.assertEqual(code, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["clean"])
+
+    def test_fs_read_write_artifact_and_boundary_guard(self) -> None:
+        code, res = self._req("POST", "/fs", body={"action": "write", "path": "logs/out.txt", "content": "hello-fs"})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["bytes_written"], 8)
+
+        code, res = self._req("POST", "/fs", body={"action": "read", "path": "logs/out.txt"})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["content"], "hello-fs")
+
+        code, art = self._req("POST", "/fs", body={"action": "artifact", "path": "logs/out.txt"})
+        self.assertEqual(code, 200)
+        self.assertEqual(base64.b64decode(art["content_b64"]), b"hello-fs")
+        self.assertEqual(len(art["sha256"]), 64)
+
+        # Path traversal must be rejected
+        code, err = self._req("POST", "/fs", body={"action": "read", "path": "../../etc/passwd"})
+        self.assertEqual(code, 400)
+        self.assertFalse(err["ok"])
+
+        # Protected target/ deletion must be rejected
+        code, err = self._req("POST", "/fs", body={"action": "delete", "path": "target/cache.bin"})
+        self.assertEqual(code, 400)
+
+    def test_pool_concurrent_acquire_release_preserves_target_and_expiry_reclaim(self) -> None:
+        # 1. Pool list shows idle worker
+        code, plist = self._req("GET", "/pool/list")
+        self.assertEqual(code, 200)
+        self.assertEqual(plist["workers"][0]["pool_state"], "idle")
+
+        # 2. Concurrent acquire race: 8 agents race for the same idle worker -> strictly 1 wins
+        results: list[tuple[int, dict]] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def _race(idx: int) -> None:
+            barrier.wait()
+            r = self._req("POST", "/pool/acquire", body={"owner": f"agent-{idx}", "lease_ttl_sec": 60})
+            with lock:
+                results.append(r)
+
+        threads = [threading.Thread(target=_race, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        winners = [r for r in results if r[0] == 200]
+        losers = [r for r in results if r[0] == 409]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), 7)
+        winner_owner = winners[0][1]["lease_owner"]
+
+        # 3. Dirty source + untracked file + warm target/ artifact
+        with open(os.path.join(self.tmp.name, "hello.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty modification\n")
+        with open(os.path.join(self.tmp.name, "untracked.tmp"), "w", encoding="utf-8") as fh:
+            fh.write("junk")
+        os.makedirs(os.path.join(self.tmp.name, "target", "debug"), exist_ok=True)
+        warm_artifact = os.path.join(self.tmp.name, "target", "debug", "libwarm.rlib")
+        with open(warm_artifact, "wb") as fh:
+            fh.write(b"WARM_INCREMENTAL_DATA")
+
+        # Release cleans source & untracked files while preserving target/
+        code, rel = self._req("POST", "/pool/release", body={"owner": winner_owner})
+        self.assertEqual(code, 200)
+        self.assertEqual(rel["pool_state"], "idle")
+        self.assertTrue(rel["cleaned"])
+        self.assertTrue(rel["target_preserved"])
+        with open(os.path.join(self.tmp.name, "hello.txt"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "line1\nline2\n")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "untracked.tmp")))
+        self.assertTrue(os.path.exists(warm_artifact))
+
+        # 4. Expired lease auto-reclaim
+        code, acq = self._req("POST", "/pool/acquire", body={"owner": "agent-stale", "lease_ttl_sec": 5})
+        self.assertEqual(code, 200)
+        with self.state.lock:
+            self.state.lease_expires_at = int(time.time()) - 1
+        # Another agent can now acquire after automatic reclaim
+        code, acq2 = self._req("POST", "/pool/acquire", body={"owner": "agent-fresh", "lease_ttl_sec": 60})
+        self.assertEqual(code, 200)
+        self.assertEqual(acq2["lease_owner"], "agent-fresh")
+
+        # 5. set-idle-timeout
+        code, idle_res = self._req("POST", "/pool/set-idle-timeout", body={"idle_timeout_minutes": 25})
+        self.assertEqual(code, 200)
+        self.assertEqual(idle_res["idle_timeout_sec"], 1500)
+        self.assertGreaterEqual(len(self.metadata_updates), 3)
+
+    def test_watchdog_pauses_idle_during_exec_and_drains_on_max_duration(self) -> None:
+        # Short idle (1s) and short max_duration (2s) state
+        wstate = live_desktop_bridge.BridgeState(
+            workspace_dir=self.tmp.name,
+            bearer_token="tok",
+            idle_timeout_sec=1,
+            max_duration_sec=10,
+            os_mode="linux",
+            enable_desktop=False,
+        )
+        live_desktop_bridge.start_watchdog(wstate, check_interval=0.1)
+        # Run a 1.5s exec (> 1s idle timeout): watchdog must NOT shut down during active exec
+        res = wstate.run_exec({"cmd": "sleep 1.5", "timeout_sec": 5})
+        self.assertEqual(res["exit_code"], 0)
+        self.assertFalse(wstate.shutdown_event.is_set())
+        # After exec completes and 1.2s of real idle passes, watchdog shuts down
+        self.assertTrue(wstate.shutdown_event.wait(timeout=2.5))
+        self.assertIn("idle_timeout", wstate.shutdown_reason)
+
+        # Draining on max_duration_reached
+        dstate = live_desktop_bridge.BridgeState(
+            workspace_dir=self.tmp.name,
+            bearer_token="tok",
+            idle_timeout_sec=30,
+            max_duration_sec=1,
+            os_mode="linux",
+            enable_desktop=False,
+            drain_grace_sec=5,
+        )
+        live_desktop_bridge.start_watchdog(dstate, check_interval=0.1)
+        # Start a 1.4s command so max_duration triggers mid-exec -> enters draining, waits for exec to finish
+        res2 = dstate.run_exec({"cmd": "sleep 1.4", "timeout_sec": 5})
+        self.assertEqual(res2["exit_code"], 0)
+        self.assertTrue(res2["max_duration_reached"])
+        self.assertEqual(res2["pool_state"], "draining")
+        self.assertTrue(dstate.shutdown_event.wait(timeout=2.0))
+        self.assertEqual(dstate.shutdown_reason, "max_duration_reached")
 
     def test_managed_app_lifecycle_and_shutdown(self) -> None:
         code, body = self._req(
@@ -184,11 +470,7 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
         self.assertTrue(self.state.shutdown_event.wait(timeout=3))
         self.assertEqual(self.state.shutdown_reason, "client_requested")
 
-
-
-    def test_uia_and_burst_shot_routes(self) -> None:
-        from unittest import mock
-
+    def test_uia_burst_shot_and_unified_desktop_routes(self) -> None:
         with mock.patch.object(
             live_desktop_bridge,
             "win_uia_tree",
@@ -200,13 +482,73 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
             self.assertEqual(body["nodes"][0]["name"], "Save")
 
         fake_frames = [b"PNG1", b"PNG1", b"PNG2"]
-        with mock.patch.object(live_desktop_bridge, "win_capture_screenshot", side_effect=fake_frames):
+        with mock.patch.object(live_desktop_bridge, "desktop_capture_screenshot", side_effect=fake_frames):
             code, body = self._req("POST", "/burst-shot", body={"mode": "display2", "count": 3, "interval_ms": 50})
             self.assertEqual(code, 200)
             self.assertEqual(body["count"], 3)
             self.assertTrue(body["frames"][0]["changed_from_prev"])
             self.assertFalse(body["frames"][1]["changed_from_prev"])
             self.assertTrue(body["frames"][2]["changed_from_prev"])
+
+        # Unified /desktop endpoint
+        with mock.patch.object(live_desktop_bridge, "desktop_capture_screenshot", return_value=b"\x89PNGFAKE"):
+            code, body = self._req("POST", "/desktop", body={"action": "screenshot"})
+            self.assertEqual(code, 200)
+            self.assertEqual(base64.b64decode(body["png_b64"]), b"\x89PNGFAKE")
+
+        with mock.patch.object(
+            live_desktop_bridge,
+            "desktop_window_action",
+            return_value={"ok": True, "windows": [{"hwnd": 42, "title": "Demo App", "foreground": True}]},
+        ):
+            code, body = self._req("POST", "/desktop", body={"action": "windows"})
+            self.assertEqual(code, 200)
+            self.assertEqual(body["windows"][0]["title"], "Demo App")
+
+        with mock.patch.object(live_desktop_bridge, "desktop_input_action", return_value={"ok": True, "action": "drag"}):
+            code, body = self._req(
+                "POST", "/desktop", body={"action": "drag", "x": 10, "y": 20, "to_x": 100, "to_y": 200}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(body["action"], "drag")
+
+        # When desktop is disabled, /desktop and /screenshot return 400
+        self.state.enable_desktop = False
+        code, err = self._req("POST", "/desktop", body={"action": "screenshot"})
+        self.assertEqual(code, 400)
+        self.assertIn("disabled", err["error"])
+
+    def test_linux_desktop_backend_parsers_and_commands(self) -> None:
+        wmctrl_sample = "0x01200003  0 4321  100  200  800  600  runner Demo Window Title\n"
+        with mock.patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}"), mock.patch.object(
+            live_desktop_bridge,
+            "_run_x11_cmd",
+            side_effect=[(0, wmctrl_sample, ""), (0, str(0x01200003), "")],
+        ):
+            res = live_desktop_bridge.linux_window_action({"action": "list"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["windows"]), 1)
+            win = res["windows"][0]
+            self.assertEqual(win["hwnd"], 0x01200003)
+            self.assertEqual(win["pid"], 4321)
+            self.assertEqual(win["title"], "Demo Window Title")
+            self.assertTrue(win["foreground"])
+            self.assertEqual(win["rect"], [100, 200, 900, 800])
+
+        captured_argv: list[list[str]] = []
+
+        def _fake_x11(argv: list[str], timeout: int = 20):
+            captured_argv.append(argv)
+            return (0, "", "")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/xdotool"), mock.patch.object(
+            live_desktop_bridge, "_run_x11_cmd", side_effect=_fake_x11
+        ):
+            live_desktop_bridge.linux_input_action({"action": "drag", "x": 10, "y": 20, "to_x": 300, "to_y": 400})
+            live_desktop_bridge.linux_input_action({"action": "keys", "keys": "hello"})
+            self.assertIn("mousedown", captured_argv[0])
+            self.assertIn("300", captured_argv[0])
+            self.assertIn("type", captured_argv[1])
 
 
 class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
@@ -216,12 +558,27 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
             text = fh.read()
         self.assertIn("permissions: {}", text)
         self.assertIn("PYTHONUTF8: '1'", text)
+        self.assertIn("CARGO_INCREMENTAL: 1", text)
         self.assertIn("sanitize_git_config", text)
         self.assertIn("setup_win_desktop.ps1", text)
+        self.assertIn("setup_linux_desktop.sh", text)
         self.assertIn("live_desktop_bridge.py", text)
+        self.assertIn("actions/cache/save@v6", text)
+        self.assertIn("if: always()", text)
+        self.assertIn("hashFiles('target/Cargo.lock')", text)
         self.assertNotIn("upload-artifact", text)
         self.assertNotIn("report_status.py", text)
         self.assertNotIn("pull_request:", text)
+
+    def test_setup_linux_desktop_script_syntax_and_components(self) -> None:
+        script_path = os.path.join(SCRIPTS_DIR, "setup_linux_desktop.sh")
+        self.assertTrue(os.path.isfile(script_path))
+        with open(script_path, encoding="utf-8") as fh:
+            text = fh.read()
+        for token in ("Xvfb", "openbox", "mesa-vulkan-drivers", "xdotool", "wmctrl", "scrot", "wayland"):
+            self.assertIn(token, text)
+        rc = subprocess.run(["bash", "-n", script_path], capture_output=True, text=True)
+        self.assertEqual(rc.returncode, 0, rc.stderr)
 
 
 if __name__ == "__main__":

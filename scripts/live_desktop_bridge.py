@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
-"""Generic interactive desktop control bridge for live-desktop CI sessions.
+"""Cross-platform Warm DevBox Pool & interactive desktop control bridge.
 
 Architecture & Security Guardrails:
+- Supports both Linux (ubuntu-24.04, headless or Xvfb+openbox+Lavapipe desktop) and Windows (windows-2025).
+- Enforces CARGO_INCREMENTAL=1 and disables RUSTC_WRAPPER=sccache for persistent incremental builds.
 - Listens strictly on 127.0.0.1:<port> with a cryptographically random Bearer token.
-- Optionally exposes the local bridge through an ephemeral cloudflared HTTPS quick tunnel.
+- Communicates via github-relay (default, zero external deps) or ephemeral cloudflared HTTPS quick tunnel.
 - NEVER prints the tunnel URL or Bearer token to stdout/stderr (safe on public proxy workers).
-- Publishes session handshake metadata ONLY to TARGET_REPO's private draft release
-  (`tag_name = "ci-live-sessions"`, `draft = true`) and deletes that asset on exit.
-- Enforces both idle timeout and hard max-duration timeout so runners cannot hang indefinitely.
+- Publishes session & pool metadata ONLY to TARGET_REPO's private draft release
+  (`tag_name = "ci-live-sessions"`, `draft = true`) and deletes its assets on exit.
+- Implements Warm DevBox Pool state machine (`idle` | `leased` | `draining`), atomic lease acquire/release,
+  source cleanup preserving `target/`, smart idle shutdown (paused during active `/exec`), and 330m draining.
 - Strips sensitive CI tokens from all `/exec` and `/app` child process environments.
 """
 from __future__ import annotations
 
 import base64
+import collections
+import hashlib
 import hmac
 import http.server
 import json
+import mimetypes
 import os
 import re
 import secrets
 import shutil
+import signal
 import socketserver
 import subprocess
 import sys
@@ -30,11 +37,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from typing import Callable
 
 SESSION_RELEASE_TAG = "ci-live-sessions"
 SESSION_RELEASE_NAME = "CI Live Desktop Sessions (Private Ephemeral Handshakes)"
 CLOUDFLARED_WIN_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+)
+CLOUDFLARED_LINUX_URL = (
+    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 )
 TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 SENSITIVE_ENV_EXACT = {
@@ -45,22 +56,47 @@ SENSITIVE_ENV_EXACT = {
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "LIVE_DESKTOP_TOKEN",
 }
-SENSITIVE_ENV_PREFIXES = ("AWS_", "R2_", "SCCACHE_S3_", "CLOUDFLARE_")
-UA = "ci-worker-live-desktop/1.0"
+SENSITIVE_ENV_PREFIXES = ("AWS_", "R2_", "SCCACHE_", "CLOUDFLARE_")
+UA = "ci-worker-live-desktop/2.0"
+
+DEFAULT_EXEC_MAX_BYTES = 32768
+MAX_EXEC_PAGE_BYTES = 262144
+MAX_FS_READ_BYTES = 262144
+MAX_FS_ARTIFACT_BYTES = 4 * 1024 * 1024
+EXEC_OUTPUT_HISTORY_LIMIT = 20
+DEFAULT_LEASE_TTL_SEC = 1800
+DEFAULT_DRAIN_GRACE_SEC = 600
 
 
-def build_sanitized_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a copy of os.environ with CI secrets stripped for untrusted child processes."""
+def detect_default_os_mode() -> str:
+    return "windows" if sys.platform == "win32" else "linux"
+
+
+def build_sanitized_env(
+    extra_env: dict[str, str] | None = None,
+    *,
+    enforce_incremental: bool = True,
+) -> dict[str, str]:
+    """Return a copy of os.environ with CI secrets stripped and incremental build env configured."""
     clean: dict[str, str] = {}
     for k, v in os.environ.items():
         ku = k.upper()
         if ku in SENSITIVE_ENV_EXACT or ku.startswith(SENSITIVE_ENV_PREFIXES):
             continue
+        if enforce_incremental and ku == "RUSTC_WRAPPER":
+            continue
         clean[k] = v
     clean["PYTHONUTF8"] = "1"
+    if enforce_incremental:
+        clean["CARGO_INCREMENTAL"] = "1"
+        clean.pop("RUSTC_WRAPPER", None)
     if extra_env:
         for k, v in extra_env.items():
-            clean[str(k)] = str(v)
+            key_str = str(k)
+            val_str = str(v)
+            if enforce_incremental and key_str.upper() == "RUSTC_WRAPPER" and "sccache" in val_str.lower():
+                continue
+            clean[key_str] = val_str
     return clean
 
 
@@ -110,7 +146,7 @@ def ensure_session_draft_release(repo: str, token: str) -> dict:
         {
             "tag_name": SESSION_RELEASE_TAG,
             "name": SESSION_RELEASE_NAME,
-            "body": "Private ephemeral live-desktop session handshakes. Assets are auto-deleted on session exit.",
+            "body": "Private ephemeral live-devbox & desktop session handshakes. Assets are auto-deleted on exit.",
             "draft": True,
             "prerelease": False,
         }
@@ -133,7 +169,6 @@ def publish_handshake_asset(
 ) -> int:
     """Upload handshake JSON to TARGET_REPO's private draft release and return asset_id."""
     release = ensure_session_draft_release(repo, token)
-    # Remove stale asset with same name if present
     for existing in release.get("assets") or []:
         if existing.get("name") == asset_name:
             try:
@@ -188,6 +223,27 @@ def _run_pwsh(script: str, *, timeout: int = 30, env: dict[str, str] | None = No
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _run_x11_cmd(argv: list[str], *, timeout: int = 20) -> tuple[int, str, str]:
+    env = build_sanitized_env()
+    if not env.get("DISPLAY"):
+        env["DISPLAY"] = os.environ.get("LIVE_DESKTOP_DISPLAY", ":99")
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Windows desktop backend (Win32 + UIA)
+# ---------------------------------------------------------------------------
+
+
 def win_list_screens() -> list[dict]:
     if sys.platform != "win32":
         return []
@@ -226,7 +282,7 @@ def win_capture_screenshot(
     h: int | None = None,
 ) -> bytes:
     if sys.platform != "win32":
-        raise RuntimeError("Desktop screenshot is only supported on Windows runners.")
+        raise RuntimeError("Windows screenshot backend requires a Windows runner.")
     fd, tmp_png = tempfile.mkstemp(prefix="ci_shot_", suffix=".png")
     os.close(fd)
     try:
@@ -285,9 +341,9 @@ $g.Dispose(); $bmp.Dispose()
 
 def win_window_action(payload: dict) -> dict:
     if sys.platform != "win32":
-        raise RuntimeError("Window management is only supported on Windows runners.")
+        raise RuntimeError("Windows window backend requires a Windows runner.")
     action = str(payload.get("action") or "list").strip().lower()
-    hwnd = int(payload.get("hwnd") or 0)
+    hwnd = int(payload.get("hwnd") or payload.get("window_id") or 0)
     x = int(payload.get("x") or 0)
     y = int(payload.get("y") or 0)
     w = int(payload.get("width") or payload.get("w") or 0)
@@ -379,8 +435,6 @@ if ($action -eq "list") {{
     return json.loads(out.strip() or "{}")
 
 
-
-
 def win_uia_tree(
     *,
     hwnd: int | None = None,
@@ -466,53 +520,14 @@ Walk-Node $root 0
     return json.loads(out.strip() or "{}")
 
 
-def win_burst_screenshot(payload: dict) -> dict:
-    """Capture a rapid sequence of desktop/display/window PNG frames for animation/flicker checks."""
-    count = min(max(int(payload.get("count") or 5), 1), 15)
-    interval_ms = min(max(int(payload.get("interval_ms") or 250), 50), 5000)
-    mode = str(payload.get("mode") or "desktop").strip()
-    hwnd = int(payload["hwnd"]) if payload.get("hwnd") else None
-    x = int(payload["x"]) if payload.get("x") is not None else None
-    y = int(payload["y"]) if payload.get("y") is not None else None
-    w = int(payload["w"]) if payload.get("w") is not None else None
-    h = int(payload["h"]) if payload.get("h") is not None else None
-
-    frames = []
-    prev_bytes = None
-    for idx in range(count):
-        t0 = time.time()
-        png = win_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
-        changed = (prev_bytes is None) or (png != prev_bytes)
-        prev_bytes = png
-        frames.append(
-            {
-                "index": idx,
-                "ts_ms": int(t0 * 1000),
-                "bytes": len(png),
-                "changed_from_prev": changed,
-                "png_b64": base64.b64encode(png).decode("ascii"),
-            }
-        )
-        if idx + 1 < count:
-            elapsed_ms = (time.time() - t0) * 1000.0
-            sleep_sec = max(0.0, (interval_ms - elapsed_ms) / 1000.0)
-            if sleep_sec > 0:
-                time.sleep(sleep_sec)
-    return {
-        "ok": True,
-        "mode": mode,
-        "count": len(frames),
-        "interval_ms": interval_ms,
-        "frames": frames,
-    }
-
-
 def win_input_action(payload: dict) -> dict:
     if sys.platform != "win32":
-        raise RuntimeError("Desktop input simulation is only supported on Windows runners.")
+        raise RuntimeError("Windows input backend requires a Windows runner.")
     action = str(payload.get("action") or "").strip().lower()
     x = int(payload.get("x") or 0)
     y = int(payload.get("y") or 0)
+    to_x = int(payload.get("to_x") if payload.get("to_x") is not None else x)
+    to_y = int(payload.get("to_y") if payload.get("to_y") is not None else y)
     delta = int(payload.get("delta") or 0)
     keys_b64 = base64.b64encode(str(payload.get("keys") or payload.get("text") or "").encode("utf-8")).decode("ascii")
     ps = rf"""
@@ -551,6 +566,15 @@ switch ($action) {{
         [InputWin32]::mouse_event(0x0008, 0, 0, 0, [UIntPtr]::Zero)
         [InputWin32]::mouse_event(0x0010, 0, 0, 0, [UIntPtr]::Zero)
     }}
+    "drag" {{
+        [InputWin32]::SetCursorPos({x}, {y}) | Out-Null
+        Start-Sleep -Milliseconds 40
+        [InputWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 50
+        [InputWin32]::SetCursorPos({to_x}, {to_y}) | Out-Null
+        Start-Sleep -Milliseconds 50
+        [InputWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    }}
     "wheel" {{
         [InputWin32]::SetCursorPos({x}, {y}) | Out-Null
         [InputWin32]::mouse_event(0x0800, 0, 0, {delta}, [UIntPtr]::Zero)
@@ -566,6 +590,326 @@ switch ($action) {{
     if rc != 0:
         raise RuntimeError(f"Input action failed: {err.strip()}")
     return json.loads(out.strip() or "{}")
+
+
+# ---------------------------------------------------------------------------
+# Linux desktop backend (X11: Xvfb + openbox + scrot + xdotool + wmctrl)
+# ---------------------------------------------------------------------------
+
+
+def linux_list_screens() -> list[dict]:
+    display = os.environ.get("DISPLAY") or os.environ.get("LIVE_DESKTOP_DISPLAY") or ":99"
+    if not shutil.which("xdpyinfo"):
+        return []
+    rc, out, _ = _run_x11_cmd(["xdpyinfo"], timeout=10)
+    if rc != 0:
+        return []
+    m = re.search(r"dimensions:\s+(\d+)x(\d+)\s+pixels", out)
+    if not m:
+        return []
+    w, h = int(m.group(1)), int(m.group(2))
+    return [
+        {
+            "device": display,
+            "primary": True,
+            "x": 0,
+            "y": 0,
+            "width": w,
+            "height": h,
+            "work_x": 0,
+            "work_y": 0,
+            "work_width": w,
+            "work_height": h,
+        }
+    ]
+
+
+def linux_capture_screenshot(
+    *,
+    mode: str = "desktop",
+    hwnd: int | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    w: int | None = None,
+    h: int | None = None,
+) -> bytes:
+    scrot_bin = shutil.which("scrot")
+    import_bin = shutil.which("import")
+    if not scrot_bin and not import_bin:
+        raise RuntimeError("Linux screenshot requires 'scrot' or ImageMagick 'import'.")
+
+    fd, tmp_png = tempfile.mkstemp(prefix="ci_shot_", suffix=".png")
+    os.close(fd)
+    try:
+        if mode == "window" and hwnd:
+            if import_bin:
+                argv = [import_bin, "-window", hex(int(hwnd)), tmp_png]
+            else:
+                if shutil.which("wmctrl"):
+                    _run_x11_cmd(["wmctrl", "-i", "-a", hex(int(hwnd))], timeout=10)
+                    time.sleep(0.1)
+                argv = [scrot_bin, "-o", "-u", tmp_png]
+        elif w and h and x is not None and y is not None:
+            if scrot_bin:
+                argv = [scrot_bin, "-o", "-a", f"{int(x)},{int(y)},{int(w)},{int(h)}", tmp_png]
+            else:
+                argv = [import_bin, "-window", "root", "-crop", f"{int(w)}x{int(h)}+{int(x)}+{int(y)}", tmp_png]
+        else:
+            if scrot_bin:
+                argv = [scrot_bin, "-o", tmp_png]
+            else:
+                argv = [import_bin, "-window", "root", tmp_png]
+
+        rc, _, err = _run_x11_cmd(argv, timeout=20)
+        if rc != 0:
+            raise RuntimeError(f"Linux screenshot failed: {err.strip()}")
+        with open(tmp_png, "rb") as fh:
+            return fh.read()
+    finally:
+        if os.path.exists(tmp_png):
+            os.remove(tmp_png)
+
+
+def _parse_linux_window_id(raw: object) -> int:
+    if isinstance(raw, int):
+        return raw
+    s = str(raw or "").strip()
+    if not s:
+        return 0
+    return int(s, 16) if s.lower().startswith("0x") else int(s)
+
+
+def linux_window_action(payload: dict) -> dict:
+    action = str(payload.get("action") or "list").strip().lower()
+    win_id = _parse_linux_window_id(payload.get("hwnd") or payload.get("window_id") or 0)
+    x = int(payload.get("x") or 0)
+    y = int(payload.get("y") or 0)
+    w = int(payload.get("width") or payload.get("w") or 0)
+    h = int(payload.get("height") or payload.get("h") or 0)
+
+    if action == "list":
+        wmctrl_bin = shutil.which("wmctrl")
+        if not wmctrl_bin:
+            raise RuntimeError("Linux window listing requires 'wmctrl'.")
+        rc, out, err = _run_x11_cmd([wmctrl_bin, "-lGp"], timeout=10)
+        if rc != 0:
+            raise RuntimeError(f"wmctrl -lGp failed: {err.strip()}")
+        active_id = 0
+        if shutil.which("xdotool"):
+            arc, aout, _ = _run_x11_cmd(["xdotool", "getactivewindow"], timeout=5)
+            if arc == 0 and aout.strip().isdigit():
+                active_id = int(aout.strip())
+        windows = []
+        for line in out.splitlines():
+            parts = line.split(None, 8)
+            if len(parts) < 8:
+                continue
+            wid_hex = parts[0]
+            try:
+                wid_int = int(wid_hex, 16)
+                pid = int(parts[2])
+                wx, wy, ww, wh = int(parts[3]), int(parts[4]), int(parts[5]), int(parts[6])
+            except ValueError:
+                continue
+            title = parts[8] if len(parts) >= 9 else ""
+            windows.append(
+                {
+                    "hwnd": wid_int,
+                    "window_id": wid_hex,
+                    "pid": pid,
+                    "title": title,
+                    "foreground": (wid_int == active_id),
+                    "rect": [wx, wy, wx + ww, wy + wh],
+                }
+            )
+        return {"ok": True, "windows": windows}
+
+    if not win_id:
+        raise ValueError(f"hwnd / window_id is required for action {action}")
+    hex_id = hex(win_id)
+
+    if action == "focus":
+        if shutil.which("wmctrl"):
+            rc, _, err = _run_x11_cmd(["wmctrl", "-i", "-a", hex_id], timeout=10)
+        elif shutil.which("xdotool"):
+            rc, _, err = _run_x11_cmd(["xdotool", "windowactivate", "--sync", str(win_id)], timeout=10)
+        else:
+            raise RuntimeError("Linux window focus requires 'wmctrl' or 'xdotool'.")
+    elif action == "maximize":
+        rc, _, err = _run_x11_cmd(["wmctrl", "-i", "-r", hex_id, "-b", "add,maximized_vert,maximized_horz"], timeout=10)
+    elif action == "restore":
+        rc, _, err = _run_x11_cmd(["wmctrl", "-i", "-r", hex_id, "-b", "remove,maximized_vert,maximized_horz"], timeout=10)
+    elif action == "minimize":
+        rc, _, err = _run_x11_cmd(["xdotool", "windowminimize", str(win_id)], timeout=10)
+    elif action == "move":
+        rc, _, err = _run_x11_cmd(["wmctrl", "-i", "-r", hex_id, "-e", f"0,{x},{y},{w},{h}"], timeout=10)
+    elif action == "close":
+        rc, _, err = _run_x11_cmd(["wmctrl", "-i", "-c", hex_id], timeout=10)
+    else:
+        raise ValueError(f"Unknown window action: {action}")
+
+    if rc != 0:
+        raise RuntimeError(f"Linux window action '{action}' failed: {err.strip()}")
+    return {"ok": True, "action": action, "hwnd": win_id, "window_id": hex_id}
+
+
+def linux_input_action(payload: dict) -> dict:
+    xdotool_bin = shutil.which("xdotool")
+    if not xdotool_bin:
+        raise RuntimeError("Linux input simulation requires 'xdotool'.")
+    action = str(payload.get("action") or "").strip().lower()
+    x = int(payload.get("x") or 0)
+    y = int(payload.get("y") or 0)
+    to_x = int(payload.get("to_x") if payload.get("to_x") is not None else x)
+    to_y = int(payload.get("to_y") if payload.get("to_y") is not None else y)
+    delta = int(payload.get("delta") or 0)
+    text = str(payload.get("keys") or payload.get("text") or "")
+    key_combo = str(payload.get("key_combo") or "").strip()
+
+    if action == "move":
+        argv = [xdotool_bin, "mousemove", str(x), str(y)]
+    elif action == "click":
+        argv = [xdotool_bin, "mousemove", str(x), str(y), "click", "1"]
+    elif action == "double_click":
+        argv = [xdotool_bin, "mousemove", str(x), str(y), "click", "--repeat", "2", "--delay", "60", "1"]
+    elif action == "right_click":
+        argv = [xdotool_bin, "mousemove", str(x), str(y), "click", "3"]
+    elif action == "drag":
+        argv = [
+            xdotool_bin,
+            "mousemove",
+            str(x),
+            str(y),
+            "mousedown",
+            "1",
+            "mousemove",
+            "--sync",
+            str(to_x),
+            str(to_y),
+            "mouseup",
+            "1",
+        ]
+    elif action == "wheel":
+        btn = "4" if delta >= 0 else "5"
+        clicks = max(1, min(abs(delta) // 120 or 1, 20))
+        argv = [xdotool_bin, "mousemove", str(x), str(y), "click", "--repeat", str(clicks), btn]
+    elif action == "keys":
+        if key_combo:
+            argv = [xdotool_bin, "key", key_combo]
+        else:
+            argv = [xdotool_bin, "type", "--delay", "20", "--", text]
+    else:
+        raise ValueError(f"Unknown input action: {action}")
+
+    rc, _, err = _run_x11_cmd(argv, timeout=15)
+    if rc != 0:
+        raise RuntimeError(f"Linux input action '{action}' failed: {err.strip()}")
+    return {"ok": True, "action": action}
+
+
+# ---------------------------------------------------------------------------
+# Unified cross-platform desktop dispatchers
+# ---------------------------------------------------------------------------
+
+
+def desktop_list_screens() -> list[dict]:
+    if sys.platform == "win32":
+        return win_list_screens()
+    return linux_list_screens()
+
+
+def desktop_capture_screenshot(
+    *,
+    mode: str = "desktop",
+    hwnd: int | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    w: int | None = None,
+    h: int | None = None,
+) -> bytes:
+    if sys.platform == "win32":
+        return win_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
+    return linux_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
+
+
+def desktop_burst_screenshot(payload: dict) -> dict:
+    """Capture a rapid sequence of desktop/display/window PNG frames for animation/flicker checks."""
+    count = min(max(int(payload.get("count") or 5), 1), 15)
+    interval_ms = min(max(int(payload.get("interval_ms") or 250), 50), 5000)
+    mode = str(payload.get("mode") or "desktop").strip()
+    hwnd = _parse_linux_window_id(payload.get("hwnd") or payload.get("window_id")) or None
+    x = int(payload["x"]) if payload.get("x") is not None else None
+    y = int(payload["y"]) if payload.get("y") is not None else None
+    w = int(payload["w"]) if payload.get("w") is not None else None
+    h = int(payload["h"]) if payload.get("h") is not None else None
+
+    frames = []
+    prev_bytes = None
+    for idx in range(count):
+        t0 = time.time()
+        png = desktop_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
+        changed = (prev_bytes is None) or (png != prev_bytes)
+        prev_bytes = png
+        frames.append(
+            {
+                "index": idx,
+                "ts_ms": int(t0 * 1000),
+                "bytes": len(png),
+                "changed_from_prev": changed,
+                "png_b64": base64.b64encode(png).decode("ascii"),
+            }
+        )
+        if idx + 1 < count:
+            elapsed_ms = (time.time() - t0) * 1000.0
+            sleep_sec = max(0.0, (interval_ms - elapsed_ms) / 1000.0)
+            if sleep_sec > 0:
+                time.sleep(sleep_sec)
+    return {
+        "ok": True,
+        "mode": mode,
+        "count": len(frames),
+        "interval_ms": interval_ms,
+        "frames": frames,
+    }
+
+
+# Backward-compatible alias
+win_burst_screenshot = desktop_burst_screenshot
+
+
+def desktop_window_action(payload: dict) -> dict:
+    if sys.platform == "win32":
+        return win_window_action(payload)
+    return linux_window_action(payload)
+
+
+def desktop_input_action(payload: dict) -> dict:
+    if sys.platform == "win32":
+        return win_input_action(payload)
+    return linux_input_action(payload)
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+            )
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
 
 @dataclass
@@ -589,6 +933,14 @@ class ManagedApp:
         }
 
 
+class PoolConflictError(Exception):
+    """Raised when a pool lease operation conflicts with current pool state (HTTP 409)."""
+
+    def __init__(self, message: str, extra: dict | None = None) -> None:
+        super().__init__(message)
+        self.extra = extra or {}
+
+
 class BridgeState:
     def __init__(
         self,
@@ -599,24 +951,84 @@ class BridgeState:
         max_duration_sec: int,
         target_repo: str = "",
         target_token: str = "",
+        os_mode: str = "",
+        enable_desktop: bool | None = None,
+        runner_label: str = "",
+        run_id: str = "local",
+        enforce_incremental: bool = True,
+        drain_grace_sec: int = DEFAULT_DRAIN_GRACE_SEC,
+        on_metadata_change: Callable[[dict], None] | None = None,
     ) -> None:
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.bearer_token = bearer_token
-        self.idle_timeout_sec = max(5, int(idle_timeout_sec))
-        self.max_duration_sec = max(10, int(max_duration_sec))
+        self.idle_timeout_sec = max(1, int(idle_timeout_sec))
+        self.max_duration_sec = max(1, int(max_duration_sec))
         self.target_repo = target_repo
         self.target_token = target_token
+        self.os_mode = (os_mode or detect_default_os_mode()).strip().lower()
+        self.enable_desktop = (self.os_mode == "windows") if enable_desktop is None else bool(enable_desktop)
+        self.runner_label = runner_label or ("windows-2025" if self.os_mode == "windows" else "ubuntu-24.04")
+        self.run_id = run_id
+        self.enforce_incremental = bool(enforce_incremental)
+        self.drain_grace_sec = max(1, int(drain_grace_sec))
+        self.on_metadata_change = on_metadata_change
+
         self.started_at = time.time()
         self.last_activity_at = self.started_at
         self.shutdown_event = threading.Event()
         self.shutdown_reason = ""
         self.lock = threading.Lock()
         self.apps: dict[str, ManagedApp] = {}
+        self.active_execs: dict[str, subprocess.Popen] = {}
+        self.exec_outputs: collections.OrderedDict[str, dict] = collections.OrderedDict()
         self.log_dir = tempfile.mkdtemp(prefix="ci_live_apps_")
+
+        # Warm DevBox Pool state machine
+        self.pool_state: str = "idle"  # idle | leased | draining
+        self.lease_owner: str = ""
+        self.lease_id: str = ""
+        self.lease_expires_at: int = 0
+        self.max_duration_reached: bool = False
+        self.draining_since: float = 0.0
+
+    def capabilities(self) -> dict:
+        return {
+            "repo": self.target_repo,
+            "os": self.os_mode,
+            "desktop": self.enable_desktop,
+            "runner": self.runner_label,
+        }
+
+    def pool_metadata(self) -> dict:
+        with self.lock:
+            return {
+                "run_id": self.run_id,
+                "pool_state": self.pool_state,
+                "capabilities": self.capabilities(),
+                "lease_owner": self.lease_owner,
+                "lease_id": self.lease_id,
+                "lease_expires_at": self.lease_expires_at,
+                "max_duration_reached": self.max_duration_reached,
+                "idle_timeout_sec": self.idle_timeout_sec,
+                "max_duration_sec": self.max_duration_sec,
+            }
+
+    def _notify_metadata_change(self) -> None:
+        cb = self.on_metadata_change
+        if not cb:
+            return
+        try:
+            cb(self.pool_metadata())
+        except Exception as exc:
+            print(f"Warn: failed to publish pool metadata update: {exc}", file=sys.stderr, flush=True)
 
     def touch(self) -> None:
         with self.lock:
             self.last_activity_at = time.time()
+
+    def active_exec_count(self) -> int:
+        with self.lock:
+            return len(self.active_execs)
 
     def request_shutdown(self, reason: str) -> None:
         with self.lock:
@@ -624,9 +1036,236 @@ class BridgeState:
                 self.shutdown_reason = reason
         self.shutdown_event.set()
 
-    def stop_all_apps(self) -> None:
+    def enter_draining(self) -> bool:
+        """Transition pool_state to 'draining' when soft max_duration is reached."""
+        changed = False
+        with self.lock:
+            if not self.max_duration_reached:
+                self.max_duration_reached = True
+                self.pool_state = "draining"
+                self.draining_since = time.time()
+                changed = True
+        if changed:
+            self._notify_metadata_change()
+        return changed
+
+    def _clean_workspace_preserve_target(self) -> dict:
+        """Clean tracked & untracked source files while preserving target/ incremental build artifacts."""
+        git_dir = os.path.join(self.workspace_dir, ".git")
+        if not os.path.exists(git_dir):
+            return {"cleaned": False, "reason": "not_a_git_repo", "target_preserved": True}
+        env = build_sanitized_env({"GIT_TERMINAL_PROMPT": "0"}, enforce_incremental=self.enforce_incremental)
+        r1 = subprocess.run(
+            ["git", "reset", "--hard", "HEAD"],
+            cwd=self.workspace_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if r1.returncode != 0:
+            raise RuntimeError(f"git reset --hard failed: {r1.stderr.strip()}")
+        # -fd without -x preserves gitignored files, and -e target explicitly protects target/ even if unignored
+        r2 = subprocess.run(
+            ["git", "clean", "-fd", "-e", "target", "-e", "target/"],
+            cwd=self.workspace_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        if r2.returncode != 0:
+            raise RuntimeError(f"git clean -fd failed: {r2.stderr.strip()}")
+        return {
+            "cleaned": True,
+            "target_preserved": True,
+            "clean_output": r2.stdout.strip(),
+        }
+
+    def reclaim_expired_lease_if_needed(self) -> bool:
+        """Auto-reclaim expired lease back to idle when no exec is actively running."""
+        should_reclaim = False
+        with self.lock:
+            now = time.time()
+            if (
+                self.pool_state == "leased"
+                and self.lease_expires_at > 0
+                and now >= self.lease_expires_at
+                and len(self.active_execs) == 0
+            ):
+                should_reclaim = True
+        if not should_reclaim:
+            return False
+        self.stop_all_apps(remove_log_dir=False)
+        try:
+            self._clean_workspace_preserve_target()
+        except Exception as exc:
+            print(f"Warn: workspace clean on lease reclaim failed: {exc}", file=sys.stderr, flush=True)
+        with self.lock:
+            if self.pool_state == "leased" and time.time() >= self.lease_expires_at:
+                self.pool_state = "draining" if self.max_duration_reached else "idle"
+                self.lease_owner = ""
+                self.lease_id = ""
+                self.lease_expires_at = 0
+        self._notify_metadata_change()
+        return True
+
+    def pool_acquire(self, payload: dict) -> dict:
+        owner = str(payload.get("owner") or "").strip()
+        if not owner:
+            raise ValueError("'owner' is required to acquire a pool lease.")
+        ttl_sec = min(max(int(payload.get("lease_ttl_sec") or DEFAULT_LEASE_TTL_SEC), 5), 21600)
+        req_caps = payload.get("capabilities") if isinstance(payload.get("capabilities"), dict) else {}
+
+        # Check capability constraints first
+        caps = self.capabilities()
+        for key in ("repo", "os", "desktop"):
+            if key in req_caps and req_caps[key] is not None and req_caps[key] != "":
+                if caps.get(key) != req_caps[key]:
+                    raise PoolConflictError(
+                        f"Capability mismatch on '{key}': expected {req_caps[key]!r}, got {caps.get(key)!r}",
+                        {"capabilities": caps, "pool_state": self.pool_state},
+                    )
+
+        # Reclaim if an existing lease has already expired
+        self.reclaim_expired_lease_if_needed()
+
+        now = time.time()
+        with self.lock:
+            if self.pool_state == "draining" or self.max_duration_reached:
+                raise PoolConflictError(
+                    "Worker is draining due to max_duration_reached.",
+                    {"pool_state": "draining", "max_duration_reached": True},
+                )
+            if self.pool_state == "leased":
+                if self.lease_owner == owner:
+                    self.lease_expires_at = int(now + ttl_sec)
+                    self.last_activity_at = now
+                    res = {
+                        "ok": True,
+                        "renewed": True,
+                        "pool_state": self.pool_state,
+                        "lease_owner": self.lease_owner,
+                        "lease_id": self.lease_id,
+                        "lease_expires_at": self.lease_expires_at,
+                        "capabilities": caps,
+                        "max_duration_reached": self.max_duration_reached,
+                    }
+                else:
+                    raise PoolConflictError(
+                        f"Worker already leased by {self.lease_owner!r}.",
+                        {
+                            "pool_state": self.pool_state,
+                            "lease_owner": self.lease_owner,
+                            "lease_expires_at": self.lease_expires_at,
+                        },
+                    )
+            else:
+                self.pool_state = "leased"
+                self.lease_owner = owner
+                self.lease_id = f"lease-{secrets.token_hex(6)}"
+                self.lease_expires_at = int(now + ttl_sec)
+                self.last_activity_at = now
+                res = {
+                    "ok": True,
+                    "renewed": False,
+                    "pool_state": self.pool_state,
+                    "lease_owner": self.lease_owner,
+                    "lease_id": self.lease_id,
+                    "lease_expires_at": self.lease_expires_at,
+                    "capabilities": caps,
+                    "max_duration_reached": self.max_duration_reached,
+                }
+        self._notify_metadata_change()
+        return res
+
+    def pool_heartbeat(self, payload: dict) -> dict:
+        owner = str(payload.get("owner") or "").strip()
+        ttl_sec = min(max(int(payload.get("lease_ttl_sec") or DEFAULT_LEASE_TTL_SEC), 5), 21600)
+        now = time.time()
+        with self.lock:
+            if self.pool_state != "leased":
+                raise PoolConflictError("Worker is not currently leased.", {"pool_state": self.pool_state})
+            if owner and self.lease_owner != owner:
+                raise PoolConflictError(
+                    f"Lease belongs to {self.lease_owner!r}, not {owner!r}.",
+                    {"pool_state": self.pool_state, "lease_owner": self.lease_owner},
+                )
+            self.lease_expires_at = int(now + ttl_sec)
+            self.last_activity_at = now
+            res = {
+                "ok": True,
+                "pool_state": self.pool_state,
+                "lease_owner": self.lease_owner,
+                "lease_id": self.lease_id,
+                "lease_expires_at": self.lease_expires_at,
+                "max_duration_reached": self.max_duration_reached,
+            }
+        self._notify_metadata_change()
+        return res
+
+    def pool_release(self, payload: dict) -> dict:
+        owner = str(payload.get("owner") or "").strip()
+        force = bool(payload.get("force", False))
+        clean = bool(payload.get("clean", True))
+
+        with self.lock:
+            if self.pool_state == "leased" and owner and not force and self.lease_owner != owner:
+                raise PoolConflictError(
+                    f"Cannot release lease owned by {self.lease_owner!r} as {owner!r}.",
+                    {"pool_state": self.pool_state, "lease_owner": self.lease_owner},
+                )
+
+        self.stop_all_apps(remove_log_dir=False)
+        clean_info = self._clean_workspace_preserve_target() if clean else {"cleaned": False, "target_preserved": True}
+
+        with self.lock:
+            self.pool_state = "draining" if self.max_duration_reached else "idle"
+            self.lease_owner = ""
+            self.lease_id = ""
+            self.lease_expires_at = 0
+            self.last_activity_at = time.time()
+            res = {
+                "ok": True,
+                "pool_state": self.pool_state,
+                "max_duration_reached": self.max_duration_reached,
+                **clean_info,
+            }
+        self._notify_metadata_change()
+        return res
+
+    def set_idle_timeout(self, payload: dict) -> dict:
+        if "idle_timeout_sec" in payload and payload["idle_timeout_sec"] is not None:
+            sec = int(payload["idle_timeout_sec"])
+            if sec < 1 or sec > 7200:
+                raise ValueError(f"idle_timeout_sec must be between 1 and 7200, got {sec}")
+        elif "idle_timeout_minutes" in payload and payload["idle_timeout_minutes"] is not None:
+            mins = int(payload["idle_timeout_minutes"])
+            if mins < 1 or mins > 120:
+                raise ValueError(f"idle_timeout_minutes must be between 1 and 120, got {mins}")
+            sec = mins * 60
+        else:
+            raise ValueError("'idle_timeout_minutes' or 'idle_timeout_sec' is required.")
+        with self.lock:
+            self.idle_timeout_sec = sec
+            self.last_activity_at = time.time()
+        self._notify_metadata_change()
+        return {
+            "ok": True,
+            "idle_timeout_sec": sec,
+            "idle_timeout_minutes": round(sec / 60.0, 2),
+            "max_duration_reached": self.max_duration_reached,
+        }
+
+    def stop_all_apps(self, *, remove_log_dir: bool = True) -> None:
         with self.lock:
             items = list(self.apps.values())
+            if not remove_log_dir:
+                self.apps.clear()
         for app in items:
             if app.proc.poll() is None:
                 try:
@@ -637,7 +1276,8 @@ class BridgeState:
                         app.proc.kill()
                     except Exception:
                         pass
-        shutil.rmtree(self.log_dir, ignore_errors=True)
+        if remove_log_dir:
+            shutil.rmtree(self.log_dir, ignore_errors=True)
 
     def start_app(self, payload: dict) -> dict:
         cmd = str(payload.get("cmd") or "").strip()
@@ -645,10 +1285,11 @@ class BridgeState:
             raise ValueError("'cmd' is required to start an app.")
         app_id = str(payload.get("app_id") or f"app-{secrets.token_hex(3)}").strip()
         cwd_rel = str(payload.get("cwd") or "").strip()
-        cwd = os.path.abspath(os.path.join(self.workspace_dir, cwd_rel)) if cwd_rel else self.workspace_dir
+        cwd = self._resolve_workspace_path(cwd_rel) if cwd_rel else self.workspace_dir
         extra_env = payload.get("env") if isinstance(payload.get("env"), dict) else None
-        env = build_sanitized_env(extra_env)
+        env = build_sanitized_env(extra_env, enforce_incremental=self.enforce_incremental)
 
+        os.makedirs(self.log_dir, exist_ok=True)
         stdout_path = os.path.join(self.log_dir, f"{app_id}.stdout.log")
         stderr_path = os.path.join(self.log_dir, f"{app_id}.stderr.log")
         out_fh = open(stdout_path, "wb")
@@ -708,90 +1349,492 @@ class BridgeState:
                 app.proc.wait(timeout=3)
         return app.to_dict()
 
+    def _resolve_workspace_path(self, rel_path: str) -> str:
+        if not rel_path:
+            return self.workspace_dir
+        if os.path.isabs(rel_path):
+            raise ValueError(f"Absolute paths are not allowed: {rel_path!r}")
+        ws_real = os.path.realpath(self.workspace_dir)
+        candidate = os.path.realpath(os.path.join(ws_real, rel_path))
+        if candidate != ws_real and not candidate.startswith(ws_real + os.sep):
+            raise ValueError(f"Path escapes workspace boundary: {rel_path!r}")
+        return candidate
+
+    def _slice_output(self, text: str, *, offset: int | None, max_bytes: int) -> tuple[str, int, bool]:
+        total = len(text)
+        if offset is not None:
+            start = max(0, min(int(offset), total))
+            chunk = text[start : start + max_bytes]
+            truncated = (start + len(chunk)) < total or start > 0
+            return chunk, total, truncated
+        if total <= max_bytes:
+            return text, total, False
+        return text[-max_bytes:], total, True
+
+    def kill_exec(self, exec_id: str = "") -> dict:
+        killed = []
+        with self.lock:
+            if exec_id:
+                proc = self.active_execs.get(exec_id)
+                targets = [(exec_id, proc)] if proc else []
+            else:
+                targets = list(self.active_execs.items())
+        for eid, proc in targets:
+            _terminate_process_tree(proc)
+            killed.append(eid)
+        return {"ok": True, "killed": killed}
+
+    def get_exec_output_page(
+        self,
+        *,
+        exec_id: str,
+        stream: str = "stdout",
+        offset: int = 0,
+        limit: int = DEFAULT_EXEC_MAX_BYTES,
+    ) -> dict:
+        if stream not in ("stdout", "stderr"):
+            raise ValueError("stream must be 'stdout' or 'stderr'")
+        lim = min(max(int(limit), 1), MAX_EXEC_PAGE_BYTES)
+        off = max(0, int(offset))
+        with self.lock:
+            record = self.exec_outputs.get(exec_id)
+        if not record:
+            raise KeyError(f"Unknown exec_id: {exec_id}")
+        full_text = record[stream]
+        total = len(full_text)
+        chunk = full_text[off : off + lim]
+        next_off = off + len(chunk)
+        return {
+            "ok": True,
+            "exec_id": exec_id,
+            "stream": stream,
+            "offset": off,
+            "limit": lim,
+            "total_chars": total,
+            "has_more": next_off < total,
+            "next_offset": next_off,
+            "data": chunk,
+        }
+
     def run_exec(self, payload: dict) -> dict:
+        action = str(payload.get("action") or "run").strip().lower()
+        if action == "kill":
+            return self.kill_exec(str(payload.get("exec_id") or "").strip())
+        if action == "page":
+            return self.get_exec_output_page(
+                exec_id=str(payload.get("exec_id") or "").strip(),
+                stream=str(payload.get("stream") or "stdout").strip().lower(),
+                offset=int(payload.get("offset") or 0),
+                limit=int(payload.get("limit") or payload.get("max_bytes") or DEFAULT_EXEC_MAX_BYTES),
+            )
+
         cmd = str(payload.get("cmd") or "").strip()
         if not cmd:
             raise ValueError("'cmd' is required.")
-        timeout = min(max(int(payload.get("timeout_sec") or 120), 1), 900)
+        timeout = min(max(int(payload.get("timeout_sec") or 120), 1), 1800)
+        max_bytes = min(max(int(payload.get("max_bytes") or DEFAULT_EXEC_MAX_BYTES), 64), MAX_EXEC_PAGE_BYTES)
+        offset = int(payload["offset"]) if payload.get("offset") is not None else None
         cwd_rel = str(payload.get("cwd") or "").strip()
-        cwd = os.path.abspath(os.path.join(self.workspace_dir, cwd_rel)) if cwd_rel else self.workspace_dir
+        cwd = self._resolve_workspace_path(cwd_rel) if cwd_rel else self.workspace_dir
         extra_env = payload.get("env") if isinstance(payload.get("env"), dict) else None
-        env = build_sanitized_env(extra_env)
+        env = build_sanitized_env(extra_env, enforce_incremental=self.enforce_incremental)
 
         if sys.platform == "win32":
             shell_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
             argv = [shell_exe, "-NoProfile", "-Command", cmd]
+            popen_kwargs: dict = {}
         else:
             argv = ["bash", "-lc", cmd]
+            popen_kwargs = {"start_new_session": True}
 
+        exec_id = str(payload.get("exec_id") or f"exec-{secrets.token_hex(4)}").strip()
         t0 = time.time()
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=cwd,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            **popen_kwargs,
         )
+        with self.lock:
+            self.active_execs[exec_id] = proc
+
+        timed_out = False
+        try:
+            full_out, full_err = proc.communicate(timeout=timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate_process_tree(proc)
+            try:
+                full_out, full_err = proc.communicate(timeout=5)
+            except Exception:
+                full_out, full_err = "", ""
+            rc = -1
+        finally:
+            with self.lock:
+                self.active_execs.pop(exec_id, None)
+                self.last_activity_at = time.time()
+                self.exec_outputs[exec_id] = {"stdout": full_out or "", "stderr": full_err or ""}
+                while len(self.exec_outputs) > EXEC_OUTPUT_HISTORY_LIMIT:
+                    self.exec_outputs.popitem(last=False)
+
+        out_chunk, out_total, out_trunc = self._slice_output(full_out or "", offset=offset, max_bytes=max_bytes)
+        err_chunk, err_total, err_trunc = self._slice_output(full_err or "", offset=offset, max_bytes=max_bytes)
         return {
-            "exit_code": proc.returncode,
+            "ok": (not timed_out),
+            "exec_id": exec_id,
+            "exit_code": rc,
+            "timed_out": timed_out,
             "duration_sec": round(time.time() - t0, 2),
-            "stdout": proc.stdout[-32768:],
-            "stderr": proc.stderr[-32768:],
+            "stdout": out_chunk,
+            "stderr": err_chunk,
+            "stdout_total_chars": out_total,
+            "stderr_total_chars": err_total,
+            "stdout_truncated": out_trunc,
+            "stderr_truncated": err_trunc,
+            "pool_state": self.pool_state,
+            "max_duration_reached": self.max_duration_reached,
         }
 
-    def run_git_sync(self, payload: dict) -> dict:
-        """Fetch & checkout a ref/SHA from TARGET_REPO using in-memory TARGET_TOKEN (never saved to disk)."""
-        if not self.target_repo or not self.target_token:
-            raise RuntimeError("git-sync requires TARGET_REPO and TARGET_TOKEN.")
-        ref = str(payload.get("ref") or payload.get("sha") or "").strip()
-        if not ref:
-            raise ValueError("'ref' or 'sha' is required for git-sync.")
+    def _git_fetch_ref(self, ref: str, *, env: dict[str, str], remote: str = "") -> None:
         if not re.fullmatch(r"[A-Za-z0-9._/@-]+", ref):
             raise ValueError(f"Unsafe ref characters: {ref!r}")
-        basic = base64.b64encode(f"x-access-token:{self.target_token}".encode("utf-8")).decode("ascii")
-        remote_url = f"https://github.com/{self.target_repo}.git"
-        env = build_sanitized_env({"GIT_TERMINAL_PROMPT": "0"})
-        fetch_proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
-                "fetch",
-                "--depth=1",
-                remote_url,
-                ref,
-            ],
-            cwd=self.workspace_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
-        if fetch_proc.returncode != 0:
-            raise RuntimeError(
-                redact_sensitive(fetch_proc.stderr, secrets_to_mask=[self.target_token, basic])
+        if self.target_repo and self.target_token:
+            basic = base64.b64encode(f"x-access-token:{self.target_token}".encode("utf-8")).decode("ascii")
+            remote_url = f"https://github.com/{self.target_repo}.git"
+            fetch_proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}",
+                    "fetch",
+                    "--depth=1",
+                    remote_url,
+                    ref,
+                ],
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
             )
-        co_proc = subprocess.run(
-            ["git", "checkout", "--force", "FETCH_HEAD"],
+            if fetch_proc.returncode != 0:
+                raise RuntimeError(
+                    redact_sensitive(fetch_proc.stderr, secrets_to_mask=[self.target_token, basic])
+                )
+        else:
+            src = remote or "origin"
+            fetch_proc = subprocess.run(
+                ["git", "fetch", src, ref],
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            if fetch_proc.returncode != 0:
+                raise RuntimeError(fetch_proc.stderr.strip() or f"git fetch {src} {ref} failed")
+
+    def _git_porcelain(self, env: dict[str, str]) -> list[str]:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
             cwd=self.workspace_dir,
             env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=60,
+            timeout=30,
         )
-        if co_proc.returncode != 0:
-            raise RuntimeError(co_proc.stderr)
-        head = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, text=True
-        ).strip()
-        return {"ok": True, "head": head, "ref": ref}
+        if proc.returncode != 0:
+            raise RuntimeError(f"git status --porcelain failed: {proc.stderr.strip()}")
+        return [line for line in proc.stdout.splitlines() if line.strip()]
+
+    def run_sync(self, payload: dict) -> dict:
+        """Unified sync primitive: git_ref | apply_patch | merge_main | status."""
+        action = str(payload.get("action") or "git_ref").strip().lower()
+        env = build_sanitized_env({"GIT_TERMINAL_PROMPT": "0"}, enforce_incremental=self.enforce_incremental)
+
+        if action == "status":
+            porcelain = self._git_porcelain(env)
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+            ).strip()
+            branch = subprocess.check_output(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+            ).strip()
+            return {
+                "ok": True,
+                "action": "status",
+                "head": head,
+                "branch": branch,
+                "clean": len(porcelain) == 0,
+                "porcelain": porcelain,
+            }
+
+        if action == "git_ref":
+            ref = str(payload.get("ref") or payload.get("sha") or "").strip()
+            if not ref:
+                raise ValueError("'ref' or 'sha' is required for sync git_ref.")
+            self._git_fetch_ref(ref, env=env, remote=str(payload.get("remote") or ""))
+            co_proc = subprocess.run(
+                ["git", "checkout", "--force", "FETCH_HEAD"],
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if co_proc.returncode != 0:
+                raise RuntimeError(co_proc.stderr)
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+            ).strip()
+            return {"ok": True, "action": "git_ref", "head": head, "ref": ref}
+
+        if action == "apply_patch":
+            if payload.get("patch_b64"):
+                patch_text = base64.b64decode(str(payload["patch_b64"])).decode("utf-8")
+            else:
+                patch_text = str(payload.get("patch") or "")
+            if not patch_text.strip():
+                raise ValueError("'patch' or 'patch_b64' is required for apply_patch.")
+            argv = ["git", "apply", "--whitespace=nowarn"]
+            if payload.get("check_only"):
+                argv.append("--check")
+            if payload.get("reverse"):
+                argv.append("--reverse")
+            if payload.get("three_way"):
+                argv.append("--3way")
+            proc = subprocess.run(
+                argv,
+                input=patch_text,
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git apply failed: {proc.stderr.strip()}")
+            porcelain = self._git_porcelain(env)
+            return {
+                "ok": True,
+                "action": "apply_patch",
+                "check_only": bool(payload.get("check_only")),
+                "porcelain": porcelain,
+            }
+
+        if action == "merge_main":
+            porcelain = self._git_porcelain(env)
+            if porcelain:
+                raise ValueError(
+                    "Working tree is not clean; commit or clean changes before merge_main. "
+                    f"Dirty files: {porcelain[:10]}"
+                )
+            base_ref = str(payload.get("base_ref") or payload.get("ref") or "main").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._/@-]+", base_ref):
+                raise ValueError(f"Unsafe base_ref: {base_ref!r}")
+            fetch_remote = bool(payload.get("fetch", True))
+            if fetch_remote:
+                self._git_fetch_ref(base_ref, env=env, remote=str(payload.get("remote") or ""))
+                merge_target = "FETCH_HEAD"
+            else:
+                merge_target = base_ref
+            merge_proc = subprocess.run(
+                ["git", "merge", "--no-edit", merge_target],
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            if merge_proc.returncode != 0:
+                subprocess.run(["git", "merge", "--abort"], cwd=self.workspace_dir, env=env, capture_output=True)
+                return {
+                    "ok": False,
+                    "action": "merge_main",
+                    "conflict": True,
+                    "base_ref": base_ref,
+                    "stdout": merge_proc.stdout.strip(),
+                    "stderr": merge_proc.stderr.strip(),
+                }
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+            ).strip()
+            post_porcelain = self._git_porcelain(env)
+            return {
+                "ok": True,
+                "action": "merge_main",
+                "base_ref": base_ref,
+                "head": head,
+                "clean": len(post_porcelain) == 0,
+                "porcelain": post_porcelain,
+            }
+
+        raise ValueError(f"Unknown sync action: {action!r}")
+
+    def run_git_sync(self, payload: dict) -> dict:
+        """Backward-compatible wrapper for /git-sync."""
+        p = dict(payload)
+        p.setdefault("action", "git_ref")
+        return self.run_sync(p)
+
+    def run_fs(self, payload: dict) -> dict:
+        """Workspace-confined single-file read/write/list/delete/artifact primitive."""
+        action = str(payload.get("action") or "read").strip().lower()
+        rel_path = str(payload.get("path") or "").strip()
+
+        if action == "list":
+            target = self._resolve_workspace_path(rel_path) if rel_path else self.workspace_dir
+            if not os.path.isdir(target):
+                raise FileNotFoundError(f"Directory not found: {rel_path or '.'}")
+            entries = []
+            for name in sorted(os.listdir(target))[:500]:
+                full = os.path.join(target, name)
+                st = os.lstat(full)
+                entries.append(
+                    {
+                        "name": name,
+                        "is_dir": os.path.isdir(full),
+                        "size": st.st_size,
+                    }
+                )
+            return {"ok": True, "action": "list", "path": rel_path or ".", "entries": entries}
+
+        if not rel_path:
+            raise ValueError("'path' is required for fs operation.")
+        target = self._resolve_workspace_path(rel_path)
+
+        if action == "read":
+            if not os.path.isfile(target):
+                raise FileNotFoundError(f"File not found: {rel_path}")
+            encoding = str(payload.get("encoding") or "utf-8").strip().lower()
+            offset = max(0, int(payload.get("offset") or 0))
+            max_bytes = min(max(int(payload.get("max_bytes") or MAX_FS_READ_BYTES), 1), MAX_FS_READ_BYTES)
+            size = os.path.getsize(target)
+            with open(target, "rb") as fh:
+                fh.seek(offset)
+                raw = fh.read(max_bytes)
+            truncated = (offset + len(raw)) < size
+            if encoding == "base64":
+                return {
+                    "ok": True,
+                    "action": "read",
+                    "path": rel_path,
+                    "size": size,
+                    "offset": offset,
+                    "truncated": truncated,
+                    "content_b64": base64.b64encode(raw).decode("ascii"),
+                }
+            return {
+                "ok": True,
+                "action": "read",
+                "path": rel_path,
+                "size": size,
+                "offset": offset,
+                "truncated": truncated,
+                "content": raw.decode("utf-8", errors="replace"),
+            }
+
+        if action == "write":
+            mkdirs = bool(payload.get("mkdirs", True))
+            if mkdirs:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+            if "content_b64" in payload and payload["content_b64"] is not None:
+                raw = base64.b64decode(str(payload["content_b64"]))
+            elif "content" in payload and payload["content"] is not None:
+                raw = str(payload["content"]).encode("utf-8")
+            else:
+                raise ValueError("'content' or 'content_b64' is required for fs write.")
+            with open(target, "wb") as fh:
+                fh.write(raw)
+            return {"ok": True, "action": "write", "path": rel_path, "bytes_written": len(raw)}
+
+        if action == "delete":
+            norm_parts = os.path.normpath(rel_path).split(os.sep)
+            if norm_parts and norm_parts[0] in (".git", "target"):
+                raise ValueError(f"Refusing to delete protected path: {rel_path!r}")
+            if not os.path.isfile(target):
+                raise FileNotFoundError(f"File not found: {rel_path}")
+            os.remove(target)
+            return {"ok": True, "action": "delete", "path": rel_path}
+
+        if action == "artifact":
+            if not os.path.isfile(target):
+                raise FileNotFoundError(f"Artifact not found: {rel_path}")
+            size = os.path.getsize(target)
+            if size > MAX_FS_ARTIFACT_BYTES:
+                raise ValueError(f"Artifact exceeds {MAX_FS_ARTIFACT_BYTES} bytes limit (got {size})")
+            with open(target, "rb") as fh:
+                raw = fh.read()
+            mime, _ = mimetypes.guess_type(target)
+            return {
+                "ok": True,
+                "action": "artifact",
+                "path": rel_path,
+                "size": size,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "mime_type": mime or "application/octet-stream",
+                "content_b64": base64.b64encode(raw).decode("ascii"),
+            }
+
+        raise ValueError(f"Unknown fs action: {action!r}")
+
+    def run_desktop(self, payload: dict) -> dict:
+        """Unified cross-platform desktop control primitive."""
+        if not self.enable_desktop:
+            raise ValueError("Desktop is disabled on this worker (enable_desktop=false).")
+        action = str(payload.get("action") or "screens").strip().lower()
+        if action == "screens":
+            return {"ok": True, "os": self.os_mode, "screens": desktop_list_screens()}
+        if action == "screenshot":
+            png = desktop_capture_screenshot(
+                mode=str(payload.get("mode") or "desktop"),
+                hwnd=_parse_linux_window_id(payload.get("hwnd") or payload.get("window_id")) or None,
+                x=int(payload["x"]) if payload.get("x") is not None else None,
+                y=int(payload["y"]) if payload.get("y") is not None else None,
+                w=int(payload["w"]) if payload.get("w") is not None else None,
+                h=int(payload["h"]) if payload.get("h") is not None else None,
+            )
+            return {
+                "ok": True,
+                "os": self.os_mode,
+                "bytes": len(png),
+                "png_b64": base64.b64encode(png).decode("ascii"),
+            }
+        if action == "burst_shot":
+            return desktop_burst_screenshot(payload)
+        if action in ("windows", "list_windows"):
+            return desktop_window_action({"action": "list"})
+        if action == "window":
+            sub = dict(payload)
+            sub["action"] = str(payload.get("window_action") or "list")
+            return desktop_window_action(sub)
+        if action in ("focus", "maximize", "restore", "minimize", "close"):
+            return desktop_window_action(payload)
+        if action == "input":
+            sub = dict(payload)
+            sub["action"] = str(payload.get("input_action") or "")
+            return desktop_input_action(sub)
+        if action in ("move", "click", "double_click", "right_click", "drag", "wheel", "keys"):
+            return desktop_input_action(payload)
+        raise ValueError(f"Unknown desktop action: {action!r}")
 
     def status_snapshot(self) -> dict:
         now = time.time()
@@ -799,6 +1842,12 @@ class BridgeState:
             idle_rem = max(0.0, self.idle_timeout_sec - (now - self.last_activity_at))
             total_rem = max(0.0, self.max_duration_sec - (now - self.started_at))
             apps = [a.to_dict() for a in self.apps.values()]
+            active_execs = list(self.active_execs.keys())
+            pool_state = self.pool_state
+            lease_owner = self.lease_owner
+            lease_id = self.lease_id
+            lease_expires_at = self.lease_expires_at
+            max_dur_reached = self.max_duration_reached
         head = ""
         try:
             head = subprocess.check_output(
@@ -807,18 +1856,31 @@ class BridgeState:
         except Exception:
             pass
         screens = []
-        try:
-            screens = win_list_screens()
-        except Exception:
-            pass
+        if self.enable_desktop:
+            try:
+                screens = desktop_list_screens()
+            except Exception:
+                pass
         return {
             "ok": True,
             "platform": sys.platform,
+            "os_mode": self.os_mode,
+            "enable_desktop": self.enable_desktop,
+            "cargo_incremental": self.enforce_incremental,
             "workspace_dir": self.workspace_dir,
             "head": head,
             "uptime_sec": round(now - self.started_at, 1),
+            "idle_timeout_sec": self.idle_timeout_sec,
             "idle_remaining_sec": round(idle_rem, 1),
             "total_remaining_sec": round(total_rem, 1),
+            "pool_state": pool_state,
+            "capabilities": self.capabilities(),
+            "lease_owner": lease_owner,
+            "lease_id": lease_id,
+            "lease_expires_at": lease_expires_at,
+            "max_duration_reached": max_dur_reached,
+            "active_exec_count": len(active_execs),
+            "active_exec_ids": active_execs,
             "screens": screens,
             "apps": apps,
         }
@@ -832,7 +1894,6 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def make_handler(state: BridgeState):
     class LiveDesktopHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
-            # Suppress raw request logging to avoid leaking query parameters or headers
             return
 
         def _send_json(self, code: int, obj: dict) -> None:
@@ -863,7 +1924,7 @@ def make_handler(state: BridgeState):
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0:
                 return {}
-            if length > 2 * 1024 * 1024:
+            if length > 8 * 1024 * 1024:
                 raise ValueError("Payload too large")
             raw = self.rfile.read(length).decode("utf-8")
             return json.loads(raw) if raw.strip() else {}
@@ -879,6 +1940,20 @@ def make_handler(state: BridgeState):
                 if parsed.path == "/status":
                     self._send_json(200, state.status_snapshot())
                     return
+                if parsed.path == "/pool/list":
+                    self._send_json(200, {"ok": True, "workers": [state.pool_metadata()]})
+                    return
+                if parsed.path == "/exec/output":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    exec_id = (qs.get("exec_id") or [""])[0]
+                    stream = (qs.get("stream") or ["stdout"])[0]
+                    offset = int((qs.get("offset") or ["0"])[0])
+                    limit = int((qs.get("limit") or [str(DEFAULT_EXEC_MAX_BYTES)])[0])
+                    self._send_json(
+                        200,
+                        state.get_exec_output_page(exec_id=exec_id, stream=stream, offset=offset, limit=limit),
+                    )
+                    return
                 if parsed.path == "/uia":
                     qs = urllib.parse.parse_qs(parsed.query)
                     hwnd = int(qs["hwnd"][0]) if "hwnd" in qs and qs["hwnd"][0] else None
@@ -887,17 +1962,24 @@ def make_handler(state: BridgeState):
                     self._send_json(200, win_uia_tree(hwnd=hwnd, max_depth=max_depth, max_nodes=max_nodes))
                     return
                 if parsed.path == "/screenshot":
+                    if not state.enable_desktop:
+                        self._send_json(400, {"ok": False, "error": "Desktop is disabled (enable_desktop=false)."})
+                        return
                     qs = urllib.parse.parse_qs(parsed.query)
                     mode = (qs.get("mode") or ["desktop"])[0]
-                    hwnd = int(qs["hwnd"][0]) if "hwnd" in qs and qs["hwnd"][0] else None
+                    hwnd = _parse_linux_window_id(qs["hwnd"][0]) if "hwnd" in qs and qs["hwnd"][0] else None
                     x = int(qs["x"][0]) if "x" in qs and qs["x"][0] else None
                     y = int(qs["y"][0]) if "y" in qs and qs["y"][0] else None
                     w = int(qs["w"][0]) if "w" in qs and qs["w"][0] else None
                     h = int(qs["h"][0]) if "h" in qs and qs["h"][0] else None
-                    png = win_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
+                    png = desktop_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
                     self._send_bytes(200, "image/png", png)
                     return
                 self._send_json(404, {"ok": False, "error": f"Unknown path: {parsed.path}"})
+            except KeyError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
 
@@ -910,17 +1992,50 @@ def make_handler(state: BridgeState):
                 if parsed.path == "/exec":
                     self._send_json(200, state.run_exec(payload))
                     return
+                if parsed.path == "/exec/kill":
+                    self._send_json(200, state.kill_exec(str(payload.get("exec_id") or "").strip()))
+                    return
+                if parsed.path == "/sync":
+                    self._send_json(200, state.run_sync(payload))
+                    return
                 if parsed.path == "/git-sync":
                     self._send_json(200, state.run_git_sync(payload))
                     return
+                if parsed.path == "/fs":
+                    self._send_json(200, state.run_fs(payload))
+                    return
+                if parsed.path in ("/pool/acquire", "/acquire"):
+                    self._send_json(200, state.pool_acquire(payload))
+                    return
+                if parsed.path in ("/pool/heartbeat", "/heartbeat"):
+                    self._send_json(200, state.pool_heartbeat(payload))
+                    return
+                if parsed.path in ("/pool/release", "/release"):
+                    self._send_json(200, state.pool_release(payload))
+                    return
+                if parsed.path in ("/pool/set-idle-timeout", "/set-idle-timeout"):
+                    self._send_json(200, state.set_idle_timeout(payload))
+                    return
+                if parsed.path == "/desktop":
+                    self._send_json(200, state.run_desktop(payload))
+                    return
                 if parsed.path == "/burst-shot":
-                    self._send_json(200, win_burst_screenshot(payload))
+                    if not state.enable_desktop:
+                        self._send_json(400, {"ok": False, "error": "Desktop is disabled (enable_desktop=false)."})
+                        return
+                    self._send_json(200, desktop_burst_screenshot(payload))
                     return
                 if parsed.path == "/window":
-                    self._send_json(200, win_window_action(payload))
+                    if not state.enable_desktop:
+                        self._send_json(400, {"ok": False, "error": "Desktop is disabled (enable_desktop=false)."})
+                        return
+                    self._send_json(200, desktop_window_action(payload))
                     return
                 if parsed.path == "/input":
-                    self._send_json(200, win_input_action(payload))
+                    if not state.enable_desktop:
+                        self._send_json(400, {"ok": False, "error": "Desktop is disabled (enable_desktop=false)."})
+                        return
+                    self._send_json(200, desktop_input_action(payload))
                     return
                 if parsed.path == "/app":
                     action = str(payload.get("action") or "start").strip().lower()
@@ -937,13 +2052,25 @@ def make_handler(state: BridgeState):
                         self._send_json(400, {"ok": False, "error": f"Unknown app action: {action}"})
                     return
                 if parsed.path == "/shutdown":
-                    self._send_json(200, {"ok": True, "message": "Shutting down live-desktop session."})
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "message": "Shutting down live-devbox session.",
+                            "pool_state": state.pool_state,
+                            "max_duration_reached": state.max_duration_reached,
+                        },
+                    )
                     threading.Thread(
                         target=lambda: (time.sleep(0.2), state.request_shutdown("client_requested")),
                         daemon=True,
                     ).start()
                     return
                 self._send_json(404, {"ok": False, "error": f"Unknown path: {parsed.path}"})
+            except PoolConflictError as exc:
+                self._send_json(409, {"ok": False, "error": str(exc), **exc.extra})
+            except FileNotFoundError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc)})
             except KeyError as exc:
                 self._send_json(404, {"ok": False, "error": str(exc)})
             except ValueError as exc:
@@ -962,10 +2089,12 @@ def start_cloudflared_tunnel(port: int, *, cache_dir: str | None = None, timeout
         os.makedirs(dest_dir, exist_ok=True)
         cf_bin = os.path.join(dest_dir, "cloudflared.exe" if sys.platform == "win32" else "cloudflared")
         if not os.path.exists(cf_bin):
-            url = CLOUDFLARED_WIN_URL
+            url = CLOUDFLARED_WIN_URL if sys.platform == "win32" else CLOUDFLARED_LINUX_URL
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=60) as resp, open(cf_bin, "wb") as out:
                 shutil.copyfileobj(resp, out)
+            if sys.platform != "win32":
+                os.chmod(cf_bin, 0o755)
 
     proc = subprocess.Popen(
         [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
@@ -987,7 +2116,6 @@ def start_cloudflared_tunnel(port: int, *, cache_dir: str | None = None, timeout
             continue
         m = TUNNEL_URL_RE.search(line)
         if m:
-            # Drain remaining output silently in background thread so pipe never blocks
             def _drain(stream) -> None:
                 try:
                     for _ in stream:
@@ -1002,24 +2130,40 @@ def start_cloudflared_tunnel(port: int, *, cache_dir: str | None = None, timeout
 
 
 def start_watchdog(state: BridgeState, check_interval: float = 1.0) -> threading.Thread:
+    """Smart watchdog: pauses idle timer during active execs, auto-reclaims expired leases, and drains at max_duration."""
     def _watch() -> None:
         while not state.shutdown_event.is_set():
             now = time.time()
+            # Reclaim expired leases automatically
+            state.reclaim_expired_lease_if_needed()
+
             with state.lock:
+                busy = len(state.active_execs) > 0
+                if busy:
+                    # Pause idle timer while any /exec command is running
+                    state.last_activity_at = now
                 idle_elapsed = now - state.last_activity_at
                 total_elapsed = now - state.started_at
-            if idle_elapsed >= state.idle_timeout_sec:
-                state.request_shutdown(f"idle_timeout ({state.idle_timeout_sec}s)")
+                idle_limit = state.idle_timeout_sec
+                max_limit = state.max_duration_sec
+                draining_since = state.draining_since
+                drain_grace = state.drain_grace_sec
+
+            if total_elapsed >= max_limit:
+                state.enter_draining()
+                # Wait for in-flight exec to finish (up to drain_grace_sec) before exiting cleanly
+                if not busy or (draining_since > 0 and (now - draining_since) >= drain_grace):
+                    state.request_shutdown("max_duration_reached")
+                    return
+            elif not busy and idle_elapsed >= idle_limit:
+                state.request_shutdown(f"idle_timeout ({idle_limit}s)")
                 return
-            if total_elapsed >= state.max_duration_sec:
-                state.request_shutdown(f"max_duration ({state.max_duration_sec}s)")
-                return
+
             state.shutdown_event.wait(check_interval)
 
     t = threading.Thread(target=_watch, daemon=True)
     t.start()
     return t
-
 
 
 class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
@@ -1055,7 +2199,7 @@ def upload_release_asset_bytes(
 
 
 def run_github_relay_loop(
-    state: "BridgeState",
+    state: BridgeState,
     *,
     repo: str,
     token: str,
@@ -1097,7 +2241,7 @@ def run_github_relay_loop(
                 method = str(cmd_obj.get("method") or "GET").upper()
                 path = str(cmd_obj.get("path") or "/status")
                 payload = cmd_obj.get("payload")
-                timeout_sec = min(max(int(cmd_obj.get("timeout") or 180), 5), 930)
+                timeout_sec = min(max(int(cmd_obj.get("timeout") or 180), 5), 1830)
                 body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
                 headers = {"Authorization": f"Bearer {bearer}"}
                 if body_bytes is not None:
@@ -1154,16 +2298,36 @@ def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
 def main() -> int:
     workspace_dir = os.environ.get("LIVE_DESKTOP_WORKSPACE") or os.getcwd()
     port = int(os.environ.get("LIVE_DESKTOP_PORT") or "8787")
-    idle_min = int(os.environ.get("LIVE_DESKTOP_IDLE_MINUTES") or "10")
-    max_min = int(os.environ.get("LIVE_DESKTOP_MAX_MINUTES") or "45")
+    idle_min = int(os.environ.get("LIVE_DESKTOP_IDLE_MINUTES") or "20")
+    max_min = int(os.environ.get("LIVE_DESKTOP_MAX_MINUTES") or "330")
     target_repo = os.environ.get("TARGET_REPO", "").strip()
     target_token = os.environ.get("TARGET_TOKEN", "").strip()
     run_id = os.environ.get("GITHUB_RUN_ID", "local").strip()
     sha = os.environ.get("LIVE_DESKTOP_SHA", "").strip()
     ref = os.environ.get("LIVE_DESKTOP_REF", "").strip()
+    os_mode = (os.environ.get("LIVE_DESKTOP_OS_MODE") or detect_default_os_mode()).strip().lower()
+    raw_desktop = os.environ.get("LIVE_DESKTOP_ENABLE_DESKTOP", "").strip().lower()
+    enable_desktop = (os_mode == "windows") if raw_desktop == "" else (raw_desktop in ("true", "1", "yes", "on"))
+    runner_label = os.environ.get("LIVE_DESKTOP_RUNNER", "").strip()
+    raw_inc = os.environ.get("LIVE_DESKTOP_CARGO_INCREMENTAL", "true").strip().lower()
+    enforce_incremental = raw_inc in ("", "true", "1", "yes", "on")
     cache_dir = os.environ.get("LIVE_DESKTOP_CACHE_DIR") or None
+    transport = (os.environ.get("LIVE_DESKTOP_TRANSPORT") or "github-relay").strip().lower()
 
     bearer = secrets.token_urlsafe(32)
+    publish_lock = threading.Lock()
+    handshake_base: dict = {}
+    asset_name = f"session-{run_id}.json"
+
+    def _republish_metadata(pool_meta: dict) -> None:
+        if not target_repo or not target_token or not handshake_base:
+            return
+        with publish_lock:
+            merged = dict(handshake_base)
+            merged.update(pool_meta)
+            merged["updated_at"] = int(time.time())
+            publish_handshake_asset(target_repo, target_token, asset_name, merged)
+
     state = BridgeState(
         workspace_dir=workspace_dir,
         bearer_token=bearer,
@@ -1171,6 +2335,12 @@ def main() -> int:
         max_duration_sec=max_min * 60,
         target_repo=target_repo,
         target_token=target_token,
+        os_mode=os_mode,
+        enable_desktop=enable_desktop,
+        runner_label=runner_label,
+        run_id=run_id,
+        enforce_incremental=enforce_incremental,
+        on_metadata_change=_republish_metadata,
     )
 
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
@@ -1179,40 +2349,43 @@ def main() -> int:
     srv_thread.start()
     start_watchdog(state)
 
-    transport = (os.environ.get("LIVE_DESKTOP_TRANSPORT") or "github-relay").strip().lower()
     tunnel_proc = None
-    asset_id = None
     try:
         if not target_repo or not target_token:
             raise RuntimeError("TARGET_REPO and TARGET_TOKEN are required to publish private session handshake.")
 
-        print(f"==> Live-desktop bridge listening locally on 127.0.0.1:{actual_port} (transport={transport})", flush=True)
+        print(
+            f"==> Live-devbox bridge listening locally on 127.0.0.1:{actual_port} "
+            f"(transport={transport}, os={os_mode}, desktop={enable_desktop}, incremental={enforce_incremental})",
+            flush=True,
+        )
         tunnel_url = ""
         if transport == "cloudflared":
             print("==> Opening ephemeral HTTPS tunnel (URL & token kept strictly private)...", flush=True)
             tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
 
-        asset_name = f"session-{run_id}.json"
-        handshake = {
-            "session_id": f"live-{run_id}",
-            "run_id": run_id,
-            "transport": transport,
-            "sha": sha,
-            "ref": ref,
-            "url": tunnel_url,
-            "token": bearer if transport == "cloudflared" else "",
-            "created_at": int(time.time()),
-            "idle_timeout_sec": state.idle_timeout_sec,
-            "max_duration_sec": state.max_duration_sec,
-            "platform": sys.platform,
-        }
-        asset_id = publish_handshake_asset(target_repo, target_token, asset_name, handshake)
+        handshake_base.update(
+            {
+                "session_id": f"live-{run_id}",
+                "run_id": run_id,
+                "transport": transport,
+                "sha": sha,
+                "ref": ref,
+                "url": tunnel_url,
+                "token": bearer if transport == "cloudflared" else "",
+                "created_at": int(time.time()),
+                "platform": sys.platform,
+            }
+        )
+        handshake = {**handshake_base, **state.pool_metadata()}
+        publish_handshake_asset(target_repo, target_token, asset_name, handshake)
         print(
             f"==> Published private handshake asset '{asset_name}' to draft release '{SESSION_RELEASE_TAG}'.",
             flush=True,
         )
         print(
-            f"==> Session READY (transport={transport}, idle_timeout={idle_min}m, max_duration={max_min}m).",
+            f"==> Session READY (pool_state=idle, transport={transport}, "
+            f"idle_timeout={idle_min}m, max_duration={max_min}m).",
             flush=True,
         )
 
@@ -1227,7 +2400,7 @@ def main() -> int:
             )
         else:
             state.shutdown_event.wait()
-        print(f"==> Live-desktop session stopping (reason: {state.shutdown_reason or 'done'}).", flush=True)
+        print(f"==> Live-devbox session stopping (reason: {state.shutdown_reason or 'done'}).", flush=True)
     finally:
         if target_repo and target_token:
             cleanup_run_assets(target_repo, target_token, run_id)
