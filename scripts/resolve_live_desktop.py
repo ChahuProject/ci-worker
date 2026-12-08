@@ -180,16 +180,15 @@ def main() -> int:
     in_max_dur_min = os.environ.get("IN_MAX_DURATION_MINUTES", "").strip()
     run_url = os.environ.get("RUN_URL", "").strip()
 
-    default_branch = fetch_default_branch(repo, token)
+    default_branch = fetch_default_branch(token, repo)
     ref = in_ref or default_branch
-    sha = in_sha or gh("GET", f"/repos/{repo}/commits/{ref}", token)["sha"]
+    sha = in_sha or gh(token, "GET", f"https://api.github.com/repos/{repo}/commits/{ref}")["sha"]
 
-    raw_cfg = fetch_repo_text(repo, ".pengj-templates/ci-worker.toml", sha, token)
+    raw_cfg = fetch_repo_text(token, repo, ".pengj-templates/ci-worker.toml", sha)
     cfg = tomllib.loads(raw_cfg) if raw_cfg else None
 
-    has_cargo_toml = fetch_repo_text(repo, "Cargo.toml", sha, token) is not None
-    toolchain = detect_toolchain(cfg or {}, repo, sha, token)
-    repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:12]
+    has_cargo_toml = fetch_repo_text(token, repo, "Cargo.toml", sha) is not None
+    repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:8]
 
     plan = resolve_live_desktop_plan(
         cfg,
@@ -203,6 +202,8 @@ def main() -> int:
         max_duration_minutes=in_max_dur_min or DEFAULT_MAX_DURATION_MINUTES,
         has_cargo_toml=has_cargo_toml,
     )
+
+    toolchain = detect_toolchain(token, repo, sha, cfg or {}) if plan["setup_rust"] else ""
 
     outputs = {
         "sha": sha,
