@@ -323,8 +323,10 @@ def main():
     )
 
     try:
-        _, repo_info = gh(token, "GET", f"https://api.github.com/repos/{target_repo}")
-        default_branch = (repo_info.get("default_branch") or "main").strip()
+        default_branch = os.environ.get("TARGET_DEFAULT_BRANCH", "").strip()
+        if not default_branch:
+            _, repo_info = gh(token, "GET", f"https://api.github.com/repos/{target_repo}")
+            default_branch = (repo_info.get("default_branch") or "main").strip()
         _, main_commit = gh(token, "GET", f"https://api.github.com/repos/{target_repo}/commits/{default_branch}")
         parents = main_commit.get("parents") or []
         candidates.append(
