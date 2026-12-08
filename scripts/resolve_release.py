@@ -18,6 +18,13 @@ from resolve_worker import (
     resolve_cache_shared_key,
     resolve_extra_caches,
 )
+from sanitize_release_notes import (
+    assert_public_notes_clean,
+    encode_release_notes,
+    is_safe_relative_path,
+    render_curated_path,
+    resolve_notes_config,
+)
 
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
 MANIFEST_PREFIX_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
@@ -230,6 +237,7 @@ def resolve_release_plan(
     stamp_cargo_version = bool(release_cfg.get("stamp_cargo_version", True))
     public_release_repo = str(release_cfg.get("public_release_repo") or "").strip()
     delta_cfg = resolve_delta_config(release_cfg.get("delta"))
+    notes_cfg = resolve_notes_config(release_cfg.get("notes"))
 
     version, tag = normalize_version(version_raw, tag_prefix, cargo_toml_text=cargo_toml_text)
     release_name = name_template.replace("{version}", version).replace("{tag}", tag)
@@ -313,12 +321,84 @@ def resolve_release_plan(
         "dry_run": is_dry_run,
         "stamp_cargo_version": stamp_cargo_version,
         "public_release_repo": public_release_repo,
+        "notes": notes_cfg,
         "delta": delta_cfg,
         "delta_enabled": any_delta_enabled,
         "submodules": submodules_checkout,
         "linux_entries": linux_entries,
         "windows_entries": windows_entries,
     }
+
+
+def resolve_curated_release_notes(
+    *,
+    notes_cfg: dict,
+    version: str,
+    tag: str,
+    explicit_notes_path: str = "",
+    explicit_notes_text: str = "",
+    text_fetcher=None,
+    private_repo: str = "",
+    public_release_repo: str = "",
+) -> tuple[str, str, str]:
+    """Resolve curated release notes by precedence and perform fail-fast public precheck.
+
+    Precedence:
+      1. explicit_notes_path (fetched from target SHA; missing file fails fast)
+      2. explicit_notes_text (non-empty inline input)
+      3. repo curated file at {curated_dir}/{filename_template}
+      4. auto_fallback (empty notes -> publish_release sanitizes auto-generated notes)
+
+    Returns (notes_text, notes_source, resolved_path).
+    """
+    eff_cfg = resolve_notes_config(notes_cfg)
+    explicit_path = (explicit_notes_path or "").strip()
+    explicit_text = (explicit_notes_text or "").strip()
+    default_path = render_curated_path(eff_cfg, version=version, tag=tag)
+
+    resolved_notes = ""
+    notes_source = "auto_fallback"
+    resolved_path = default_path
+
+    if explicit_path:
+        if not is_safe_relative_path(explicit_path):
+            raise ValueError(
+                f"Invalid release_notes_path '{explicit_path}': must be a safe relative path without '..'"
+            )
+        normalized_explicit = explicit_path.replace("\\", "/").strip("/")
+        fetched = text_fetcher(normalized_explicit) if text_fetcher else None
+        if not fetched or not str(fetched).strip():
+            raise ValueError(
+                f"Explicit release_notes_path '{normalized_explicit}' was not found or is empty at target commit."
+            )
+        resolved_notes = str(fetched).strip()
+        notes_source = "explicit_path"
+        resolved_path = normalized_explicit
+    elif explicit_text:
+        resolved_notes = explicit_text
+        notes_source = "explicit_input"
+        resolved_path = ""
+    else:
+        fetched = text_fetcher(default_path) if text_fetcher else None
+        if fetched and str(fetched).strip():
+            resolved_notes = str(fetched).strip()
+            notes_source = "curated_file"
+            resolved_path = default_path
+
+    has_public_mirror = bool(
+        public_release_repo and public_release_repo.strip().lower() != (private_repo or "").strip().lower()
+    )
+    if has_public_mirror:
+        public_mode = eff_cfg["public_mode"]
+        if public_mode == "curated_only" and notes_source == "auto_fallback":
+            raise ValueError(
+                f"[release.notes].public_mode='curated_only' requires curated release notes "
+                f"at '{default_path}' or explicit release_notes/release_notes_path input."
+            )
+        if notes_source != "auto_fallback" and public_mode != "sanitized_auto":
+            assert_public_notes_clean(resolved_notes, private_repo=private_repo, cfg=eff_cfg)
+
+    return resolved_notes, notes_source, resolved_path
 
 
 def write_outputs(outputs: dict[str, str]):
@@ -348,6 +428,7 @@ def main():
     in_draft = os.environ.get("IN_DRAFT", "false").strip()
     in_dry_run = os.environ.get("IN_DRY_RUN", "false").strip()
     in_release_notes = os.environ.get("IN_RELEASE_NOTES", "")
+    in_release_notes_path = os.environ.get("IN_RELEASE_NOTES_PATH", "").strip()
     in_targets = os.environ.get("IN_TARGETS", "").strip()
     run_url = os.environ.get("RUN_URL", "").strip()
 
@@ -383,6 +464,22 @@ def main():
         dry_run_raw=in_dry_run,
         targets_raw=in_targets,
         cargo_toml_text=cargo_toml_text,
+    )
+
+    notes_cfg = plan["notes"]
+    resolved_notes, notes_source, resolved_notes_path = resolve_curated_release_notes(
+        notes_cfg=notes_cfg,
+        version=plan["version"],
+        tag=plan["tag"],
+        explicit_notes_path=in_release_notes_path,
+        explicit_notes_text=in_release_notes,
+        text_fetcher=lambda rel_path: fetch_repo_text(token, repo, rel_path, sha),
+        private_repo=repo,
+        public_release_repo=plan["public_release_repo"],
+    )
+    print(
+        f"Release notes resolution: source={notes_source} path={resolved_notes_path or '-'} "
+        f"public_mode={notes_cfg['public_mode']} bytes={len(resolved_notes.encode('utf-8'))}"
     )
 
     if not plan["dry_run"]:
@@ -456,7 +553,9 @@ def main():
             "is_prerelease": "true" if plan["is_prerelease"] else "false",
             "draft": "true" if plan["draft"] else "false",
             "dry_run": "true" if plan["dry_run"] else "false",
-            "release_notes": in_release_notes,
+            "release_notes_b64": encode_release_notes(resolved_notes),
+            "release_notes_source": notes_source,
+            "notes_config": json.dumps(notes_cfg, separators=(",", ":")),
             "stamp_cargo_version": "true" if plan["stamp_cargo_version"] else "false",
             "public_release_repo_b64": encode_public_release_repo(plan["public_release_repo"]),
             "delta_enabled": "true" if plan["delta_enabled"] else "false",

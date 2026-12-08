@@ -12,6 +12,13 @@ import urllib.request
 
 from resolve_release import decode_public_release_repo
 from resolve_worker import gh
+from sanitize_release_notes import (
+    PublicNotesLeakError,
+    assert_public_notes_clean,
+    decode_release_notes,
+    resolve_notes_config,
+    sanitize_public_notes,
+)
 
 
 def compute_sha256(path: str) -> str:
@@ -103,6 +110,7 @@ def build_release_payload(
     draft: bool,
     prerelease: bool,
     release_notes: str,
+    allow_auto_generate: bool = True,
 ) -> dict:
     payload: dict = {
         "tag_name": tag,
@@ -116,9 +124,45 @@ def build_release_payload(
     if notes:
         payload["body"] = notes
         payload["generate_release_notes"] = False
-    else:
+    elif allow_auto_generate:
         payload["generate_release_notes"] = True
+    else:
+        raise ValueError("Public mirror release notes cannot be empty when allow_auto_generate=False")
     return payload
+
+
+def resolve_public_mirror_notes(
+    *,
+    curated_notes: str,
+    notes_source: str,
+    private_release_body: str,
+    private_repo: str,
+    notes_cfg: dict | None = None,
+) -> str:
+    """Produce and hard-audit public mirror release notes (dual-track isolation).
+
+    Never passes raw private release bodies or enables GitHub auto-generated notes
+    on public_release_repo. Always enforces assert_public_notes_clean before return.
+    """
+    eff_cfg = resolve_notes_config(notes_cfg) if notes_cfg is not None else resolve_notes_config({})
+    public_mode = eff_cfg["public_mode"]
+    source = (notes_source or "").strip().lower()
+    curated_text = (curated_notes or "").strip()
+    has_curated = bool(curated_text and source != "auto_fallback")
+
+    if has_curated and public_mode != "sanitized_auto":
+        final_notes = curated_text
+    else:
+        if public_mode == "curated_only":
+            raise ValueError(
+                "[release.notes].public_mode='curated_only' forbids auto-generated fallback notes "
+                "for public_release_repo."
+            )
+        raw_input = curated_text if (has_curated and public_mode == "sanitized_auto") else (private_release_body or "")
+        final_notes = sanitize_public_notes(raw_input, private_repo=private_repo, cfg=eff_cfg)
+
+    assert_public_notes_clean(final_notes, private_repo=private_repo, cfg=eff_cfg)
+    return final_notes
 
 
 def write_summary(
@@ -132,6 +176,8 @@ def write_summary(
     release_url: str | None,
     entries: list[tuple[str, int, str]],
     mirror_release_url: str | None = None,
+    notes_source: str | None = None,
+    public_notes_preview: str | None = None,
 ):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [
@@ -153,6 +199,16 @@ def write_summary(
     ])
     for name, size, digest in entries:
         lines.append(f"| `{name}` | {size / (1024 * 1024):.2f} MiB | `{digest}` |")
+    if notes_source:
+        lines.append("")
+        lines.append(f"- **Release Notes Source**: `{notes_source}`")
+    if public_notes_preview:
+        lines.extend([
+            "",
+            "### Public Mirror Release Notes Preview",
+            "",
+            public_notes_preview.strip(),
+        ])
     text = "\n".join(lines) + "\n"
     print("\n" + text, flush=True)
     if summary_path:
@@ -169,17 +225,39 @@ def main():
     is_prerelease = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
     is_draft = os.environ.get("IS_DRAFT", "false").strip().lower() == "true"
     dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
-    release_notes = os.environ.get("RELEASE_NOTES", "")
+    release_notes = decode_release_notes(
+        os.environ.get("RELEASE_NOTES", ""),
+        os.environ.get("RELEASE_NOTES_B64", ""),
+    )
+    notes_source = os.environ.get("RELEASE_NOTES_SOURCE", "").strip() or (
+        "explicit_input" if release_notes.strip() else "auto_fallback"
+    )
+    raw_notes_cfg = os.environ.get("NOTES_CONFIG_JSON", "").strip()
+    notes_cfg = resolve_notes_config(json.loads(raw_notes_cfg) if raw_notes_cfg else {})
     assets_dir = os.environ.get("ASSETS_DIR", "release-assets").strip()
     public_release_repo = decode_public_release_repo(
         os.environ.get("PUBLIC_RELEASE_REPO", ""),
         os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
     )
+    has_public_mirror = bool(public_release_repo and public_release_repo.lower() != repo.lower())
 
     sums_path, entries = generate_sha256sums(assets_dir)
     print(f"Generated {sums_path} covering {len(entries)} deliverable(s).")
 
     if dry_run:
+        public_notes_preview: str | None = None
+        if has_public_mirror:
+            try:
+                public_notes_preview = resolve_public_mirror_notes(
+                    curated_notes=release_notes,
+                    notes_source=notes_source,
+                    private_release_body="",
+                    private_repo=repo,
+                    notes_cfg=notes_cfg,
+                )
+            except (PublicNotesLeakError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
         write_summary(
             repo=repo,
             tag=tag,
@@ -189,6 +267,8 @@ def main():
             prerelease=is_prerelease,
             release_url=None,
             entries=entries,
+            notes_source=notes_source,
+            public_notes_preview=public_notes_preview,
         )
         print("Dry-run complete: skipped Git tag and GitHub Release creation.")
         return
@@ -218,8 +298,20 @@ def main():
         upload_asset_with_retry(token, upload_base, fp)
 
     mirror_release_url: str | None = None
-    if public_release_repo and public_release_repo.lower() != repo.lower():
-        mirror_notes = str(release.get("body") or release_notes or "")
+    public_notes_preview: str | None = None
+    if has_public_mirror:
+        try:
+            mirror_notes = resolve_public_mirror_notes(
+                curated_notes=release_notes,
+                notes_source=notes_source,
+                private_release_body=str(release.get("body") or ""),
+                private_repo=repo,
+                notes_cfg=notes_cfg,
+            )
+        except (PublicNotesLeakError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        public_notes_preview = mirror_notes
         mirror_payload = build_release_payload(
             tag=tag,
             sha=None,
@@ -227,6 +319,7 @@ def main():
             draft=is_draft,
             prerelease=is_prerelease,
             release_notes=mirror_notes,
+            allow_auto_generate=False,
         )
         print(
             f"Creating Public Mirror Release {tag} on {public_release_repo} "
@@ -260,6 +353,8 @@ def main():
         release_url=release_url,
         entries=entries,
         mirror_release_url=mirror_release_url,
+        notes_source=notes_source,
+        public_notes_preview=public_notes_preview,
     )
     print(f"Release {tag} published successfully with {len(upload_files)} asset(s).")
 

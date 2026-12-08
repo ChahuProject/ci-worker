@@ -33,7 +33,12 @@ on:
         default: false
         type: boolean
       release_notes:
-        description: 'Custom release notes Markdown (empty = GitHub auto-generated release notes)'
+        description: 'Custom release notes Markdown (empty = curated file or sanitized auto-generated notes)'
+        required: false
+        default: ''
+        type: string
+      release_notes_path:
+        description: 'Optional repo-relative path to curated release notes Markdown (overrides [release.notes] default)'
         required: false
         default: ''
         type: string
@@ -69,7 +74,9 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       draft: ${{ steps.meta.outputs.draft }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
-      release_notes: ${{ steps.meta.outputs.release_notes }}
+      release_notes_b64: ${{ steps.meta.outputs.release_notes_b64 }}
+      release_notes_source: ${{ steps.meta.outputs.release_notes_source }}
+      notes_config: ${{ steps.meta.outputs.notes_config }}
       stamp_cargo_version: ${{ steps.meta.outputs.stamp_cargo_version }}
       public_release_repo_b64: ${{ steps.meta.outputs.public_release_repo_b64 }}
       delta_enabled: ${{ steps.meta.outputs.delta_enabled }}
@@ -100,6 +107,7 @@ jobs:
           IN_DRAFT: ${{ inputs.draft != '' && format('{0}', inputs.draft) || format('{0}', github.event.client_payload.draft) }}
           IN_DRY_RUN: ${{ inputs.dry_run != '' && format('{0}', inputs.dry_run) || format('{0}', github.event.client_payload.dry_run) }}
           IN_RELEASE_NOTES: ${{ inputs.release_notes || github.event.client_payload.release_notes || '' }}
+          IN_RELEASE_NOTES_PATH: ${{ inputs.release_notes_path || github.event.client_payload.release_notes_path || '' }}
           IN_TARGETS: ${{ inputs.targets || github.event.client_payload.targets || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_release.py
@@ -369,7 +377,9 @@ jobs:
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
           IS_DRAFT: ${{ needs.resolve.outputs.draft }}
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
-          RELEASE_NOTES: ${{ needs.resolve.outputs.release_notes }}
+          RELEASE_NOTES_B64: ${{ needs.resolve.outputs.release_notes_b64 }}
+          RELEASE_NOTES_SOURCE: ${{ needs.resolve.outputs.release_notes_source }}
+          NOTES_CONFIG_JSON: ${{ needs.resolve.outputs.notes_config }}
           RUN_URL: ${{ needs.resolve.outputs.run_url }}
           ASSETS_DIR: release-assets
         run: python3 scripts/publish_release.py

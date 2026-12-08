@@ -7,7 +7,8 @@
 #   PRERELEASE="auto"   # auto | true | false
 #   DRAFT="false"       # true | false
 #   DRY_RUN="false"     # true | false
-#   RELEASE_NOTES=""    # custom Markdown notes (empty = auto-generated)
+#   RELEASE_NOTES=""       # custom Markdown notes (empty = curated file or sanitized auto)
+#   RELEASE_NOTES_PATH=""  # optional repo-relative path to curated Markdown notes
 #   TARGETS=""          # comma-separated release target IDs (empty = all)
 set -euo pipefail
 
@@ -20,6 +21,7 @@ PRERELEASE="${PRERELEASE:-auto}"
 DRAFT="${DRAFT:-false}"
 DRY_RUN="${DRY_RUN:-false}"
 RELEASE_NOTES="${RELEASE_NOTES:-}"
+RELEASE_NOTES_PATH="${RELEASE_NOTES_PATH:-}"
 TARGETS="${TARGETS:-}"
 
 PAYLOAD=$(python3 - << 'PYEOF'
@@ -37,6 +39,7 @@ payload = {
         "draft": to_bool(os.environ.get("DRAFT", "false")),
         "dry_run": to_bool(os.environ.get("DRY_RUN", "false")),
         "release_notes": os.environ.get("RELEASE_NOTES", ""),
+        "release_notes_path": os.environ.get("RELEASE_NOTES_PATH", ""),
         "targets": os.environ.get("TARGETS", ""),
     },
 }
