@@ -161,10 +161,12 @@ jobs:
       - name: Provision Windows interactive desktop (Lavapipe + VDD)
         shell: pwsh
         run: |
-          $argsList = @("-CacheDir", "C:\ci-win-desktop-cache")
-          if ("${{ needs.resolve.outputs.enable_lavapipe }}" -ne "true") { $argsList += "-EnableLavapipe:$false" }
-          if ("${{ needs.resolve.outputs.enable_vdd }}" -ne "true") { $argsList += "-EnableVdd:$false" }
-          & .\worker\scripts\setup_win_desktop.ps1 @argsList
+          $desktopParams = @{
+            CacheDir       = "C:\ci-win-desktop-cache"
+            EnableLavapipe = ("${{ needs.resolve.outputs.enable_lavapipe }}" -eq "true")
+            EnableVdd      = ("${{ needs.resolve.outputs.enable_vdd }}" -eq "true")
+          }
+          & .\worker\scripts\setup_win_desktop.ps1 @desktopParams
       - name: Install Rust toolchain
         if: needs.resolve.outputs.setup_rust == 'true'
         uses: dtolnay/rust-toolchain@stable
