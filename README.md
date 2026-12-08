@@ -139,3 +139,12 @@ Each non-ad-hoc job reports its own native Commit Status `ci/<job.id>` back to `
 `ci-watch.yml` runs `scripts/prune_caches.py` on every cycle to keep Actions caches under the 10 GiB repository quota:
 - **7-day TTL forced eviction**: entries whose `last_accessed_at` is older than 7 days are unconditionally deleted, ensuring renamed or retired cache prefixes do not occupy quota indefinitely.
 - **Per-prefix cap**: retains at most 3 newest entries per active prefix, with an 8 GiB soft cap trim.
+
+## Live Interactive Windows Desktop (`live-desktop.yml`)
+
+For exploratory GUI/windowing debugging where an Agent or developer needs step-by-step visual feedback without repeating cold runner starts and full rebuilds:
+
+- **Reusable Desktop Provisioner (`scripts/setup_win_desktop.ps1`)**: Installs and caches Mesa3D Windows Lavapipe (Vulkan 1.3 ICD registered in `HKLM:\SOFTWARE\Khronos\Vulkan\Drivers`) and the SignPath-signed Virtual Display Driver (IDD, adding a real `1920x1080@60Hz` secondary monitor `\\.\DISPLAY2`).
+- **On-Demand Live Session (`live-desktop.yml`)**: Triggered manually via `workflow_dispatch` or `repository_dispatch` (`run-live-desktop`), never on PRs, never posting Commit Statuses or public artifacts.
+- **Zero-Leak Private Handshake**: Opens an ephemeral `cloudflared` HTTPS tunnel protected by a random 32-byte Bearer token and publishes the handshake JSON exclusively to `TARGET_REPO`'s private draft release (`ci-live-sessions`), auto-deleting it on exit (idle timeout default 10 min, max duration default 45 min).
+- **Agent Control CLI (`scripts/live_desktop_client.py`)**: Supports `wait`, `status`, `screenshot`, `window`, `input`, `app`, `exec`, `git-sync`, and `shutdown`.
