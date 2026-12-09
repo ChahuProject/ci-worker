@@ -87,6 +87,7 @@ env:
   PYTHONUTF8: '1'
   CARGO_INCREMENTAL: 1
   CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_TERM_COLOR: always
   CARGO_TERM_QUIET: "true"
   CARGO_TERM_PROGRESS_WHEN: never
@@ -171,7 +172,7 @@ jobs:
           IN_SETUP_RUST: ${{ inputs.setup_rust || github.event.client_payload.setup_rust || 'auto' }}
           IN_ENABLE_LAVAPIPE: ${{ inputs.enable_lavapipe != '' && inputs.enable_lavapipe || github.event.client_payload.enable_lavapipe || 'true' }}
           IN_ENABLE_VDD: ${{ inputs.enable_vdd != '' && inputs.enable_vdd || github.event.client_payload.enable_vdd || 'true' }}
-          IN_IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || github.event.client_payload.idle_timeout_minutes || '20' }}
+          IN_IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || github.event.client_payload.idle_timeout_minutes || '45' }}
           IN_MAX_DURATION_MINUTES: ${{ inputs.max_duration_minutes || github.event.client_payload.max_duration_minutes || '330' }}
           IN_STARTUP_CMD: ${{ github.event.client_payload.startup_cmd || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -228,6 +229,29 @@ jobs:
         shell: pwsh
         run: |
           python -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+      - name: Configure Linux swap & memory-safe Cargo concurrency
+        if: needs.resolve.outputs.os_mode == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+          SWAP_KB="$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+          if [ "$SWAP_KB" -lt 8000000 ]; then
+            SWAP_FILE=""
+            if [ -d /mnt ] && [ "$(df -BG --output=avail /mnt 2>/dev/null | tail -n1 | tr -dc '0-9')" -ge 12 ]; then
+              SWAP_FILE="/mnt/ci-swapfile"
+            elif [ "$(df -BG --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9')" -ge 14 ]; then
+              SWAP_FILE="/swapfile-ci"
+            fi
+            if [ -n "$SWAP_FILE" ] && [ ! -f "$SWAP_FILE" ]; then
+              sudo fallocate -l 8G "$SWAP_FILE" && sudo chmod 600 "$SWAP_FILE" && sudo mkswap "$SWAP_FILE" >/dev/null && sudo swapon "$SWAP_FILE" || true
+            fi
+          fi
+          if [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -le 20971520 ]; then
+            echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          fi
+          free -h || true
+
       - name: Provision Linux interactive desktop (Xvfb + openbox + Lavapipe)
         if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.enable_desktop == 'true'
         shell: bash

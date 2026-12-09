@@ -70,7 +70,7 @@ class TestResolveLiveDesktop(unittest.TestCase):
         self.assertTrue(plan["enable_vdd"])
         self.assertTrue(plan["nextest"])
         self.assertEqual(plan["submodules"], "true")
-        self.assertEqual(plan["idle_timeout_minutes"], 20)
+        self.assertEqual(plan["idle_timeout_minutes"], 45)
         self.assertEqual(plan["max_duration_minutes"], 330)
         self.assertEqual(plan["job_timeout_minutes"], 345)
         self.assertEqual(plan["extra_cache_0_path"], "target/.ci-cache/win")
@@ -119,7 +119,7 @@ class TestResolveLiveDesktop(unittest.TestCase):
             resolve_live_desktop.resolve_live_desktop_plan(
                 None,
                 repo_hash="abc123",
-                idle_timeout_minutes=180,
+                idle_timeout_minutes=240,
             )
         with self.assertRaises(ValueError):
             resolve_live_desktop.resolve_live_desktop_plan(
@@ -168,7 +168,7 @@ class TestResolveLiveDesktop(unittest.TestCase):
             repo_hash="abc123",
             startup_cmd="",
         )
-        self.assertEqual(plan["idle_timeout_minutes"], 20)
+        self.assertEqual(plan["idle_timeout_minutes"], 45)
 
 
 class TestLiveDesktopBridgeServer(unittest.TestCase):
@@ -741,6 +741,156 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
             self.assertIn(token, text)
         rc = subprocess.run(["bash", "-n", script_path], capture_output=True, text=True)
         self.assertEqual(rc.returncode, 0, rc.stderr)
+
+
+
+    def test_sanitized_env_defaults_zero_debuginfo_for_dev_and_test(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env = live_desktop_bridge.build_sanitized_env(enforce_incremental=True)
+        self.assertEqual(env["CARGO_PROFILE_DEV_DEBUG"], "0")
+        self.assertEqual(env["CARGO_PROFILE_TEST_DEBUG"], "0")
+        self.assertEqual(env["CARGO_INCREMENTAL"], "1")
+
+    @unittest.skipIf(sys.platform == "win32", "Linux /proc oom_score_adj isolation only")
+    def test_linux_exec_child_raises_oom_score_adj(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = live_desktop_bridge.BridgeState(
+                workspace_dir=tmp,
+                bearer_token="tok",
+                idle_timeout_sec=60,
+                max_duration_sec=300,
+                target_repo="o/r",
+                target_token="t",
+            )
+            res = state.run_exec({"cmd": "cat /proc/self/oom_score_adj", "timeout_sec": 10})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["exit_code"], 0)
+            self.assertGreaterEqual(int(res["stdout"].strip()), 500)
+
+    def test_github_relay_loop_dispatches_commands_concurrently(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = live_desktop_bridge.BridgeState(
+                workspace_dir=tmp,
+                bearer_token="tok-relay",
+                idle_timeout_sec=60,
+                max_duration_sec=300,
+                target_repo="o/r",
+                target_token="t",
+            )
+            srv = live_desktop_bridge.ThreadingHTTPServer(
+                ("127.0.0.1", 0), live_desktop_bridge.make_handler(state)
+            )
+            port = srv.server_address[1]
+            t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+            t_srv.start()
+
+            completion_order: list[str] = []
+            order_lock = threading.Lock()
+            both_done = threading.Event()
+
+            pending_assets = [
+                {"id": 101, "name": "cmd-999-slow.json", "url": "https://example.invalid/slow", "created_at": "2026-01-01T00:00:01Z"},
+                {"id": 102, "name": "cmd-999-fast.json", "url": "https://example.invalid/fast", "created_at": "2026-01-01T00:00:02Z"},
+            ]
+            cmd_bodies = {
+                "https://example.invalid/slow": json.dumps({
+                    "method": "POST",
+                    "path": "/exec",
+                    "payload": {"cmd": "python3 -c 'import time; time.sleep(1.2); print(42)'", "timeout_sec": 10},
+                    "timeout": 15,
+                }).encode("utf-8"),
+                "https://example.invalid/fast": json.dumps({
+                    "method": "GET",
+                    "path": "/status",
+                    "payload": None,
+                    "timeout": 10,
+                }).encode("utf-8"),
+            }
+
+            def fake_cond(_m, _u, _t, *, etag=None, timeout=20):
+                batch = list(pending_assets)
+                pending_assets.clear()
+                return (200 if batch else 304), batch, "etag-1", {}
+
+            def fake_dl(url, _t, timeout=30):
+                return cmd_bodies[url]
+
+            def fake_upload(_base, _t, name, _data, content_type="application/json"):
+                with order_lock:
+                    completion_order.append(name)
+                    if len(completion_order) >= 2:
+                        both_done.set()
+                        state.request_shutdown("test_done")
+                return 1
+
+            try:
+                with mock.patch.object(
+                    live_desktop_bridge,
+                    "ensure_session_draft_release",
+                    return_value={"id": 1, "upload_url": "https://uploads.example.invalid/r{?name}"},
+                ), mock.patch.object(
+                    live_desktop_bridge, "_gh_api_conditional", side_effect=fake_cond
+                ), mock.patch.object(
+                    live_desktop_bridge, "download_release_asset_bytes", side_effect=fake_dl
+                ), mock.patch.object(
+                    live_desktop_bridge, "delete_handshake_asset"
+                ), mock.patch.object(
+                    live_desktop_bridge, "upload_release_asset_bytes", side_effect=fake_upload
+                ):
+                    t_loop = threading.Thread(
+                        target=live_desktop_bridge.run_github_relay_loop,
+                        args=(state,),
+                        kwargs={
+                            "repo": "o/r",
+                            "token": "tok",
+                            "run_id": "999",
+                            "local_port": port,
+                            "bearer": "tok-relay",
+                            "poll_interval": 0.05,
+                        },
+                        daemon=True,
+                    )
+                    t_loop.start()
+                    self.assertTrue(both_done.wait(timeout=8), f"Timed out waiting for concurrent responses: {completion_order}")
+                    t_loop.join(timeout=3)
+            finally:
+                state.request_shutdown("cleanup")
+                srv.shutdown()
+                srv.server_close()
+
+            self.assertEqual(completion_order[0], "resp-999-fast.json")
+            self.assertEqual(completion_order[1], "resp-999-slow.json")
+
+    def test_prune_stale_session_assets_removes_completed_runs_only(self) -> None:
+        fake_assets = [
+            {"id": 1, "name": "session-111.json"},
+            {"id": 2, "name": "cmd-111-abc.json"},
+            {"id": 3, "name": "resp-111-abc.json"},
+            {"id": 4, "name": "session-222.json"},
+            {"id": 5, "name": "session-333.json"},
+        ]
+        deleted: list[int] = []
+
+        def fake_gh_api(method, url, token, **kwargs):
+            if "/releases/9/assets" in url:
+                return fake_assets
+            if url.endswith("/actions/runs/111"):
+                return {"id": 111, "status": "completed"}
+            if url.endswith("/actions/runs/222"):
+                return {"id": 222, "status": "in_progress"}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(
+            live_desktop_bridge, "ensure_session_draft_release", return_value={"id": 9}
+        ), mock.patch.object(
+            live_desktop_bridge, "_gh_api", side_effect=fake_gh_api
+        ), mock.patch.object(
+            live_desktop_bridge, "delete_handshake_asset", side_effect=lambda _r, _t, aid: deleted.append(aid)
+        ):
+            pruned = live_desktop_bridge.prune_stale_session_assets("o/r", "tok", current_run_id="333")
+
+        self.assertEqual(pruned, ["111"])
+        self.assertEqual(deleted, [1, 2, 3])
 
 
 if __name__ == "__main__":

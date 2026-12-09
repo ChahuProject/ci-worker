@@ -5,7 +5,7 @@ Guardrails:
 - NEVER writes GitHub Commit Statuses to TARGET_REPO.
 - Supports both Linux (ubuntu-24.04) and Windows (windows-2025) runners.
 - Enforces CARGO_INCREMENTAL=1 and disables sccache during persistent devbox builds.
-- Enforces bounded idle timeout (15..120 min, default 20; values <15 clamped to 15) and soft max duration (5..345 min, default 330).
+- Enforces bounded idle timeout (15..180 min, default 45; values <15 clamped to 15) and soft max duration (5..345 min, default 330).
 - Rejects any non-empty startup_cmd so warm DevBox stays a thin-entry fast boot (all builds/tests run inside the session via `acquire -> exec`).
 """
 import hashlib
@@ -27,9 +27,9 @@ from resolve_worker import (
 DEFAULT_LINUX_RUNNER = "ubuntu-24.04"
 DEFAULT_WINDOWS_RUNNER = "windows-2025"
 DEFAULT_DESKTOP_RUNNER = DEFAULT_WINDOWS_RUNNER
-DEFAULT_IDLE_TIMEOUT_MINUTES = 20
+DEFAULT_IDLE_TIMEOUT_MINUTES = 45
 MIN_IDLE_TIMEOUT_MINUTES = 15
-MAX_IDLE_TIMEOUT_MINUTES = 120
+MAX_IDLE_TIMEOUT_MINUTES = 180
 
 DEFAULT_MAX_DURATION_MINUTES = 330
 MIN_MAX_DURATION_MINUTES = 5

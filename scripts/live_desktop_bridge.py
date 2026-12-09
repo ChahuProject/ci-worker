@@ -16,6 +16,7 @@ Architecture & Security Guardrails:
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import collections
 import hashlib
 import hmac
@@ -89,6 +90,8 @@ def build_sanitized_env(
             continue
         clean[k] = v
     clean["PYTHONUTF8"] = "1"
+    clean.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    clean.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     clean.setdefault("CARGO_TERM_QUIET", "true")
     clean.setdefault("CARGO_TERM_PROGRESS_WHEN", "never")
     clean.setdefault("NEXTEST_STATUS_LEVEL", "slow")
@@ -958,6 +961,16 @@ def desktop_input_action(payload: dict) -> dict:
     return linux_input_action(payload)
 
 
+def _configure_linux_exec_child() -> None:
+    """Isolate Linux /exec child in its own session and raise oom_score_adj so OOM never kills Runner.Worker."""
+    os.setsid()
+    try:
+        with open("/proc/self/oom_score_adj", "w", encoding="utf-8") as fh:
+            fh.write("500")
+    except OSError:
+        pass
+
+
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
@@ -1310,12 +1323,12 @@ class BridgeState:
     def set_idle_timeout(self, payload: dict) -> dict:
         if "idle_timeout_sec" in payload and payload["idle_timeout_sec"] is not None:
             sec = int(payload["idle_timeout_sec"])
-            if sec < 1 or sec > 7200:
-                raise ValueError(f"idle_timeout_sec must be between 1 and 7200, got {sec}")
+            if sec < 1 or sec > 10800:
+                raise ValueError(f"idle_timeout_sec must be between 1 and 10800, got {sec}")
         elif "idle_timeout_minutes" in payload and payload["idle_timeout_minutes"] is not None:
             mins = int(payload["idle_timeout_minutes"])
-            if mins < 1 or mins > 120:
-                raise ValueError(f"idle_timeout_minutes must be between 1 and 120, got {mins}")
+            if mins < 1 or mins > 180:
+                raise ValueError(f"idle_timeout_minutes must be between 1 and 180, got {mins}")
             sec = mins * 60
         else:
             raise ValueError("'idle_timeout_minutes' or 'idle_timeout_sec' is required.")
@@ -1514,7 +1527,7 @@ class BridgeState:
             popen_kwargs: dict = {}
         else:
             argv = ["bash", "-lc", cmd]
-            popen_kwargs = {"start_new_session": True}
+            popen_kwargs = {"preexec_fn": _configure_linux_exec_child}
 
         exec_id = str(payload.get("exec_id") or f"exec-{secrets.token_hex(4)}").strip()
         t0 = time.time()
@@ -2311,111 +2324,136 @@ def run_github_relay_loop(
     upload_base = str(release.get("upload_url") or "").split("{", 1)[0]
     assets_url = f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100"
 
-    cached_etag: str | None = None
+    relay_state = {
+        "cached_etag": None,
+        "last_activity": time.monotonic(),
+    }
+    relay_lock = threading.Lock()
     last_token = cur_token
-    last_activity = time.monotonic()
     last_remaining: int | None = None
 
-    while not state.shutdown_event.is_set():
-        sleep_override: float | None = None
-        try:
-            cur_token = token_getter() if token_getter else token
-            if cur_token != last_token:
-                # ETags are scoped per token on GitHub; clear cached ETag on token rotation.
-                cached_etag = None
-                last_token = cur_token
-
-            status, data, cached_etag, rl = _gh_api_conditional(
-                "GET",
-                assets_url,
-                cur_token,
-                etag=cached_etag,
-                timeout=20,
-            )
-            if rl.get("remaining") is not None:
-                last_remaining = rl["remaining"]
-
-            assets = [] if status == 304 else (data or [])
-            cmd_assets = [
-                a for a in assets
-                if str(a.get("name") or "").startswith(cmd_prefix) and str(a.get("name") or "").endswith(".json")
-            ]
-            cmd_assets.sort(key=lambda a: a.get("created_at") or "")
-            if cmd_assets:
-                last_activity = time.monotonic()
-            for asset in cmd_assets:
-                if state.shutdown_event.is_set():
-                    break
-                name = str(asset["name"])
-                req_id = name[len(cmd_prefix):-len(".json")]
-                try:
-                    raw_cmd = download_release_asset_bytes(asset["url"], cur_token)
-                    cmd_obj = json.loads(raw_cmd.decode("utf-8"))
-                finally:
-                    delete_handshake_asset(repo, cur_token, int(asset["id"]))
-
-                method = str(cmd_obj.get("method") or "GET").upper()
-                path = str(cmd_obj.get("path") or "/status")
-                payload = cmd_obj.get("payload")
-                timeout_sec = min(max(int(cmd_obj.get("timeout") or 180), 5), 1830)
-                body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
-                headers = {"Authorization": f"Bearer {bearer}"}
-                if body_bytes is not None:
-                    headers["Content-Type"] = "application/json"
-                local_req = urllib.request.Request(
-                    f"http://127.0.0.1:{local_port}{path}",
-                    data=body_bytes,
-                    method=method,
-                    headers=headers,
-                )
-                try:
-                    with urllib.request.urlopen(local_req, timeout=timeout_sec) as resp:
-                        resp_bytes = resp.read()
-                        ct = resp.headers.get("Content-Type", "application/json")
-                except urllib.error.HTTPError as err:
-                    resp_bytes = err.read()
-                    ct = "application/json"
-                except Exception as exc:
-                    resp_bytes = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-                    ct = "application/json"
-
-                ext = "png" if "image/png" in ct else "json"
-                upload_release_asset_bytes(
-                    upload_base,
-                    cur_token,
-                    f"resp-{run_id}-{req_id}.{ext}",
-                    resp_bytes,
-                    content_type="image/png" if ext == "png" else "application/json",
-                )
-                # Force fresh list on next poll since we mutated the release assets.
-                cached_etag = None
-                last_activity = time.monotonic()
-        except urllib.error.HTTPError as err:
-            rl = _parse_rate_limit_headers(err.headers)
-            if err.code == 401 and token_getter is not None:
-                try:
-                    token_getter(force_refresh=True)
-                    cached_etag = None
-                except Exception:
-                    pass
-            elif err.code in (403, 429):
-                retry_after = rl.get("retry_after")
-                reset_ts = rl.get("reset")
-                if retry_after:
-                    sleep_override = float(max(retry_after, 5))
-                elif rl.get("remaining") == 0 and reset_ts:
-                    sleep_override = float(max(min(reset_ts - int(time.time()) + 2, 300), 15))
-                else:
-                    sleep_override = 60.0
-            print(f"Warn: github-relay HTTP {err.code}: {err.reason}", file=sys.stderr, flush=True)
-        except Exception as exc:
-            print(f"Warn: github-relay poll error: {exc}", file=sys.stderr, flush=True)
-
-        idle_secs = time.monotonic() - last_activity
-        wait_sec = sleep_override if sleep_override is not None else compute_relay_poll_interval(
-            poll_interval, idle_secs, remaining=last_remaining
+    def _dispatch_command(req_id: str, cmd_obj: dict) -> None:
+        method = str(cmd_obj.get("method") or "GET").upper()
+        path = str(cmd_obj.get("path") or "/status")
+        payload = cmd_obj.get("payload")
+        timeout_sec = min(max(int(cmd_obj.get("timeout") or 180), 5), 1830)
+        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Authorization": f"Bearer {bearer}"}
+        if body_bytes is not None:
+            headers["Content-Type"] = "application/json"
+        local_req = urllib.request.Request(
+            f"http://127.0.0.1:{local_port}{path}",
+            data=body_bytes,
+            method=method,
+            headers=headers,
         )
-        state.shutdown_event.wait(wait_sec)
+        try:
+            with urllib.request.urlopen(local_req, timeout=timeout_sec) as resp:
+                resp_bytes = resp.read()
+                ct = resp.headers.get("Content-Type", "application/json")
+        except urllib.error.HTTPError as err:
+            resp_bytes = err.read()
+            ct = "application/json"
+        except Exception as exc:
+            resp_bytes = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+            ct = "application/json"
+
+        ext = "png" if "image/png" in ct else "json"
+        try:
+            tok = token_getter() if token_getter else token
+            upload_release_asset_bytes(
+                upload_base,
+                tok,
+                f"resp-{run_id}-{req_id}.{ext}",
+                resp_bytes,
+                content_type="image/png" if ext == "png" else "application/json",
+            )
+            with relay_lock:
+                # Force fresh list on next poll since we mutated the release assets.
+                relay_state["cached_etag"] = None
+                relay_state["last_activity"] = time.monotonic()
+        except Exception as exc:
+            print(f"Warn: github-relay response upload error ({req_id}): {exc}", file=sys.stderr, flush=True)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="relay-cmd")
+    try:
+        while not state.shutdown_event.is_set():
+            sleep_override: float | None = None
+            try:
+                cur_token = token_getter() if token_getter else token
+                with relay_lock:
+                    if cur_token != last_token:
+                        # ETags are scoped per token on GitHub; clear cached ETag on token rotation.
+                        relay_state["cached_etag"] = None
+                        last_token = cur_token
+                    etag_in = relay_state["cached_etag"]
+
+                status, data, etag_out, rl = _gh_api_conditional(
+                    "GET",
+                    assets_url,
+                    cur_token,
+                    etag=etag_in,
+                    timeout=20,
+                )
+                with relay_lock:
+                    if relay_state["cached_etag"] == etag_in:
+                        relay_state["cached_etag"] = etag_out
+                if rl.get("remaining") is not None:
+                    last_remaining = rl["remaining"]
+
+                assets = [] if status == 304 else (data or [])
+                cmd_assets = [
+                    a for a in assets
+                    if str(a.get("name") or "").startswith(cmd_prefix) and str(a.get("name") or "").endswith(".json")
+                ]
+                cmd_assets.sort(key=lambda a: a.get("created_at") or "")
+                if cmd_assets:
+                    with relay_lock:
+                        relay_state["last_activity"] = time.monotonic()
+                for asset in cmd_assets:
+                    if state.shutdown_event.is_set():
+                        break
+                    name = str(asset["name"])
+                    req_id = name[len(cmd_prefix):-len(".json")]
+                    try:
+                        raw_cmd = download_release_asset_bytes(asset["url"], cur_token)
+                        cmd_obj = json.loads(raw_cmd.decode("utf-8"))
+                    finally:
+                        delete_handshake_asset(repo, cur_token, int(asset["id"]))
+                    with relay_lock:
+                        relay_state["cached_etag"] = None
+                        relay_state["last_activity"] = time.monotonic()
+                    executor.submit(_dispatch_command, req_id, cmd_obj)
+            except urllib.error.HTTPError as err:
+                rl = _parse_rate_limit_headers(err.headers)
+                if err.code == 401 and token_getter is not None:
+                    try:
+                        token_getter(force_refresh=True)
+                        with relay_lock:
+                            relay_state["cached_etag"] = None
+                    except Exception:
+                        pass
+                elif err.code in (403, 429):
+                    retry_after = rl.get("retry_after")
+                    reset_ts = rl.get("reset")
+                    if retry_after:
+                        sleep_override = float(max(retry_after, 5))
+                    elif rl.get("remaining") == 0 and reset_ts:
+                        sleep_override = float(max(min(reset_ts - int(time.time()) + 2, 300), 15))
+                    else:
+                        sleep_override = 60.0
+                print(f"Warn: github-relay HTTP {err.code}: {err.reason}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"Warn: github-relay poll error: {exc}", file=sys.stderr, flush=True)
+
+            with relay_lock:
+                idle_secs = time.monotonic() - relay_state["last_activity"]
+            wait_sec = sleep_override if sleep_override is not None else compute_relay_poll_interval(
+                poll_interval, idle_secs, remaining=last_remaining
+            )
+            state.shutdown_event.wait(wait_sec)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
@@ -2437,11 +2475,65 @@ def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
         pass
 
 
+def prune_stale_session_assets(
+    repo: str,
+    token: str,
+    *,
+    current_run_id: str = "",
+    max_runs_to_check: int = 10,
+) -> list[str]:
+    """Best-effort sweep of zombie session/cmd/resp assets left by hard-killed (OOM/evicted) runs."""
+    pruned: list[str] = []
+    try:
+        release = ensure_session_draft_release(repo, token)
+        release_id = release["id"]
+        assets = _gh_api(
+            "GET",
+            f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100",
+            token,
+            timeout=20,
+        ) or []
+        by_run: dict[str, list[int]] = {}
+        for a in assets:
+            name = str(a.get("name") or "")
+            m = re.match(r"^(?:session|cmd|resp)-([0-9]+)(?:\.|-)", name)
+            if not m:
+                continue
+            rid = m.group(1)
+            if rid == current_run_id:
+                continue
+            by_run.setdefault(rid, []).append(int(a["id"]))
+
+        for rid in list(by_run.keys())[:max_runs_to_check]:
+            is_dead = False
+            try:
+                run_info = _gh_api(
+                    "GET",
+                    f"https://api.github.com/repos/{repo}/actions/runs/{rid}",
+                    token,
+                    timeout=15,
+                )
+                if isinstance(run_info, dict) and run_info.get("status") == "completed":
+                    is_dead = True
+            except urllib.error.HTTPError as err:
+                if err.code == 404:
+                    is_dead = True
+            except Exception:
+                continue
+            if is_dead:
+                for aid in by_run[rid]:
+                    delete_handshake_asset(repo, token, aid)
+                pruned.append(rid)
+    except Exception:
+        pass
+    return pruned
+
+
 def main(argv: list[str] | None = None) -> int:
     cli_args = sys.argv[1:] if argv is None else argv
     workspace_dir = os.environ.get("LIVE_DESKTOP_WORKSPACE") or os.getcwd()
     port = int(os.environ.get("LIVE_DESKTOP_PORT") or "8787")
-    idle_min = int(os.environ.get("LIVE_DESKTOP_IDLE_MINUTES") or "20")
+    idle_min = int(os.environ.get("LIVE_DESKTOP_IDLE_MINUTES") or "45")
     max_min = int(os.environ.get("LIVE_DESKTOP_MAX_MINUTES") or "330")
     target_repo = os.environ.get("TARGET_REPO", "").strip()
     target_token = os.environ.get("TARGET_TOKEN", "").strip()
@@ -2565,6 +2657,12 @@ def main(argv: list[str] | None = None) -> int:
             f"relay_fallback={relay_fallback}, idle_timeout={idle_min}m, max_duration={max_min}m).",
             flush=True,
         )
+        threading.Thread(
+            target=prune_stale_session_assets,
+            args=(target_repo, token_provider.get_token()),
+            kwargs={"current_run_id": run_id},
+            daemon=True,
+        ).start()
 
         if relay_fallback:
             run_github_relay_loop(
