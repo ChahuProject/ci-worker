@@ -1,0 +1,145 @@
+name: Sync Downstream Forks
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-forks
+  cancel-in-progress: false
+
+jobs:
+  sync-forks:
+    name: Fan-out Merge Upstream to Org Forks
+    if: github.repository == 'pengjiaxusz/ci-worker'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Sync all downstream org forks with pengjiaxusz/ci-worker:main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_FORKS_TOKEN: ${{ secrets.SYNC_FORKS_TOKEN }}
+          TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+          TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+        run: |
+          python3 - << 'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          sys.path.insert(0, "scripts")
+          from gh_app_token import TokenProvider
+
+          UA = "pengj-ci-worker-sync-forks/1.0"
+          OWNED_ORGS = {"ChahuProject", "DuntingProject", "unbound-ui"}
+
+          def gh_api(method: str, path: str, token: str, body: dict | None = None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": UA,
+              }
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(
+                  f"https://api.github.com{path}",
+                  data=data,
+                  method=method,
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                  raw = resp.read().decode("utf-8")
+                  return json.loads(raw) if raw else {}
+
+          read_token = os.environ.get("GH_TOKEN", "").strip()
+          sync_pat = os.environ.get("SYNC_FORKS_TOKEN", "").strip()
+          fallback_pat = os.environ.get("TARGET_TOKEN", "").strip()
+          app_id = os.environ.get("TARGET_APP_ID", "").strip()
+          app_key = os.environ.get("TARGET_APP_PRIVATE_KEY", "").strip()
+
+          forks = gh_api("GET", "/repos/pengjiaxusz/ci-worker/forks?per_page=100", read_token)
+          if not forks:
+              print("No downstream forks found.")
+              raise SystemExit(0)
+
+          failures = []
+          for fk in forks:
+              full_name = fk["full_name"]
+              owner = fk["owner"]["login"]
+              branch = fk.get("default_branch") or "main"
+              is_owned = owner in OWNED_ORGS
+
+              candidates: list[tuple[str, str]] = []
+              if sync_pat:
+                  candidates.append(("SYNC_FORKS_TOKEN", sync_pat))
+              if app_id and app_key:
+                  try:
+                      tp = TokenProvider(
+                          static_token="",
+                          app_id=app_id,
+                          private_key_pem=app_key,
+                          target_repo=full_name,
+                      )
+                      candidates.append(("GitHub App", tp.get_token()))
+                  except Exception as exc:
+                      print(f"Info: GitHub App token unavailable for {full_name}: {exc}")
+              if fallback_pat:
+                  candidates.append(("TARGET_TOKEN", fallback_pat))
+
+              if not candidates:
+                  msg = f"{full_name}: no credentials available to call merge-upstream"
+                  if is_owned:
+                      failures.append(msg)
+                  else:
+                      print(f"Skip external fork ({msg})")
+                  continue
+
+              synced = False
+              last_err = ""
+              for label, tok in candidates:
+                  try:
+                      res = gh_api(
+                          "POST",
+                          f"/repos/{full_name}/merge-upstream",
+                          tok,
+                          {"branch": branch},
+                      )
+                      print(
+                          f"OK {full_name}:{branch} via {label} -> "
+                          f"merge_type={res.get('merge_type')} ({res.get('message')})"
+                      )
+                      synced = True
+                      break
+                  except urllib.error.HTTPError as err:
+                      detail = err.read().decode("utf-8", errors="replace")[:200]
+                      last_err = f"{label} HTTP {err.code}: {detail}"
+                  except Exception as exc:
+                      last_err = f"{label} error: {exc}"
+
+              if not synced:
+                  msg = f"{full_name}:{branch} failed ({last_err})"
+                  if is_owned:
+                      print(f"::error::{msg}")
+                      failures.append(msg)
+                  else:
+                      print(f"::warning::Skipping non-owned fork {msg}")
+
+          if failures:
+              raise SystemExit("Failed to sync owned forks: " + "; ".join(failures))
+          PY
