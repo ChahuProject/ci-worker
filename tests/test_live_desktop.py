@@ -138,6 +138,41 @@ class TestResolveLiveDesktop(unittest.TestCase):
         self.assertEqual(plan["idle_timeout_minutes"], 10)
         self.assertEqual(plan["max_duration_minutes"], 10)
 
+    def test_idle_timeout_enforces_warm_pool_floor(self) -> None:
+        plan = resolve_live_desktop.resolve_live_desktop_plan(
+            None,
+            repo_hash="abc123",
+            idle_timeout_minutes=5,
+            max_duration_minutes=330,
+        )
+        self.assertEqual(plan["idle_timeout_minutes"], resolve_live_desktop.MIN_IDLE_TIMEOUT_MINUTES)
+
+    def test_startup_cmd_rejects_iterative_verification_commands(self) -> None:
+        for bad_cmd in (
+            "cargo clippy --bin dunting --tests -- -D warnings",
+            "sudo apt-get install -y pkg-config && cargo nextest run --bin dunting",
+            "cargo +nightly test --workspace",
+            "just test",
+            "pytest tests/",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject: {bad_cmd}"):
+                resolve_live_desktop.resolve_live_desktop_plan(
+                    None,
+                    repo_hash="abc123",
+                    startup_cmd=bad_cmd,
+                )
+        for ok_cmd in (
+            "",
+            "sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config",
+            "cargo build -p chahu-ui --features dev-tools",
+        ):
+            plan = resolve_live_desktop.resolve_live_desktop_plan(
+                None,
+                repo_hash="abc123",
+                startup_cmd=ok_cmd,
+            )
+            self.assertEqual(plan["idle_timeout_minutes"], 20)
+
 
 class TestLiveDesktopBridgeServer(unittest.TestCase):
     def setUp(self) -> None:

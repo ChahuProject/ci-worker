@@ -5,10 +5,12 @@ Guardrails:
 - NEVER writes GitHub Commit Statuses to TARGET_REPO.
 - Supports both Linux (ubuntu-24.04) and Windows (windows-2025) runners.
 - Enforces CARGO_INCREMENTAL=1 and disables sccache during persistent devbox builds.
-- Enforces bounded idle timeout (1..120 min, default 20) and soft max duration (5..345 min, default 330).
+- Enforces bounded idle timeout (15..120 min, default 20; values <15 clamped to 15) and soft max duration (5..345 min, default 330).
+- Rejects iterative lint/test commands in startup_cmd so warm DevBox sessions cannot degrade into one-shot CI runs.
 """
 import hashlib
 import os
+import re
 import sys
 import tomllib
 
@@ -27,7 +29,16 @@ DEFAULT_LINUX_RUNNER = "ubuntu-24.04"
 DEFAULT_WINDOWS_RUNNER = "windows-2025"
 DEFAULT_DESKTOP_RUNNER = DEFAULT_WINDOWS_RUNNER
 DEFAULT_IDLE_TIMEOUT_MINUTES = 20
+MIN_IDLE_TIMEOUT_MINUTES = 15
 MAX_IDLE_TIMEOUT_MINUTES = 120
+
+_DISALLOWED_STARTUP_PATTERNS = (
+    (re.compile(r"(?i)\bcargo\s+(?:\+\S+\s+)?clippy\b"), "cargo clippy"),
+    (re.compile(r"(?i)\bcargo\s+(?:\+\S+\s+)?nextest\b"), "cargo nextest"),
+    (re.compile(r"(?i)\bcargo\s+(?:\+\S+\s+)?test\b"), "cargo test"),
+    (re.compile(r"(?i)\bjust\s+(?:test|clippy|check|verify)\b"), "just test/clippy/check/verify"),
+    (re.compile(r"(?i)\bpytest\b"), "pytest"),
+)
 DEFAULT_MAX_DURATION_MINUTES = 330
 MIN_MAX_DURATION_MINUTES = 5
 MAX_MAX_DURATION_MINUTES = 345
@@ -67,6 +78,22 @@ def parse_bounded_minutes(
     return val
 
 
+def validate_startup_cmd(startup_cmd: str) -> str:
+    """Reject iterative lint/test commands in startup_cmd to prevent one-shot CI misuse."""
+    text = (startup_cmd or "").strip()
+    if not text:
+        return ""
+    for pattern, label in _DISALLOWED_STARTUP_PATTERNS:
+        if pattern.search(text):
+            raise ValueError(
+                f"Disallowed iterative verification command ({label}) in startup_cmd. "
+                "Live DevBox is a persistent warm pool: leave startup_cmd empty (or warm-up only), "
+                "acquire an idle worker via live_desktop_client.py, run clippy/tests via `exec`, "
+                "and return it with `release` instead of canceling or shutting down."
+            )
+    return text
+
+
 def infer_os_from_runner(runner: str) -> str:
     low = (runner or "").strip().lower()
     if low.startswith(("ubuntu", "linux")):
@@ -92,9 +119,11 @@ def resolve_live_desktop_plan(
     enable_vdd: str | bool = True,
     idle_timeout_minutes: str | int | None = DEFAULT_IDLE_TIMEOUT_MINUTES,
     max_duration_minutes: str | int | None = DEFAULT_MAX_DURATION_MINUTES,
+    startup_cmd: str = "",
     has_cargo_toml: bool = False,
 ) -> dict:
     """Resolve live-devbox / live-desktop workflow inputs and optional [[job]] preset into a run plan."""
+    validate_startup_cmd(startup_cmd)
     preset_id = (env_preset or "").strip()
     preset = find_preset_job(cfg, preset_id)
 
@@ -159,6 +188,13 @@ def resolve_live_desktop_plan(
         min_val=MIN_MAX_DURATION_MINUTES,
         max_val=MAX_MAX_DURATION_MINUTES,
     )
+    effective_min_idle = min(MIN_IDLE_TIMEOUT_MINUTES, max_dur_min)
+    if idle_min < effective_min_idle:
+        print(
+            f"::warning::idle_timeout_minutes={idle_min} is below warm-pool floor ({effective_min_idle}m); "
+            f"clamping to {effective_min_idle}m to preserve warm DevBox reuse."
+        )
+        idle_min = effective_min_idle
     if idle_min > max_dur_min:
         idle_min = max_dur_min
 
@@ -235,6 +271,7 @@ def main() -> int:
     in_enable_vdd = os.environ.get("IN_ENABLE_VDD", "true").strip()
     in_idle_min = os.environ.get("IN_IDLE_TIMEOUT_MINUTES", "").strip()
     in_max_dur_min = os.environ.get("IN_MAX_DURATION_MINUTES", "").strip()
+    in_startup_cmd = os.environ.get("IN_STARTUP_CMD", "").strip()
     run_url = os.environ.get("RUN_URL", "").strip()
 
     default_branch = fetch_default_branch(token, repo)
@@ -260,6 +297,7 @@ def main() -> int:
         enable_vdd=in_enable_vdd,
         idle_timeout_minutes=in_idle_min or DEFAULT_IDLE_TIMEOUT_MINUTES,
         max_duration_minutes=in_max_dur_min or DEFAULT_MAX_DURATION_MINUTES,
+        startup_cmd=in_startup_cmd,
         has_cargo_toml=has_cargo_toml,
     )
 

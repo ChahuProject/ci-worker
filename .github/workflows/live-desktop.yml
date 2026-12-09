@@ -56,12 +56,12 @@ on:
         default: true
         type: boolean
       startup_cmd:
-        description: 'Optional one-time warm-up command before opening the bridge (non-fatal; do not run iterative clippy/tests here)'
+        description: 'Optional one-time warm-up command before opening the bridge (non-fatal; iterative clippy/nextest/test commands are rejected)'
         required: false
         default: ''
         type: string
       idle_timeout_minutes:
-        description: 'Smart idle auto-shutdown minutes (1..120, default 20; paused during active exec)'
+        description: 'Smart idle auto-shutdown minutes (15..120, default 20; values <15 clamped to 15; paused during active exec)'
         required: false
         default: '20'
         type: string
@@ -178,6 +178,7 @@ jobs:
           IN_ENABLE_VDD: ${{ inputs.enable_vdd != '' && inputs.enable_vdd || github.event.client_payload.enable_vdd || 'true' }}
           IN_IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || github.event.client_payload.idle_timeout_minutes || '20' }}
           IN_MAX_DURATION_MINUTES: ${{ inputs.max_duration_minutes || github.event.client_payload.max_duration_minutes || '330' }}
+          IN_STARTUP_CMD: ${{ inputs.startup_cmd || github.event.client_payload.startup_cmd || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_live_desktop.py
 
