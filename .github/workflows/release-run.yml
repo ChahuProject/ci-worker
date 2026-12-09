@@ -57,6 +57,8 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
+  CARGO_TERM_QUIET: "true"
+  CARGO_TERM_PROGRESS_WHEN: never
   RUST_BACKTRACE: 1
 
 jobs:
@@ -159,8 +161,14 @@ jobs:
       - name: Install apt packages
         if: matrix.target.apt_packages != ''
         run: |
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::Languages=none
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ${{ matrix.target.apt_packages }}
+          APT_LOG="$(mktemp)"
+          if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq -o Acquire::Retries=3 -o Acquire::Languages=none && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 -o Acquire::Retries=3 ${{ matrix.target.apt_packages }}) >"$APT_LOG" 2>&1; then
+            cat "$APT_LOG"
+            rm -f "$APT_LOG"
+            exit 1
+          fi
+          rm -f "$APT_LOG"
+          echo "Installed apt packages: ${{ matrix.target.apt_packages }}"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

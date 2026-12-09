@@ -446,3 +446,19 @@ commands = [
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQuietBuildOutputDefaults(unittest.TestCase):
+    def test_ensure_utf8_env_sets_quiet_defaults_without_overriding_explicit(self):
+        import run_worker_job
+        env = run_worker_job.ensure_utf8_env({})
+        self.assertEqual(env["CARGO_TERM_QUIET"], "true")
+        self.assertEqual(env["CARGO_TERM_PROGRESS_WHEN"], "never")
+        self.assertEqual(env["NEXTEST_STATUS_LEVEL"], "slow")
+        self.assertEqual(env["NEXTEST_FINAL_STATUS_LEVEL"], "flaky")
+        self.assertEqual(env["NEXTEST_SHOW_PROGRESS"], "none")
+        self.assertEqual(env["NEXTEST_NO_INPUT_HANDLER"], "1")
+
+        custom = run_worker_job.ensure_utf8_env({"CARGO_TERM_QUIET": "false", "NEXTEST_STATUS_LEVEL": "pass"})
+        self.assertEqual(custom["CARGO_TERM_QUIET"], "false")
+        self.assertEqual(custom["NEXTEST_STATUS_LEVEL"], "pass")

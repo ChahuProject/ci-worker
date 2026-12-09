@@ -89,6 +89,12 @@ def build_sanitized_env(
             continue
         clean[k] = v
     clean["PYTHONUTF8"] = "1"
+    clean.setdefault("CARGO_TERM_QUIET", "true")
+    clean.setdefault("CARGO_TERM_PROGRESS_WHEN", "never")
+    clean.setdefault("NEXTEST_STATUS_LEVEL", "slow")
+    clean.setdefault("NEXTEST_FINAL_STATUS_LEVEL", "flaky")
+    clean.setdefault("NEXTEST_SHOW_PROGRESS", "none")
+    clean.setdefault("NEXTEST_NO_INPUT_HANDLER", "1")
     if enforce_incremental:
         clean["CARGO_INCREMENTAL"] = "1"
         clean.pop("RUSTC_WRAPPER", None)

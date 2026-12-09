@@ -19,12 +19,17 @@ echo "==> Provisioning Linux interactive desktop (backend=${BACKEND}, display=${
 if [[ "${BACKEND}" == "wayland" ]]; then
   echo "==> Wayland display backend extension hook selected."
   echo "    Installing base Mesa Lavapipe & compositor prerequisites if available..."
-  sudo apt-get update -qq
   PKGS=(weston xwayland)
   if [[ "${ENABLE_LAVAPIPE}" == "true" ]]; then
     PKGS+=(mesa-vulkan-drivers vulkan-tools)
   fi
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
+  APT_LOG="$(mktemp)"
+  if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${PKGS[@]}") >"$APT_LOG" 2>&1; then
+    cat "$APT_LOG" >&2
+    rm -f "$APT_LOG"
+    exit 1
+  fi
+  rm -f "$APT_LOG"
   export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-live-desktop}"
   mkdir -p "${XDG_RUNTIME_DIR}"
   chmod 700 "${XDG_RUNTIME_DIR}"
@@ -42,12 +47,17 @@ if [[ "${BACKEND}" != "x11" ]]; then
   exit 1
 fi
 
-sudo apt-get update -qq
 PKGS=(xvfb openbox xdotool wmctrl scrot x11-utils dbus-x11)
 if [[ "${ENABLE_LAVAPIPE}" == "true" ]]; then
   PKGS+=(mesa-vulkan-drivers vulkan-tools)
 fi
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
+APT_LOG="$(mktemp)"
+if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${PKGS[@]}") >"$APT_LOG" 2>&1; then
+  cat "$APT_LOG" >&2
+  rm -f "$APT_LOG"
+  exit 1
+fi
+rm -f "$APT_LOG"
 
 # Start Xvfb if not already running on DISPLAY_NUM
 LOCK_FILE="/tmp/.X${DISPLAY_NUM#:}-lock"

@@ -29,6 +29,12 @@ def ensure_utf8_env(env: dict[str, str] | None = None) -> dict[str, str]:
     prepared = (os.environ if env is None else env).copy()
     prepared["PYTHONUTF8"] = "1"
     prepared.setdefault("PYTHONIOENCODING", "utf-8")
+    prepared.setdefault("CARGO_TERM_QUIET", "true")
+    prepared.setdefault("CARGO_TERM_PROGRESS_WHEN", "never")
+    prepared.setdefault("NEXTEST_STATUS_LEVEL", "slow")
+    prepared.setdefault("NEXTEST_FINAL_STATUS_LEVEL", "flaky")
+    prepared.setdefault("NEXTEST_SHOW_PROGRESS", "none")
+    prepared.setdefault("NEXTEST_NO_INPUT_HANDLER", "1")
     return prepared
 
 
