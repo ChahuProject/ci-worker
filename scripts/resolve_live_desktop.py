@@ -6,11 +6,10 @@ Guardrails:
 - Supports both Linux (ubuntu-24.04) and Windows (windows-2025) runners.
 - Enforces CARGO_INCREMENTAL=1 and disables sccache during persistent devbox builds.
 - Enforces bounded idle timeout (15..120 min, default 20; values <15 clamped to 15) and soft max duration (5..345 min, default 330).
-- Rejects iterative lint/test commands in startup_cmd so warm DevBox sessions cannot degrade into one-shot CI runs.
+- Rejects any non-empty startup_cmd so warm DevBox stays a thin-entry fast boot (all builds/tests run inside the session via `acquire -> exec`).
 """
 import hashlib
 import os
-import re
 import sys
 import tomllib
 
@@ -32,13 +31,6 @@ DEFAULT_IDLE_TIMEOUT_MINUTES = 20
 MIN_IDLE_TIMEOUT_MINUTES = 15
 MAX_IDLE_TIMEOUT_MINUTES = 120
 
-_DISALLOWED_STARTUP_PATTERNS = (
-    (re.compile(r"(?i)\bcargo\s+(?:\+\S+\s+)?clippy\b"), "cargo clippy"),
-    (re.compile(r"(?i)\bcargo\s+(?:\+\S+\s+)?nextest\b"), "cargo nextest"),
-    (re.compile(r"(?i)\bcargo\s+(?:\+\S+\s+)?test\b"), "cargo test"),
-    (re.compile(r"(?i)\bjust\s+(?:test|clippy|check|verify)\b"), "just test/clippy/check/verify"),
-    (re.compile(r"(?i)\bpytest\b"), "pytest"),
-)
 DEFAULT_MAX_DURATION_MINUTES = 330
 MIN_MAX_DURATION_MINUTES = 5
 MAX_MAX_DURATION_MINUTES = 345
@@ -79,19 +71,16 @@ def parse_bounded_minutes(
 
 
 def validate_startup_cmd(startup_cmd: str) -> str:
-    """Reject iterative lint/test commands in startup_cmd to prevent one-shot CI misuse."""
+    """Reject any non-empty startup_cmd; Live DevBox must remain a thin-entry fast boot."""
     text = (startup_cmd or "").strip()
-    if not text:
-        return ""
-    for pattern, label in _DISALLOWED_STARTUP_PATTERNS:
-        if pattern.search(text):
-            raise ValueError(
-                f"Disallowed iterative verification command ({label}) in startup_cmd. "
-                "Live DevBox is a persistent warm pool: leave startup_cmd empty (or warm-up only), "
-                "acquire an idle worker via live_desktop_client.py, run clippy/tests via `exec`, "
-                "and return it with `release` instead of canceling or shutting down."
-            )
-    return text
+    if text:
+        raise ValueError(
+            "startup_cmd has been removed from Live DevBox boot. "
+            "Keep the warm DevBox workflow as a thin fast-boot entry: start the worker without "
+            "build/test commands, then acquire it via live_desktop_client.py and run all builds, "
+            "setup, and tests inside the session via `git-sync` + `exec`, returning it with `release`."
+        )
+    return ""
 
 
 def infer_os_from_runner(runner: str) -> str:

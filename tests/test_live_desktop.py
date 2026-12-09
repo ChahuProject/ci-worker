@@ -147,11 +147,13 @@ class TestResolveLiveDesktop(unittest.TestCase):
         )
         self.assertEqual(plan["idle_timeout_minutes"], resolve_live_desktop.MIN_IDLE_TIMEOUT_MINUTES)
 
-    def test_startup_cmd_rejects_iterative_verification_commands(self) -> None:
+    def test_startup_cmd_rejects_any_non_empty_command(self) -> None:
         for bad_cmd in (
             "cargo clippy --bin dunting --tests -- -D warnings",
             "sudo apt-get install -y pkg-config && cargo nextest run --bin dunting",
             "cargo +nightly test --workspace",
+            "cargo build -p chahu-ui --features dev-tools",
+            "sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config",
             "just test",
             "pytest tests/",
         ):
@@ -161,17 +163,12 @@ class TestResolveLiveDesktop(unittest.TestCase):
                     repo_hash="abc123",
                     startup_cmd=bad_cmd,
                 )
-        for ok_cmd in (
-            "",
-            "sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config",
-            "cargo build -p chahu-ui --features dev-tools",
-        ):
-            plan = resolve_live_desktop.resolve_live_desktop_plan(
-                None,
-                repo_hash="abc123",
-                startup_cmd=ok_cmd,
-            )
-            self.assertEqual(plan["idle_timeout_minutes"], 20)
+        plan = resolve_live_desktop.resolve_live_desktop_plan(
+            None,
+            repo_hash="abc123",
+            startup_cmd="",
+        )
+        self.assertEqual(plan["idle_timeout_minutes"], 20)
 
 
 class TestLiveDesktopBridgeServer(unittest.TestCase):
@@ -604,7 +601,9 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
         self.assertNotIn("upload-artifact", text)
         self.assertNotIn("report_status.py", text)
         self.assertNotIn("pull_request:", text)
-        self.assertIn("continue-on-error: true", text)
+        self.assertNotIn("startup_cmd:", text)
+        self.assertNotIn("  STARTUP_CMD:", text)
+        self.assertNotIn("Optional one-time startup command", text)
         self.assertIn("--cleanup-only", text)
 
     def test_client_cloudflared_falls_back_to_github_relay_on_network_error(self) -> None:
