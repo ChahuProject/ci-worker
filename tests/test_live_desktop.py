@@ -569,6 +569,65 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
         self.assertNotIn("upload-artifact", text)
         self.assertNotIn("report_status.py", text)
         self.assertNotIn("pull_request:", text)
+        self.assertIn("continue-on-error: true", text)
+        self.assertIn("--cleanup-only", text)
+
+    def test_client_cloudflared_falls_back_to_github_relay_on_network_error(self) -> None:
+        import urllib.error
+        import live_desktop_client
+
+        handshake = {
+            "run_id": "9999",
+            "transport": "cloudflared",
+            "relay_fallback": True,
+            "url": "https://unreachable.trycloudflare.com",
+            "token": "secret",
+            "release_id": 123,
+            "upload_base": "https://uploads.github.com/repos/o/r/releases/123/assets",
+        }
+        uploaded: list[str] = []
+
+        def fake_gh_json(method: str, url: str, token: str, **kwargs):
+            if method == "POST":
+                uploaded.append(url)
+                return {"id": 1}
+            return {}
+
+        def fake_cond(method: str, url: str, token: str, etag=None):
+            # Extract req_id from the uploaded cmd asset name
+            cmd_name = uploaded[0].split("name=")[-1]
+            req_id = cmd_name[len("cmd-9999-"):-len(".json")]
+            return 200, [{"id": 77, "name": f"resp-9999-{req_id}.json", "url": "https://api.github.com/asset/77"}], '"e1"'
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"ok": true, "via": "relay"}'
+
+        class _FakeOpener:
+            def open(self, req, timeout=60):
+                return _FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("DNS fail")),              mock.patch.object(live_desktop_client, "_gh_json", side_effect=fake_gh_json),              mock.patch.object(live_desktop_client, "_gh_json_conditional", side_effect=fake_cond),              mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),              mock.patch("time.sleep"):
+            raw, ct = live_desktop_client.call_bridge(
+                handshake, "GET", "/status", repo="o/r", gh_token="tok", timeout=10
+            )
+            self.assertEqual(ct, "application/json")
+            self.assertEqual(json.loads(raw.decode("utf-8"))["via"], "relay")
+
+    def test_bridge_cleanup_only_flag_cleans_without_starting_server(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"TARGET_REPO": "o/r", "TARGET_TOKEN": "tok", "GITHUB_RUN_ID": "4242"},
+            clear=False,
+        ), mock.patch.object(live_desktop_bridge, "cleanup_run_assets") as mock_clean,              mock.patch.object(live_desktop_bridge, "ThreadingHTTPServer") as mock_srv:
+            rc = live_desktop_bridge.main(["--cleanup-only"])
+            self.assertEqual(rc, 0)
+            mock_clean.assert_called_once_with("o/r", "tok", "4242")
+            mock_srv.assert_not_called()
 
     def test_setup_linux_desktop_script_syntax_and_components(self) -> None:
         script_path = os.path.join(SCRIPTS_DIR, "setup_linux_desktop.sh")

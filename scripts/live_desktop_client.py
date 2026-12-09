@@ -181,6 +181,14 @@ def call_bridge(
                 return resp.read(), resp.headers.get("Content-Type", "")
         except urllib.error.HTTPError as err:
             return err.read(), "application/json"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if handshake.get("relay_fallback", True) and repo and gh_token:
+                print(
+                    f"Warn: cloudflared unreachable ({exc}); falling back to github-relay.",
+                    file=sys.stderr,
+                )
+            else:
+                raise
 
     run_id = str(handshake["run_id"])
     req_id = f"{int(time.time() * 1000)}-{secrets.token_hex(3)}"

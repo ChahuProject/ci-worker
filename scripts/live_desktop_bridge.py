@@ -2437,7 +2437,8 @@ def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
         pass
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    cli_args = sys.argv[1:] if argv is None else argv
     workspace_dir = os.environ.get("LIVE_DESKTOP_WORKSPACE") or os.getcwd()
     port = int(os.environ.get("LIVE_DESKTOP_PORT") or "8787")
     idle_min = int(os.environ.get("LIVE_DESKTOP_IDLE_MINUTES") or "20")
@@ -2467,6 +2468,12 @@ def main() -> int:
     )
     if target_repo and (target_token or token_provider.can_refresh):
         target_token = token_provider.get_token()
+
+    if "--cleanup-only" in cli_args:
+        if target_repo and target_token and run_id:
+            cleanup_run_assets(target_repo, target_token, run_id)
+            print(f"==> Cleanup-only completed for run '{run_id}'.", flush=True)
+        return 0
 
     bearer = secrets.token_urlsafe(32)
     publish_lock = threading.Lock()
@@ -2532,11 +2539,13 @@ def main() -> int:
                 else:
                     raise
 
+        relay_fallback = (transport == "auto") or (effective_transport == "github-relay")
         handshake_base.update(
             {
                 "session_id": f"live-{run_id}",
                 "run_id": run_id,
                 "transport": effective_transport,
+                "relay_fallback": relay_fallback,
                 "sha": sha,
                 "ref": ref,
                 "url": tunnel_url,
@@ -2553,11 +2562,11 @@ def main() -> int:
         )
         print(
             f"==> Session READY (pool_state=idle, transport={effective_transport}, "
-            f"idle_timeout={idle_min}m, max_duration={max_min}m).",
+            f"relay_fallback={relay_fallback}, idle_timeout={idle_min}m, max_duration={max_min}m).",
             flush=True,
         )
 
-        if effective_transport == "github-relay":
+        if relay_fallback:
             run_github_relay_loop(
                 state,
                 repo=target_repo,

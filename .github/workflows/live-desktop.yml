@@ -56,7 +56,7 @@ on:
         default: true
         type: boolean
       startup_cmd:
-        description: 'Optional one-time command before opening the bridge (e.g., initial cargo build)'
+        description: 'Optional one-time warm-up command before opening the bridge (non-fatal; do not run iterative clippy/tests here)'
         required: false
         default: ''
         type: string
@@ -310,6 +310,7 @@ jobs:
           key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_3_key }}
       - name: Optional one-time startup command (Linux)
         if: needs.resolve.outputs.os_mode == 'linux' && (inputs.startup_cmd || github.event.client_payload.startup_cmd || '') != ''
+        continue-on-error: true
         working-directory: target
         shell: bash
         env:
@@ -320,6 +321,7 @@ jobs:
         run: bash -lc "$STARTUP_CMD"
       - name: Optional one-time startup command (Windows)
         if: needs.resolve.outputs.os_mode == 'windows' && (inputs.startup_cmd || github.event.client_payload.startup_cmd || '') != ''
+        continue-on-error: true
         working-directory: target
         shell: pwsh
         env:
@@ -375,6 +377,26 @@ jobs:
           CARGO_INCREMENTAL: 1
           RUSTC_WRAPPER: ''
         run: python ..\worker\scripts\live_desktop_bridge.py
+      - name: Cleanup ephemeral session assets on exit (Linux)
+        if: always() && needs.resolve.outputs.os_mode == 'linux'
+        working-directory: target
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+          TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: python3 ../worker/scripts/live_desktop_bridge.py --cleanup-only
+      - name: Cleanup ephemeral session assets on exit (Windows)
+        if: always() && needs.resolve.outputs.os_mode == 'windows'
+        working-directory: target
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+          TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: python ..\worker\scripts\live_desktop_bridge.py --cleanup-only
       - name: Save third-party Cargo dependency cache on exit (never caches workspace incremental)
         if: always() && needs.resolve.outputs.rust_cache == 'true' && hashFiles('target/Cargo.lock') != '' && steps.cargo-deps-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
