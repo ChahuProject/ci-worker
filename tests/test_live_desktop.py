@@ -652,6 +652,75 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
             self.assertEqual(ct, "application/json")
             self.assertEqual(json.loads(raw.decode("utf-8"))["via"], "relay")
 
+    def test_client_cloudflared_falls_back_on_http_403_proxy_block_but_keeps_bridge_json_errors(self) -> None:
+        import io
+        import urllib.error
+        import live_desktop_client
+
+        handshake = {
+            "run_id": "9999",
+            "transport": "cloudflared",
+            "relay_fallback": True,
+            "url": "https://blocked.trycloudflare.com",
+            "token": "secret",
+            "release_id": 123,
+            "upload_base": "https://uploads.github.com/repos/o/r/releases/123/assets",
+        }
+        uploaded: list[str] = []
+
+        def fake_gh_json(method: str, url: str, token: str, **kwargs):
+            if method == "POST":
+                uploaded.append(url)
+                return {"id": 1}
+            return {}
+
+        def fake_cond(method: str, url: str, token: str, etag=None):
+            cmd_name = uploaded[0].split("name=")[-1]
+            req_id = cmd_name[len("cmd-9999-"):-len(".json")]
+            return 200, [{"id": 78, "name": f"resp-9999-{req_id}.json", "url": "https://api.github.com/asset/78"}], '"e2"'
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"ok": true, "via": "relay-after-403"}'
+
+        class _FakeOpener:
+            def open(self, req, timeout=60):
+                return _FakeResp()
+
+        proxy_403 = urllib.error.HTTPError(
+            "https://blocked.trycloudflare.com/status",
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b"Your request was blocked."),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=proxy_403),              mock.patch.object(live_desktop_client, "_gh_json", side_effect=fake_gh_json),              mock.patch.object(live_desktop_client, "_gh_json_conditional", side_effect=fake_cond),              mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),              mock.patch("time.sleep"):
+            raw, ct = live_desktop_client.call_bridge(
+                handshake, "GET", "/status", repo="o/r", gh_token="tok", timeout=10
+            )
+            self.assertEqual(ct, "application/json")
+            self.assertEqual(json.loads(raw.decode("utf-8"))["via"], "relay-after-403")
+
+        # Real bridge JSON error (e.g. 409 conflict) must NOT fall back to relay
+        bridge_409 = urllib.error.HTTPError(
+            "https://blocked.trycloudflare.com/pool/acquire",
+            409,
+            "Conflict",
+            {},
+            io.BytesIO(b'{"ok": false, "error": "already leased"}'),
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=bridge_409),              mock.patch.object(live_desktop_client, "_gh_json") as mock_gh:
+            raw, ct = live_desktop_client.call_bridge(
+                handshake, "POST", "/pool/acquire", repo="o/r", gh_token="tok", payload={"owner": "a"}, timeout=10
+            )
+            self.assertEqual(ct, "application/json")
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"], "already leased")
+            mock_gh.assert_not_called()
+
     def test_bridge_cleanup_only_flag_cleans_without_starting_server(self) -> None:
         with mock.patch.dict(
             os.environ,

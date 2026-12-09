@@ -180,7 +180,22 @@ def call_bridge(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read(), resp.headers.get("Content-Type", "")
         except urllib.error.HTTPError as err:
-            return err.read(), "application/json"
+            body = err.read()
+            is_bridge_json = False
+            try:
+                parsed = json.loads(body.decode("utf-8", errors="replace"))
+                is_bridge_json = isinstance(parsed, dict) and "ok" in parsed
+            except Exception:
+                is_bridge_json = False
+            if is_bridge_json:
+                return body, "application/json"
+            if handshake.get("relay_fallback", True) and repo and gh_token:
+                print(
+                    f"Warn: cloudflared blocked/unavailable (HTTP {err.code}); falling back to github-relay.",
+                    file=sys.stderr,
+                )
+            else:
+                return body, "application/json"
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             if handshake.get("relay_fallback", True) and repo and gh_token:
                 print(
