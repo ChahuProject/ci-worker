@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
+import io
 import json
 import os
+import re
 import secrets
+import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +28,9 @@ import urllib.request
 
 SESSION_RELEASE_TAG = "ci-live-sessions"
 DEFAULT_PER_ORG_SOFT_LIMIT = 18
+HANDSHAKE_CACHE_TTL_SEC = 600
+MAX_LOCAL_DELTA_RAW_BYTES = 8 * 1024 * 1024
+RELAY_CLIENT_POLL_SCHEDULE = (0.5, 0.8, 1.2, 1.5)
 UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 
 
@@ -448,6 +456,188 @@ def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 18
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
 
+def _handshake_cache_dir() -> str:
+    return os.path.expanduser(
+        os.environ.get("PENGJ_DEVBOX_CACHE_DIR", "").strip() or "~/.cache/pengj-live-devbox"
+    )
+
+
+def _handshake_cache_path(run_id: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(run_id))
+    return os.path.join(_handshake_cache_dir(), f"session-{safe_id}.json")
+
+
+def load_cached_handshake(run_id: str, *, ttl_sec: int = HANDSHAKE_CACHE_TTL_SEC) -> dict | None:
+    if not run_id:
+        return None
+    path = _handshake_cache_path(run_id)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        if not isinstance(obj, dict):
+            return None
+        cached_at = float(obj.get("_cached_at") or 0)
+        if (time.time() - cached_at) > ttl_sec:
+            return None
+        hs = obj.get("handshake")
+        if isinstance(hs, dict) and str(hs.get("run_id") or "") == str(run_id):
+            return hs
+    except Exception:
+        return None
+    return None
+
+
+def save_cached_handshake(run_id: str, hs: dict) -> None:
+    if not run_id or not isinstance(hs, dict):
+        return
+    try:
+        cdir = _handshake_cache_dir()
+        os.makedirs(cdir, mode=0o700, exist_ok=True)
+        path = _handshake_cache_path(run_id)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        payload = {"_cached_at": time.time(), "handshake": hs}
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def invalidate_cached_handshake(run_id: str) -> None:
+    if not run_id:
+        return
+    try:
+        path = _handshake_cache_path(run_id)
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def _detect_repo_slug_from_workdir(workdir: str) -> str:
+    try:
+        url = subprocess.check_output(
+            ["git", "remote", "get-url", "origin"],
+            cwd=workdir,
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).strip()
+    except Exception:
+        return ""
+    m = re.search(r"github\.com[:/]([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)(?:\.git)?$", url)
+    return m.group(1) if m else ""
+
+
+def _resolve_local_base_sha(workdir: str, base_ref: str = "") -> str:
+    if base_ref:
+        return subprocess.check_output(
+            ["git", "rev-parse", base_ref], cwd=workdir, text=True, timeout=15
+        ).strip()
+    for argv in (
+        ["git", "rev-parse", "@{u}"],
+        ["git", "merge-base", "HEAD", "origin/main"],
+        ["git", "merge-base", "HEAD", "origin/master"],
+        ["git", "rev-parse", "HEAD"],
+    ):
+        proc = subprocess.run(
+            argv, cwd=workdir, capture_output=True, text=True, timeout=15
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    raise RuntimeError(f"Could not determine git base SHA in {workdir!r}")
+
+
+def pack_workspace_delta(
+    workdir: str,
+    *,
+    base_ref: str = "",
+    target_repo: str = "",
+    clean_first: bool = True,
+) -> dict:
+    """Pack local tracked changes (including unpushed commits + staged/unstaged) and untracked files
+    into a compact gzipped delta payload for 1-round-trip remote sync."""
+    wd = os.path.abspath(os.path.expanduser(workdir or "."))
+    base_sha = _resolve_local_base_sha(wd, base_ref=base_ref)
+
+    diff_proc = subprocess.run(
+        ["git", "diff", "--binary", base_sha],
+        cwd=wd,
+        capture_output=True,
+        timeout=60,
+    )
+    if diff_proc.returncode != 0:
+        err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff --binary {base_sha} failed: {err}")
+    patch_raw = diff_proc.stdout
+    if len(patch_raw) > MAX_LOCAL_DELTA_RAW_BYTES:
+        raise ValueError(
+            f"Local diff exceeds {MAX_LOCAL_DELTA_RAW_BYTES} bytes ({len(patch_raw)} bytes); "
+            "push branch and use 'sync git_ref' for large binary diffs."
+        )
+
+    ls_proc = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=wd,
+        capture_output=True,
+        timeout=30,
+    )
+    if ls_proc.returncode != 0:
+        err = ls_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git ls-files --others failed: {err}")
+
+    untracked_paths = [
+        p.decode("utf-8", errors="surrogateescape")
+        for p in ls_proc.stdout.split(b"\x00")
+        if p
+    ]
+    untracked_tar_gz_b64 = ""
+    untracked_count = 0
+    total_untracked_raw = 0
+    if untracked_paths:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tf:
+            for rel in untracked_paths:
+                norm = rel.replace("\\", "/").lstrip("./")
+                top = norm.split("/", 1)[0]
+                if not norm or top in (".git", "target"):
+                    continue
+                full = os.path.join(wd, rel)
+                if not os.path.isfile(full) or os.path.islink(full):
+                    continue
+                size = os.path.getsize(full)
+                total_untracked_raw += size
+                if total_untracked_raw > MAX_LOCAL_DELTA_RAW_BYTES:
+                    raise ValueError(
+                        f"Untracked files exceed {MAX_LOCAL_DELTA_RAW_BYTES} bytes limit; "
+                        "clean build artifacts or commit & push via 'sync git_ref'."
+                    )
+                tf.add(full, arcname=norm, recursive=False)
+                untracked_count += 1
+        if untracked_count > 0:
+            untracked_tar_gz_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    payload: dict = {
+        "action": "workspace_delta",
+        "base_sha": base_sha,
+        "clean_first": bool(clean_first),
+    }
+    resolved_repo = (target_repo or "").strip() or _detect_repo_slug_from_workdir(wd)
+    if resolved_repo:
+        payload["repo"] = resolved_repo
+    if patch_raw:
+        payload["patch_gz_b64"] = base64.b64encode(gzip.compress(patch_raw, compresslevel=6)).decode("ascii")
+    if untracked_tar_gz_b64:
+        payload["untracked_tar_gz_b64"] = untracked_tar_gz_b64
+    return payload
+
+
 def call_bridge(
     handshake: dict,
     method: str,
@@ -460,6 +650,8 @@ def call_bridge(
 ) -> tuple[bytes, str]:
     relay_repo = str(handshake.get("registry_repo") or repo).strip()
     transport = (handshake.get("transport") or ("cloudflared" if handshake.get("url") else "github-relay")).lower()
+    if handshake.get("cloudflared_blocked") and handshake.get("relay_fallback", True) and relay_repo and gh_token:
+        transport = "github-relay"
     if transport == "cloudflared":
         url = handshake["url"].rstrip("/") + path
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -490,6 +682,8 @@ def call_bridge(
                         "Warn: cloudflared returned empty/non-JSON response; falling back to github-relay.",
                         file=sys.stderr,
                     )
+                    if handshake.get("run_id"):
+                        save_cached_handshake(str(handshake["run_id"]), {**handshake, "cloudflared_blocked": True})
                 else:
                     return raw_resp, ct_resp
         except urllib.error.HTTPError as err:
@@ -507,6 +701,8 @@ def call_bridge(
                     f"Warn: cloudflared blocked/unavailable (HTTP {err.code}); falling back to github-relay.",
                     file=sys.stderr,
                 )
+                if handshake.get("run_id"):
+                    save_cached_handshake(str(handshake["run_id"]), {**handshake, "cloudflared_blocked": True})
             else:
                 return body, "application/json"
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -515,6 +711,8 @@ def call_bridge(
                     f"Warn: cloudflared unreachable ({exc}); falling back to github-relay.",
                     file=sys.stderr,
                 )
+                if handshake.get("run_id"):
+                    save_cached_handshake(str(handshake["run_id"]), {**handshake, "cloudflared_blocked": True})
             else:
                 raise
 
@@ -566,8 +764,11 @@ def call_bridge(
     assets_url = f"https://api.github.com/repos/{relay_repo}/releases/{rel_id}/assets?per_page=100"
     etag: str | None = None
     deadline = time.time() + timeout + 30
+    poll_idx = 0
     while time.time() < deadline:
-        time.sleep(1.5)
+        sleep_s = RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)]
+        poll_idx += 1
+        time.sleep(sleep_s)
         status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
         if status == 304:
             continue
@@ -614,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--federated", action="store_true", help="Auto-load multi-org pools & workers from repos.yaml")
     parser.add_argument("--config", default="", help="Optional path to repos.yaml for --federated")
     parser.add_argument("--run-id", default="", help="GitHub Actions run ID (optional for pool-list / auto acquire / dispatch)")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass local handshake/transport cache")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # Pool management commands
@@ -675,13 +877,29 @@ def main(argv: list[str] | None = None) -> int:
     p_epage.add_argument("--limit", type=int, default=32768)
 
     # Sync primitives
-    p_sync = sub.add_parser("sync", help="Workspace git sync (git_ref | apply_patch | merge_main | status)")
-    p_sync.add_argument("action", choices=["git_ref", "apply_patch", "merge_main", "status"])
+    p_sync = sub.add_parser("sync", help="Workspace git sync (git_ref | apply_patch | merge_main | status | workspace)")
+    p_sync.add_argument("action", choices=["git_ref", "apply_patch", "merge_main", "status", "workspace"])
     p_sync.add_argument("--target-repo", default="", help="Optional repo slug to switch workspace to before syncing")
     p_sync.add_argument("--ref", default="")
-    p_sync.add_argument("--base-ref", default="main")
+    p_sync.add_argument("--base-ref", default="")
     p_sync.add_argument("--patch-file", default="")
+    p_sync.add_argument("--workdir", default=".", help="Local git repo path for 'sync workspace'")
+    p_sync.add_argument("--no-clean-first", action="store_true", help="Do not clean remote dirty files before applying delta")
     p_sync.add_argument("--check-only", action="store_true")
+
+    p_se = sub.add_parser(
+        "sync-exec",
+        help="1-round-trip: pack local git delta (tracked+untracked, gzipped) -> sync remote -> exec command",
+    )
+    p_se.add_argument("command", help="Command to execute on the warm worker after syncing local edits")
+    p_se.add_argument("--workdir", default=".", help="Local git repository directory (default: .)")
+    p_se.add_argument("--target-repo", default="", help="Target repo slug (auto-detected from origin URL if omitted)")
+    p_se.add_argument("--base-ref", default="", help="Optional local git base ref (defaults to upstream/merge-base/HEAD)")
+    p_se.add_argument("--timeout", type=int, default=180)
+    p_se.add_argument("--cwd", default="")
+    p_se.add_argument("--max-bytes", type=int, default=32768)
+    p_se.add_argument("--offset", type=int, default=None)
+    p_se.add_argument("--no-clean-first", action="store_true")
 
     p_gsync = sub.add_parser("git-sync", help="Legacy alias: fetch and checkout a new ref/SHA")
     p_gsync.add_argument("--target-repo", default="", help="Optional repo slug to switch workspace to before syncing")
@@ -895,6 +1113,8 @@ def main(argv: list[str] | None = None) -> int:
                 res["affinity_tier"] = tier_name
                 active = str(caps.get("repo") or "").strip().lower()
                 res["needs_repo_switch"] = bool(target_repo and active and active != target_repo.lower())
+                if hs.get("run_id") and not args.no_cache:
+                    save_cached_handshake(str(hs["run_id"]), hs)
                 print(json.dumps(res, ensure_ascii=False))
                 return 0
         print(json.dumps({"ok": False, "error": "No matching idle worker available to acquire."}))
@@ -921,11 +1141,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    hs = (
-        fetch_handshake(primary_registry, args.run_id, gh_token)
-        if len(registry_repos) == 1
-        else fetch_handshake_federated(registry_repos, args.run_id, gh_token)
-    )
+    hs = None if args.no_cache else load_cached_handshake(args.run_id)
+    if not hs:
+        hs = (
+            fetch_handshake(primary_registry, args.run_id, gh_token)
+            if len(registry_repos) == 1
+            else fetch_handshake_federated(registry_repos, args.run_id, gh_token)
+        )
+        if hs and not args.no_cache:
+            save_cached_handshake(args.run_id, hs)
     if not hs:
         raise RuntimeError(f"Session handshake session-{args.run_id}.json not found on {', '.join(registry_repos)}")
     bridge_repo = str(hs.get("registry_repo") or primary_registry)
@@ -996,13 +1220,55 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "sync":
-        payload: dict = {"action": args.action, "ref": args.ref, "base_ref": args.base_ref, "check_only": args.check_only}
-        if args.target_repo:
-            payload["repo"] = args.target_repo
-        if args.patch_file:
-            with open(args.patch_file, "rb") as fh:
-                payload["patch_b64"] = base64.b64encode(fh.read()).decode("ascii")
+        if args.action == "workspace":
+            payload = pack_workspace_delta(
+                args.workdir,
+                base_ref=args.base_ref,
+                target_repo=args.target_repo or args.repo,
+                clean_first=not args.no_clean_first,
+            )
+        else:
+            payload = {
+                "action": args.action,
+                "ref": args.ref,
+                "base_ref": args.base_ref or "main",
+                "check_only": args.check_only,
+            }
+            if args.target_repo:
+                payload["repo"] = args.target_repo
+            if args.patch_file:
+                with open(args.patch_file, "rb") as fh:
+                    payload["patch_gz_b64"] = base64.b64encode(
+                        gzip.compress(fh.read(), compresslevel=6)
+                    ).decode("ascii")
         raw, _ = call_bridge(hs, "POST", "/sync", repo=bridge_repo, gh_token=gh_token, payload=payload)
+        print(raw.decode("utf-8"))
+        return 0
+
+    if args.cmd == "sync-exec":
+        delta_payload = pack_workspace_delta(
+            args.workdir,
+            base_ref=args.base_ref,
+            target_repo=args.target_repo or args.repo,
+            clean_first=not args.no_clean_first,
+        )
+        exec_payload: dict = {
+            "cmd": args.command,
+            "timeout_sec": args.timeout,
+            "cwd": args.cwd,
+            "max_bytes": args.max_bytes,
+        }
+        if args.offset is not None:
+            exec_payload["offset"] = args.offset
+        raw, _ = call_bridge(
+            hs,
+            "POST",
+            "/sync-exec",
+            repo=bridge_repo,
+            gh_token=gh_token,
+            payload={"sync": delta_payload, "exec": exec_payload},
+            timeout=args.timeout + 60,
+        )
         print(raw.decode("utf-8"))
         return 0
 
@@ -1145,6 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "shutdown":
         raw, _ = call_bridge(hs, "POST", "/shutdown", repo=bridge_repo, gh_token=gh_token, payload={})
+        invalidate_cached_handshake(args.run_id)
         print(raw.decode("utf-8"))
         return 0
 

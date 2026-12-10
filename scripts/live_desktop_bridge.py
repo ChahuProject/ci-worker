@@ -18,7 +18,9 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import collections
+import gzip
 import hashlib
+import io
 import hmac
 import http.server
 import json
@@ -31,6 +33,7 @@ import signal
 import socketserver
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -66,6 +69,9 @@ DEFAULT_EXEC_MAX_BYTES = 32768
 MAX_EXEC_PAGE_BYTES = 262144
 MAX_FS_READ_BYTES = 262144
 MAX_FS_ARTIFACT_BYTES = 4 * 1024 * 1024
+MAX_DELTA_PATCH_BYTES = 16 * 1024 * 1024
+MAX_DELTA_UNTRACKED_BYTES = 16 * 1024 * 1024
+MAX_DELTA_UNTRACKED_FILES = 500
 EXEC_OUTPUT_HISTORY_LIMIT = 20
 MIN_FREE_DISK_BYTES = 6 * 1024 * 1024 * 1024  # 6 GiB floor before LRU workspace eviction
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
@@ -1928,13 +1934,10 @@ class BridgeState:
             return {"ok": True, "action": "git_ref", "head": head, "ref": ref, "active_repo": self.active_repo, "warm_repos": sorted(self.repo_workspaces.keys())}
 
         if action == "apply_patch":
-            if payload.get("patch_b64"):
-                patch_text = base64.b64decode(str(payload["patch_b64"])).decode("utf-8")
-            else:
-                patch_text = str(payload.get("patch") or "")
-            if not patch_text.strip():
-                raise ValueError("'patch' or 'patch_b64' is required for apply_patch.")
-            argv = ["git", "apply", "--whitespace=nowarn"]
+            patch_bytes = self._decode_patch_payload(payload)
+            if not patch_bytes.strip():
+                raise ValueError("'patch', 'patch_b64', or 'patch_gz_b64' is required for apply_patch.")
+            argv = ["git", "apply", "--binary", "--whitespace=nowarn"]
             if payload.get("check_only"):
                 argv.append("--check")
             if payload.get("reverse"):
@@ -1943,23 +1946,144 @@ class BridgeState:
                 argv.append("--3way")
             proc = subprocess.run(
                 argv,
-                input=patch_text,
+                input=patch_bytes,
                 cwd=self.workspace_dir,
                 env=env,
                 capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=60,
             )
             if proc.returncode != 0:
-                raise RuntimeError(f"git apply failed: {proc.stderr.strip()}")
+                stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git apply failed: {stderr_text}")
             porcelain = self._git_porcelain(env)
             return {
                 "ok": True,
                 "action": "apply_patch",
                 "check_only": bool(payload.get("check_only")),
+                "patch_bytes": len(patch_bytes),
                 "porcelain": porcelain,
+            }
+
+        if action == "workspace_delta":
+            t0 = time.monotonic()
+            base_sha = str(payload.get("base_sha") or "").strip()
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+            ).strip()
+            fetched_base = False
+            if base_sha and head != base_sha:
+                if not re.fullmatch(r"[A-Za-z0-9._/@-]+", base_sha):
+                    raise ValueError(f"Unsafe base_sha: {base_sha!r}")
+                cat_proc = subprocess.run(
+                    ["git", "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if cat_proc.returncode == 0:
+                    co_target = base_sha
+                else:
+                    self._git_fetch_ref(base_sha, env=env, remote=str(payload.get("remote") or ""))
+                    co_target = "FETCH_HEAD"
+                    fetched_base = True
+                co_proc = subprocess.run(
+                    ["git", "checkout", "--force", co_target],
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+                if co_proc.returncode != 0:
+                    raise RuntimeError(f"git checkout base_sha failed: {co_proc.stderr.strip()}")
+                head = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+                ).strip()
+
+            clean_first = bool(payload.get("clean_first", True))
+            if clean_first:
+                # Only revert tracked files that actually differ from HEAD so unchanged files
+                # keep their exact mtimes and Cargo incremental fingerprints stay 100% hot.
+                diff_names = subprocess.run(
+                    ["git", "diff", "--name-only", "-z", "HEAD"],
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if diff_names.returncode == 0 and diff_names.stdout:
+                    dirty_tracked = [
+                        x.decode("utf-8", errors="surrogateescape")
+                        for x in diff_names.stdout.split(b"\x00")
+                        if x
+                    ]
+                    if dirty_tracked:
+                        # Unstage any staged changes first (index only, does not touch working tree mtimes).
+                        subprocess.run(
+                            ["git", "reset", "-q", "HEAD", "--", *dirty_tracked],
+                            cwd=self.workspace_dir,
+                            env=env,
+                            capture_output=True,
+                            timeout=60,
+                        )
+                        co_dirty = subprocess.run(
+                            ["git", "checkout", "HEAD", "--", *dirty_tracked],
+                            cwd=self.workspace_dir,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=60,
+                        )
+                        if co_dirty.returncode != 0:
+                            raise RuntimeError(f"git checkout dirty files failed: {co_dirty.stderr.strip()}")
+                clean_proc = subprocess.run(
+                    ["git", "clean", "-fd", "-e", "target"],
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                )
+                if clean_proc.returncode != 0:
+                    raise RuntimeError(f"git clean failed: {clean_proc.stderr.strip()}")
+
+            patch_bytes = self._decode_patch_payload(payload)
+            if patch_bytes.strip():
+                apply_proc = subprocess.run(
+                    ["git", "apply", "--binary", "--whitespace=nowarn"],
+                    input=patch_bytes,
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    timeout=60,
+                )
+                if apply_proc.returncode != 0:
+                    stderr_text = apply_proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"git apply failed: {stderr_text}")
+
+            untracked_files: list[str] = []
+            if payload.get("untracked_tar_gz_b64"):
+                untracked_files = self._extract_untracked_tar_gz(str(payload["untracked_tar_gz_b64"]))
+
+            porcelain = self._git_porcelain(env)
+            return {
+                "ok": True,
+                "action": "workspace_delta",
+                "head": head,
+                "fetched_base": fetched_base,
+                "patch_bytes": len(patch_bytes),
+                "untracked_count": len(untracked_files),
+                "untracked_files": untracked_files[:50],
+                "active_repo": self.active_repo,
+                "dirty_files": porcelain[:100],
+                "duration_ms": int((time.monotonic() - t0) * 1000),
             }
 
         if action == "merge_main":
@@ -2012,6 +2136,118 @@ class BridgeState:
             }
 
         raise ValueError(f"Unknown sync action: {action!r}")
+
+    @staticmethod
+    def _decode_patch_payload(payload: dict) -> bytes:
+        if payload.get("patch_gz_b64"):
+            compressed = base64.b64decode(str(payload["patch_gz_b64"]))
+            raw = gzip.decompress(compressed)
+        elif payload.get("patch_b64"):
+            raw = base64.b64decode(str(payload["patch_b64"]))
+        else:
+            raw = str(payload.get("patch") or "").encode("utf-8")
+        if len(raw) > MAX_DELTA_PATCH_BYTES:
+            raise ValueError(f"Decoded patch exceeds {MAX_DELTA_PATCH_BYTES} bytes limit (got {len(raw)})")
+        return raw
+
+    def _extract_untracked_tar_gz(self, tar_gz_b64: str) -> list[str]:
+        raw = base64.b64decode(tar_gz_b64)
+        extracted: list[str] = []
+        total_bytes = 0
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not (member.isfile() or member.isdir()):
+                    raise ValueError(f"Unsupported tar member type for untracked sync: {member.name!r}")
+                raw_rel = member.name.replace("\\", "/")
+                if raw_rel.startswith("/") or ".." in raw_rel.split("/"):
+                    raise ValueError(f"Unsafe path in untracked archive: {member.name!r}")
+                rel = raw_rel
+                while rel.startswith("./"):
+                    rel = rel[2:]
+                if not rel or rel == ".":
+                    continue
+                top = rel.split("/", 1)[0]
+                if top in (".git", "target"):
+                    raise ValueError(f"Refusing to write protected path in untracked archive: {rel!r}")
+                dest = self._resolve_workspace_path(rel)
+                if member.isdir():
+                    os.makedirs(dest, exist_ok=True)
+                    continue
+                if len(extracted) >= MAX_DELTA_UNTRACKED_FILES:
+                    raise ValueError(f"Untracked file count exceeds limit ({MAX_DELTA_UNTRACKED_FILES})")
+                if member.size < 0 or (total_bytes + member.size) > MAX_DELTA_UNTRACKED_BYTES:
+                    raise ValueError(
+                        f"Untracked files total size exceeds {MAX_DELTA_UNTRACKED_BYTES} bytes limit"
+                    )
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                data = fobj.read()
+                total_bytes += len(data)
+                if total_bytes > MAX_DELTA_UNTRACKED_BYTES:
+                    raise ValueError(
+                        f"Untracked files total size exceeds {MAX_DELTA_UNTRACKED_BYTES} bytes limit"
+                    )
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as out_fh:
+                    out_fh.write(data)
+                if os.name != "nt" and (member.mode & 0o111):
+                    try:
+                        os.chmod(dest, 0o755)
+                    except OSError:
+                        pass
+                extracted.append(rel)
+        return extracted
+
+    def run_sync_exec(self, payload: dict) -> dict:
+        """Fused single-round-trip workspace sync followed immediately by command execution."""
+        t0 = time.monotonic()
+        sync_payload = payload.get("sync") if isinstance(payload.get("sync"), dict) else None
+        exec_payload = payload.get("exec") if isinstance(payload.get("exec"), dict) else None
+        if exec_payload is None and payload.get("cmd"):
+            exec_payload = {
+                k: payload[k]
+                for k in ("cmd", "timeout_sec", "cwd", "max_bytes", "offset", "env")
+                if k in payload
+            }
+        if not exec_payload or not str(exec_payload.get("cmd") or "").strip():
+            raise ValueError("'exec.cmd' is required for sync-exec.")
+
+        sync_res: dict | None = None
+        if sync_payload:
+            try:
+                sync_res = self.run_sync(sync_payload)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "stage": "sync",
+                    "error": str(exc),
+                    "sync": None,
+                    "exec": None,
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                }
+            if not sync_res.get("ok"):
+                return {
+                    "ok": False,
+                    "stage": "sync",
+                    "error": str(sync_res.get("error") or "sync returned ok=False"),
+                    "sync": sync_res,
+                    "exec": None,
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                }
+
+        exec_res = self.run_exec(exec_payload)
+        return {
+            "ok": bool(exec_res.get("ok")),
+            "stage": "exec",
+            "sync": sync_res,
+            "exec": exec_res,
+            "exit_code": exec_res.get("exit_code"),
+            "stdout": exec_res.get("stdout", ""),
+            "stderr": exec_res.get("stderr", ""),
+            "exec_id": exec_res.get("exec_id", ""),
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
 
     def run_git_sync(self, payload: dict) -> dict:
         """Backward-compatible wrapper for /git-sync."""
@@ -2326,6 +2562,9 @@ def make_handler(state: BridgeState):
                     return
                 if parsed.path == "/sync":
                     self._send_json(200, state.run_sync(payload))
+                    return
+                if parsed.path == "/sync-exec":
+                    self._send_json(200, state.run_sync_exec(payload))
                     return
                 if parsed.path == "/git-sync":
                     self._send_json(200, state.run_git_sync(payload))
