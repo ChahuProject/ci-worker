@@ -199,16 +199,38 @@ def _gh_api(
         return json.loads(raw.decode("utf-8"))
 
 
-def ensure_session_draft_release(repo: str, token: str) -> dict:
-    """Find or create the private draft release `ci-live-sessions` in TARGET_REPO."""
+def _list_session_draft_releases(repo: str, token: str) -> list[dict]:
+    """Return all `ci-live-sessions` draft releases sorted oldest-first (lowest id)."""
     releases = _gh_api(
         "GET",
-        f"https://api.github.com/repos/{repo}/releases?per_page=30",
+        f"https://api.github.com/repos/{repo}/releases?per_page=100",
         token,
     ) or []
-    for rel in releases:
-        if rel.get("tag_name") == SESSION_RELEASE_TAG and rel.get("draft"):
-            return rel
+    matched = [
+        rel for rel in releases
+        if rel.get("tag_name") == SESSION_RELEASE_TAG and rel.get("draft")
+    ]
+    matched.sort(key=lambda r: int(r.get("id") or 0))
+    return matched
+
+
+def ensure_session_draft_release(repo: str, token: str) -> dict:
+    """Find or create the canonical (oldest) private draft release `ci-live-sessions`."""
+    matched = _list_session_draft_releases(repo, token)
+    if matched:
+        canonical = matched[0]
+        # Best-effort cleanup of empty duplicate draft releases created by concurrent cold starts.
+        for dup in matched[1:]:
+            if not (dup.get("assets") or []):
+                try:
+                    _gh_api(
+                        "DELETE",
+                        f"https://api.github.com/repos/{repo}/releases/{dup['id']}",
+                        token,
+                    )
+                except Exception:
+                    pass
+        return canonical
     payload = json.dumps(
         {
             "tag_name": SESSION_RELEASE_TAG,
@@ -2457,20 +2479,34 @@ def run_github_relay_loop(
 
 
 def cleanup_run_assets(repo: str, token: str, run_id: str) -> None:
-    """Remove all ephemeral session/cmd/resp assets belonging to run_id."""
+    """Remove all ephemeral session/cmd/resp assets belonging to run_id across all draft releases."""
     try:
-        release = ensure_session_draft_release(repo, token)
-        release_id = release["id"]
-        assets = _gh_api(
-            "GET",
-            f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100",
-            token,
-            timeout=20,
-        ) or []
+        releases = _list_session_draft_releases(repo, token)
+        if not releases:
+            releases = [ensure_session_draft_release(repo, token)]
         prefixes = (f"session-{run_id}.", f"cmd-{run_id}-", f"resp-{run_id}-")
-        for a in assets:
-            if str(a.get("name") or "").startswith(prefixes):
-                delete_handshake_asset(repo, token, int(a["id"]))
+        for idx, release in enumerate(releases):
+            release_id = release["id"]
+            assets = _gh_api(
+                "GET",
+                f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100",
+                token,
+                timeout=20,
+            ) or []
+            remaining = len(assets)
+            for a in assets:
+                if str(a.get("name") or "").startswith(prefixes):
+                    delete_handshake_asset(repo, token, int(a["id"]))
+                    remaining -= 1
+            if idx > 0 and remaining <= 0:
+                try:
+                    _gh_api(
+                        "DELETE",
+                        f"https://api.github.com/repos/{repo}/releases/{release_id}",
+                        token,
+                    )
+                except Exception:
+                    pass
     except Exception:
         pass
 

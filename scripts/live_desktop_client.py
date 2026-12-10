@@ -107,50 +107,72 @@ def _download_asset_json(asset_url: str, token: str) -> dict:
         return json.loads(dl_resp.read().decode("utf-8"))
 
 
+def _iter_session_draft_releases(releases: list[dict] | None) -> list[dict]:
+    matched = [
+        r for r in (releases or [])
+        if r.get("tag_name") == SESSION_RELEASE_TAG and r.get("draft")
+    ]
+    matched.sort(key=lambda r: int(r.get("id") or 0))
+    return matched
+
+
 def list_pool_sessions(repo: str, token: str) -> list[dict]:
-    """List all active session-*.json handshakes in TARGET_REPO's ci-live-sessions draft release."""
-    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=30", token) or []
-    rel = next((r for r in releases if r.get("tag_name") == SESSION_RELEASE_TAG and r.get("draft")), None)
-    if not rel:
+    """List all active session-*.json handshakes across all ci-live-sessions draft releases."""
+    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", token) or []
+    matched_rels = _iter_session_draft_releases(releases)
+    if not matched_rels:
         return []
-    sessions = []
-    for asset in rel.get("assets") or []:
-        name = str(asset.get("name") or "")
-        if name.startswith("session-") and name.endswith(".json"):
-            try:
-                hs = _download_asset_json(asset["url"], token)
-                if isinstance(hs, dict):
-                    sessions.append(hs)
-            except Exception:
-                continue
+    by_run_id: dict[str, dict] = {}
+    for rel in matched_rels:
+        for asset in rel.get("assets") or []:
+            name = str(asset.get("name") or "")
+            if name.startswith("session-") and name.endswith(".json"):
+                try:
+                    hs = _download_asset_json(asset["url"], token)
+                except Exception:
+                    continue
+                if not isinstance(hs, dict):
+                    continue
+                rid = str(hs.get("run_id") or name[len("session-"):-len(".json")])
+                prev = by_run_id.get(rid)
+                if prev is None or int(hs.get("updated_at") or hs.get("created_at") or 0) >= int(
+                    prev.get("updated_at") or prev.get("created_at") or 0
+                ):
+                    by_run_id[rid] = hs
+    sessions = list(by_run_id.values())
     sessions.sort(key=lambda s: int(s.get("created_at") or 0), reverse=True)
     return sessions
 
 
 def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
-    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=30", token) or []
+    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", token) or []
     target_name = f"session-{run_id}.json"
-    for rel in releases:
-        if rel.get("tag_name") == SESSION_RELEASE_TAG and rel.get("draft"):
-            for asset in rel.get("assets") or []:
-                if asset.get("name") == target_name:
-                    return _download_asset_json(asset["url"], token)
-    return None
+    best: dict | None = None
+    for rel in _iter_session_draft_releases(releases):
+        for asset in rel.get("assets") or []:
+            if asset.get("name") == target_name:
+                try:
+                    hs = _download_asset_json(asset["url"], token)
+                except Exception:
+                    continue
+                if isinstance(hs, dict):
+                    if best is None or int(hs.get("updated_at") or 0) >= int(best.get("updated_at") or 0):
+                        best = hs
+    return best
 
 
 def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 180) -> dict:
     deadline = time.time() + timeout_sec
-    releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=30"
+    releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
     target_name = f"session-{run_id}.json"
     etag: str | None = None
     while time.time() < deadline:
         status, releases, etag = _gh_json_conditional("GET", releases_url, token, etag=etag)
         if status != 304 and releases:
-            for rel in releases:
-                if rel.get("tag_name") == SESSION_RELEASE_TAG and rel.get("draft"):
-                    for asset in rel.get("assets") or []:
-                        if asset.get("name") == target_name:
-                            return _download_asset_json(asset["url"], token)
+            for rel in _iter_session_draft_releases(releases):
+                for asset in rel.get("assets") or []:
+                    if asset.get("name") == target_name:
+                        return _download_asset_json(asset["url"], token)
         time.sleep(4)
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
@@ -178,7 +200,26 @@ def call_bridge(
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read(), resp.headers.get("Content-Type", "")
+                raw_resp = resp.read()
+                ct_resp = resp.headers.get("Content-Type", "")
+                if ct_resp.lower().startswith("image/"):
+                    return raw_resp, ct_resp
+                is_valid_json = False
+                if raw_resp:
+                    try:
+                        parsed = json.loads(raw_resp.decode("utf-8", errors="replace"))
+                        is_valid_json = isinstance(parsed, dict) and "ok" in parsed
+                    except Exception:
+                        is_valid_json = False
+                if is_valid_json:
+                    return raw_resp, ct_resp
+                if handshake.get("relay_fallback", True) and repo and gh_token:
+                    print(
+                        "Warn: cloudflared returned empty/non-JSON response; falling back to github-relay.",
+                        file=sys.stderr,
+                    )
+                else:
+                    return raw_resp, ct_resp
         except urllib.error.HTTPError as err:
             body = err.read()
             is_bridge_json = False
@@ -209,25 +250,45 @@ def call_bridge(
     req_id = f"{int(time.time() * 1000)}-{secrets.token_hex(3)}"
     rel_id = handshake.get("release_id")
     upload_base = str(handshake.get("upload_base") or "").strip()
+
+    def _resolve_relay_release() -> tuple[int, str]:
+        releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", gh_token) or []
+        matched = _iter_session_draft_releases(releases)
+        for rel in matched:
+            for asset in rel.get("assets") or []:
+                if asset.get("name") == f"session-{run_id}.json":
+                    return rel["id"], str(rel["upload_url"]).split("{", 1)[0]
+        if matched:
+            return matched[0]["id"], str(matched[0]["upload_url"]).split("{", 1)[0]
+        raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {repo}")
+
     if not rel_id or not upload_base:
-        releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=30", gh_token) or []
-        rel = next((r for r in releases if r.get("tag_name") == SESSION_RELEASE_TAG and r.get("draft")), None)
-        if not rel:
-            raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {repo}")
-        rel_id = rel["id"]
-        upload_base = str(rel["upload_url"]).split("{", 1)[0]
+        rel_id, upload_base = _resolve_relay_release()
     cmd_asset_name = f"cmd-{run_id}-{req_id}.json"
     cmd_body = json.dumps(
         {"method": method, "path": path, "payload": payload, "timeout": timeout},
         ensure_ascii=False,
     ).encode("utf-8")
-    _gh_json(
-        "POST",
-        f"{upload_base}?name={urllib.parse.quote(cmd_asset_name)}",
-        gh_token,
-        body=cmd_body,
-        content_type="application/json",
-    )
+    try:
+        _gh_json(
+            "POST",
+            f"{upload_base}?name={urllib.parse.quote(cmd_asset_name)}",
+            gh_token,
+            body=cmd_body,
+            content_type="application/json",
+        )
+    except urllib.error.HTTPError as post_err:
+        if post_err.code == 404:
+            rel_id, upload_base = _resolve_relay_release()
+            _gh_json(
+                "POST",
+                f"{upload_base}?name={urllib.parse.quote(cmd_asset_name)}",
+                gh_token,
+                body=cmd_body,
+                content_type="application/json",
+            )
+        else:
+            raise
 
     resp_prefix = f"resp-{run_id}-{req_id}."
     assets_url = f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100"
@@ -375,6 +436,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("shutdown", help="Cleanly terminate the live-devbox session")
 
     args = parser.parse_args(argv)
+    repo_name = args.repo.split("/", 1)[-1].strip().lower()
+    if repo_name == "ci-worker" or repo_name.startswith("ci-worker-"):
+        print(
+            f"Error: --repo must be the target repository (e.g. DuntingProject/dunting), "
+            f"not the ci-worker proxy repository ({args.repo}).",
+            file=sys.stderr,
+        )
+        return 2
     gh_token = load_gh_token()
 
     if args.cmd == "pool-list":

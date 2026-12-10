@@ -893,5 +893,113 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
         self.assertEqual(deleted, [1, 2, 3])
 
 
+    def test_ensure_session_draft_release_picks_oldest_and_cleans_empty_dups(self) -> None:
+        deleted_urls: list[str] = []
+
+        def fake_gh_api(method, url, token, **kwargs):
+            if method == "GET" and "/releases?" in url:
+                return [
+                    {"id": 300, "tag_name": "ci-live-sessions", "draft": True, "assets": []},
+                    {"id": 100, "tag_name": "ci-live-sessions", "draft": True, "assets": [{"id": 1, "name": "session-1.json"}]},
+                    {"id": 200, "tag_name": "ci-live-sessions", "draft": True, "assets": [{"id": 2, "name": "session-2.json"}]},
+                ]
+            if method == "DELETE":
+                deleted_urls.append(url)
+                return None
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        with mock.patch.object(live_desktop_bridge, "_gh_api", side_effect=fake_gh_api):
+            rel = live_desktop_bridge.ensure_session_draft_release("o/r", "tok")
+        self.assertEqual(rel["id"], 100)
+        self.assertEqual(deleted_urls, ["https://api.github.com/repos/o/r/releases/300"])
+
+    def test_client_list_pool_sessions_merges_multiple_draft_releases_and_dedups(self) -> None:
+        import live_desktop_client
+
+        releases = [
+            {
+                "id": 200,
+                "tag_name": "ci-live-sessions",
+                "draft": True,
+                "assets": [
+                    {"id": 11, "name": "session-1001.json", "url": "https://api.github.com/asset/11"},
+                    {"id": 12, "name": "session-1002.json", "url": "https://api.github.com/asset/12"},
+                ],
+            },
+            {
+                "id": 100,
+                "tag_name": "ci-live-sessions",
+                "draft": True,
+                "assets": [
+                    {"id": 10, "name": "session-1001.json", "url": "https://api.github.com/asset/10"},
+                ],
+            },
+        ]
+        asset_map = {
+            "https://api.github.com/asset/10": {"run_id": "1001", "created_at": 100, "updated_at": 150, "pool_state": "idle"},
+            "https://api.github.com/asset/11": {"run_id": "1001", "created_at": 100, "updated_at": 250, "pool_state": "leased"},
+            "https://api.github.com/asset/12": {"run_id": "1002", "created_at": 200, "updated_at": 210, "pool_state": "idle"},
+        }
+        with mock.patch.object(live_desktop_client, "_gh_json", return_value=releases),              mock.patch.object(live_desktop_client, "_download_asset_json", side_effect=lambda u, _t: asset_map[u]):
+            sessions = live_desktop_client.list_pool_sessions("o/r", "tok")
+        self.assertEqual([s["run_id"] for s in sessions], ["1002", "1001"])
+        self.assertEqual(sessions[1]["pool_state"], "leased")
+
+    def test_client_cloudflared_falls_back_on_empty_http_200_and_rejects_ci_worker_repo(self) -> None:
+        import live_desktop_client
+
+        self.assertEqual(live_desktop_client.main(["--repo", "DuntingProject/ci-worker", "pool-list"]), 2)
+        self.assertEqual(live_desktop_client.main(["--repo", "Org/ci-worker-foo", "pool-list"]), 2)
+
+        handshake = {
+            "run_id": "9999",
+            "transport": "cloudflared",
+            "relay_fallback": True,
+            "url": "https://flaky.trycloudflare.com",
+            "token": "secret",
+            "release_id": 123,
+            "upload_base": "https://uploads.github.com/repos/o/r/releases/123/assets",
+        }
+        uploaded: list[str] = []
+
+        class _Empty200Resp:
+            headers = {"Content-Type": "text/html"}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b""
+
+        class _FakeRelayResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b'{"ok": true, "via": "relay-after-empty-200"}'
+
+        class _FakeOpener:
+            def open(self, req, timeout=60):
+                return _FakeRelayResp()
+
+        def fake_gh_json(method, url, token, **kwargs):
+            if method == "POST":
+                uploaded.append(url)
+                return {"id": 1}
+            return {}
+
+        def fake_cond(method, url, token, etag=None):
+            cmd_name = uploaded[0].split("name=")[-1]
+            req_id = cmd_name[len("cmd-9999-"):-len(".json")]
+            return 200, [{"id": 79, "name": f"resp-9999-{req_id}.json", "url": "https://api.github.com/asset/79"}], '"e3"'
+
+        with mock.patch("urllib.request.urlopen", return_value=_Empty200Resp()),              mock.patch.object(live_desktop_client, "_gh_json", side_effect=fake_gh_json),              mock.patch.object(live_desktop_client, "_gh_json_conditional", side_effect=fake_cond),              mock.patch("urllib.request.build_opener", return_value=_FakeOpener()),              mock.patch("time.sleep"):
+            raw, ct = live_desktop_client.call_bridge(
+                handshake, "GET", "/status", repo="o/r", gh_token="tok", timeout=10
+            )
+            self.assertEqual(ct, "application/json")
+            self.assertEqual(json.loads(raw.decode("utf-8"))["via"], "relay-after-empty-200")
+
 if __name__ == "__main__":
     unittest.main()
