@@ -5,8 +5,10 @@ Uses `openssl dgst -sha256 -sign` to sign RS256 JWTs without third-party Python
 packages. Intended for long-running ci-worker sessions (up to 330 minutes) where
 a single GitHub App installation token would otherwise expire after 60 minutes.
 
-Falls back cleanly to a static TARGET_TOKEN when TARGET_APP_ID or
-TARGET_APP_PRIVATE_KEY is unset.
+Supports multi-organization federation via per-owner installation token caching
+(`TokenProvider.get_token_for_repo`), falling back cleanly to a static
+TARGET_TOKEN when TARGET_APP_ID or TARGET_APP_PRIVATE_KEY is unset or when the
+App is not installed on a target organization.
 """
 from __future__ import annotations
 
@@ -150,7 +152,7 @@ def mint_installation_token(
 
 
 class TokenProvider:
-    """Thread-safe token provider that auto-refreshes GitHub App installation tokens."""
+    """Thread-safe token provider that auto-refreshes GitHub App installation tokens across organizations."""
 
     def __init__(
         self,
@@ -171,10 +173,16 @@ class TokenProvider:
         # If an initial static token was already minted by actions/create-github-app-token,
         # treat it as minted now so we refresh before its 60-minute expiry.
         self._minted_at = time.monotonic() if self._static_token else 0.0
+        # Per-owner cache for cross-org federated repos: owner_lower -> (token, minted_at)
+        self._owner_tokens: dict[str, tuple[str, float]] = {}
 
     @property
     def can_refresh(self) -> bool:
         return bool(self._app_id and self._private_key_pem and self._target_repo)
+
+    @property
+    def has_app_credentials(self) -> bool:
+        return bool(self._app_id and self._private_key_pem)
 
     def get_token(self, *, force_refresh: bool = False) -> str:
         with self._lock:
@@ -197,8 +205,40 @@ class TokenProvider:
                         raise
             return self._cached_token
 
+    def get_token_for_repo(self, repo: str, *, force_refresh: bool = False) -> str:
+        """Return an installation token for any org/repo, falling back to static_token when unavailable."""
+        slug = (repo or "").strip()
+        if not slug or "/" not in slug:
+            return self.get_token(force_refresh=force_refresh)
+        owner = slug.split("/", 1)[0].strip().lower()
+        home_owner = self._target_repo.split("/", 1)[0].strip().lower() if "/" in self._target_repo else ""
+        if home_owner and owner == home_owner:
+            return self.get_token(force_refresh=force_refresh)
+
+        if not self.has_app_credentials:
+            return self._static_token
+
+        with self._lock:
+            now = time.monotonic()
+            cached = self._owner_tokens.get(owner)
+            if not force_refresh and cached and cached[0] and (now - cached[1]) < self._refresh_interval_sec:
+                return cached[0]
+            try:
+                tok = mint_installation_token(self._app_id, self._private_key_pem, slug)
+                self._owner_tokens[owner] = (tok, now)
+                return tok
+            except Exception:
+                if cached and cached[0]:
+                    return cached[0]
+                if self._static_token:
+                    return self._static_token
+                raise
+
     def known_secrets(self) -> list[str]:
         """Return currently held secret values for log redaction."""
         with self._lock:
             vals = [v for v in (self._static_token, self._cached_token) if v]
+            for tok, _ in self._owner_tokens.values():
+                if tok:
+                    vals.append(tok)
             return list(dict.fromkeys(vals))

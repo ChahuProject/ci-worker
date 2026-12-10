@@ -67,6 +67,18 @@ MAX_EXEC_PAGE_BYTES = 262144
 MAX_FS_READ_BYTES = 262144
 MAX_FS_ARTIFACT_BYTES = 4 * 1024 * 1024
 EXEC_OUTPUT_HISTORY_LIMIT = 20
+MIN_FREE_DISK_BYTES = 6 * 1024 * 1024 * 1024  # 6 GiB floor before LRU workspace eviction
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def validate_repo_slug(repo: str) -> str:
+    slug = (repo or "").strip()
+    if not REPO_SLUG_RE.fullmatch(slug):
+        raise ValueError(f"Invalid repository slug: {repo!r} (expected 'owner/repo')")
+    owner, name = slug.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or ".." in slug:
+        raise ValueError(f"Invalid repository slug (path traversal): {repo!r}")
+    return slug
 DEFAULT_LEASE_TTL_SEC = 1800
 DEFAULT_DRAIN_GRACE_SEC = 600
 
@@ -1062,13 +1074,30 @@ class BridgeState:
         enforce_incremental: bool = True,
         drain_grace_sec: int = DEFAULT_DRAIN_GRACE_SEC,
         on_metadata_change: Callable[[dict], None] | None = None,
+        worker_repo: str = "",
+        registry_repo: str = "",
+        token_getter: Callable[[str], str] | None = None,
+        workspaces_root: str = "",
+        min_free_disk_bytes: int = MIN_FREE_DISK_BYTES,
     ) -> None:
         self.workspace_dir = os.path.abspath(workspace_dir)
+        self.home_workspace_dir = self.workspace_dir
         self.bearer_token = bearer_token
         self.idle_timeout_sec = max(1, int(idle_timeout_sec))
         self.max_duration_sec = max(1, int(max_duration_sec))
-        self.target_repo = target_repo
+        self.target_repo = target_repo.strip()
+        self.home_repo = self.target_repo
+        self.active_repo = self.target_repo
         self.target_token = target_token
+        self.worker_repo = worker_repo.strip()
+        self.registry_repo = (registry_repo or self.target_repo).strip()
+        self.token_getter = token_getter
+        self.workspaces_root = (
+            os.path.abspath(workspaces_root)
+            if workspaces_root
+            else os.path.join(os.path.dirname(self.home_workspace_dir), "workspaces")
+        )
+        self.min_free_disk_bytes = max(0, int(min_free_disk_bytes))
         self.os_mode = (os_mode or detect_default_os_mode()).strip().lower()
         self.enable_desktop = (self.os_mode == "windows") if enable_desktop is None else bool(enable_desktop)
         self.runner_label = runner_label or ("windows-2025" if self.os_mode == "windows" else "ubuntu-24.04")
@@ -1086,6 +1115,13 @@ class BridgeState:
         self.active_execs: dict[str, subprocess.Popen] = {}
         self.exec_outputs: collections.OrderedDict[str, dict] = collections.OrderedDict()
         self.log_dir = tempfile.mkdtemp(prefix="ci_live_apps_")
+        self.repo_workspaces: dict[str, dict] = {}
+        if self.home_repo:
+            self.repo_workspaces[self.home_repo] = {
+                "path": self.home_workspace_dir,
+                "last_used": self.started_at,
+                "is_home": True,
+            }
 
         # Warm DevBox Pool state machine
         self.pool_state: str = "idle"  # idle | leased | draining
@@ -1097,7 +1133,12 @@ class BridgeState:
 
     def capabilities(self) -> dict:
         return {
-            "repo": self.target_repo,
+            "repo": self.active_repo,
+            "home_repo": self.home_repo,
+            "worker_repo": self.worker_repo,
+            "registry_repo": self.registry_repo,
+            "warm_repos": sorted(self.repo_workspaces.keys()),
+            "federated": True,
             "os": self.os_mode,
             "desktop": self.enable_desktop,
             "runner": self.runner_label,
@@ -1225,15 +1266,24 @@ class BridgeState:
         ttl_sec = min(max(int(payload.get("lease_ttl_sec") or DEFAULT_LEASE_TTL_SEC), 5), 21600)
         req_caps = payload.get("capabilities") if isinstance(payload.get("capabilities"), dict) else {}
 
-        # Check capability constraints first
+        # Check capability constraints first (os/desktop always strict; repo strict only when requested)
         caps = self.capabilities()
-        for key in ("repo", "os", "desktop"):
+        strict_repo = bool(payload.get("strict_repo", False))
+        for key in ("os", "desktop"):
             if key in req_caps and req_caps[key] is not None and req_caps[key] != "":
                 if caps.get(key) != req_caps[key]:
                     raise PoolConflictError(
                         f"Capability mismatch on '{key}': expected {req_caps[key]!r}, got {caps.get(key)!r}",
                         {"capabilities": caps, "pool_state": self.pool_state},
                     )
+        req_repo = str(req_caps.get("repo") or "").strip()
+        if req_repo and strict_repo:
+            warm = caps.get("warm_repos") or []
+            if caps.get("repo") != req_repo and req_repo not in warm:
+                raise PoolConflictError(
+                    f"Capability mismatch on 'repo': expected {req_repo!r}, warm={warm!r}",
+                    {"capabilities": caps, "pool_state": self.pool_state},
+                )
 
         # Reclaim if an existing lease has already expired
         self.reclaim_expired_lease_if_needed()
@@ -1605,12 +1655,167 @@ class BridgeState:
             "max_duration_reached": self.max_duration_reached,
         }
 
+    def _resolve_token_for_repo(self, repo: str) -> str:
+        if self.token_getter:
+            try:
+                tok = self.token_getter(repo)
+                if tok:
+                    return tok
+            except Exception:
+                pass
+        return self.target_token
+
+    def _evict_lru_workspaces_if_needed(self, *, keep_repo: str = "") -> list[str]:
+        evicted: list[str] = []
+        if self.min_free_disk_bytes <= 0:
+            return evicted
+        probe_dir = self.workspaces_root if os.path.isdir(self.workspaces_root) else os.path.dirname(self.home_workspace_dir)
+        while True:
+            try:
+                free_bytes = shutil.disk_usage(probe_dir).free
+            except OSError:
+                break
+            if free_bytes >= self.min_free_disk_bytes:
+                break
+            with self.lock:
+                candidates = [
+                    (1 if info.get("is_home") else 0, float(info.get("last_used") or 0.0), slug, info.get("path", ""))
+                    for slug, info in self.repo_workspaces.items()
+                    if slug != self.active_repo and slug != keep_repo
+                ]
+            if not candidates:
+                break
+            candidates.sort()
+            _, _, victim_slug, victim_path = candidates[0]
+            if victim_path and os.path.isdir(victim_path):
+                shutil.rmtree(victim_path, ignore_errors=True)
+            with self.lock:
+                self.repo_workspaces.pop(victim_slug, None)
+            evicted.append(victim_slug)
+        return evicted
+
+    def switch_repo(self, repo: str, *, ref: str = "", remote_url: str = "") -> dict:
+        """Switch active workspace to another repository (preserving per-repo target/ caches with LRU eviction)."""
+        slug = validate_repo_slug(repo)
+        env = build_sanitized_env({"GIT_TERMINAL_PROMPT": "0"}, enforce_incremental=self.enforce_incremental)
+        evicted: list[str] = []
+        switched = False
+        warm_hit = False
+
+        with self.lock:
+            existing = self.repo_workspaces.get(slug)
+            same_active = slug == self.active_repo
+
+        if same_active and existing and os.path.isdir(existing["path"]):
+            with self.lock:
+                existing["last_used"] = time.time()
+            warm_hit = True
+        elif existing and os.path.isdir(existing["path"]):
+            with self.lock:
+                existing["last_used"] = time.time()
+                self.active_repo = slug
+                self.target_repo = slug
+                self.workspace_dir = existing["path"]
+            switched = True
+            warm_hit = True
+            self._notify_metadata_change()
+        else:
+            evicted = self._evict_lru_workspaces_if_needed(keep_repo=slug)
+            os.makedirs(self.workspaces_root, exist_ok=True)
+            ws_path = os.path.join(self.workspaces_root, slug.replace("/", "__"))
+            if os.path.exists(ws_path):
+                shutil.rmtree(ws_path, ignore_errors=True)
+            clone_url = (remote_url or f"https://github.com/{slug}.git").strip()
+            tok = self._resolve_token_for_repo(slug)
+            secrets_to_mask: list[str] = []
+            argv = ["git"]
+            if tok and clone_url.startswith("https://github.com/"):
+                basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+                secrets_to_mask.extend([tok, basic])
+                argv.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+            argv.extend(["clone", "--depth=1", clone_url, ws_path])
+            proc = subprocess.run(
+                argv,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=240,
+            )
+            if proc.returncode != 0 and secrets_to_mask:
+                # Fallback to unauthenticated clone for public repositories when org-scoped token lacks access.
+                shutil.rmtree(ws_path, ignore_errors=True)
+                proc2 = subprocess.run(
+                    ["git", "clone", "--depth=1", clone_url, ws_path],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=240,
+                )
+                if proc2.returncode == 0:
+                    proc = proc2
+            if proc.returncode != 0:
+                shutil.rmtree(ws_path, ignore_errors=True)
+                err_msg = redact_sensitive(proc.stderr or proc.stdout, secrets_to_mask=secrets_to_mask)
+                raise RuntimeError(
+                    f"Failed to clone {slug} for cross-org workspace switch: {err_msg.strip()}. "
+                    f"Ensure the GitHub App is installed on {slug.split('/', 1)[0]} or TARGET_TOKEN has access."
+                )
+            with self.lock:
+                self.repo_workspaces[slug] = {
+                    "path": ws_path,
+                    "last_used": time.time(),
+                    "is_home": False,
+                }
+                self.active_repo = slug
+                self.target_repo = slug
+                self.workspace_dir = ws_path
+            switched = True
+            self._notify_metadata_change()
+
+        head = ""
+        if ref:
+            self._git_fetch_ref(ref, env=env, remote=remote_url or "")
+            co_proc = subprocess.run(
+                ["git", "checkout", "--force", "FETCH_HEAD"],
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if co_proc.returncode != 0:
+                raise RuntimeError(co_proc.stderr)
+        try:
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
+            ).strip()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "switched": switched,
+            "warm_hit": warm_hit,
+            "active_repo": self.active_repo,
+            "workspace_dir": self.workspace_dir,
+            "head": head,
+            "warm_repos": sorted(self.repo_workspaces.keys()),
+            "evicted": evicted,
+        }
+
     def _git_fetch_ref(self, ref: str, *, env: dict[str, str], remote: str = "") -> None:
         if not re.fullmatch(r"[A-Za-z0-9._/@-]+", ref):
             raise ValueError(f"Unsafe ref characters: {ref!r}")
-        if self.target_repo and self.target_token:
-            basic = base64.b64encode(f"x-access-token:{self.target_token}".encode("utf-8")).decode("ascii")
-            remote_url = f"https://github.com/{self.target_repo}.git"
+        active_repo = self.active_repo or self.target_repo
+        tok = self._resolve_token_for_repo(active_repo) if active_repo else ""
+        if active_repo and tok and not remote:
+            basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+            remote_url = f"https://github.com/{active_repo}.git"
             fetch_proc = subprocess.run(
                 [
                     "git",
@@ -1630,8 +1835,20 @@ class BridgeState:
                 timeout=120,
             )
             if fetch_proc.returncode != 0:
+                fallback_proc = subprocess.run(
+                    ["git", "fetch", "--depth=1", remote_url, ref],
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                )
+                if fallback_proc.returncode == 0:
+                    return
                 raise RuntimeError(
-                    redact_sensitive(fetch_proc.stderr, secrets_to_mask=[self.target_token, basic])
+                    redact_sensitive(fetch_proc.stderr, secrets_to_mask=[tok, basic])
                 )
         else:
             src = remote or "origin"
@@ -1664,8 +1881,11 @@ class BridgeState:
         return [line for line in proc.stdout.splitlines() if line.strip()]
 
     def run_sync(self, payload: dict) -> dict:
-        """Unified sync primitive: git_ref | apply_patch | merge_main | status."""
+        """Unified sync primitive: git_ref | apply_patch | merge_main | status (with optional cross-repo switch)."""
         action = str(payload.get("action") or "git_ref").strip().lower()
+        req_repo = str(payload.get("repo") or "").strip()
+        if req_repo:
+            self.switch_repo(req_repo, remote_url=str(payload.get("remote_url") or ""))
         env = build_sanitized_env({"GIT_TERMINAL_PROMPT": "0"}, enforce_incremental=self.enforce_incremental)
 
         if action == "status":
@@ -1705,7 +1925,7 @@ class BridgeState:
             head = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
             ).strip()
-            return {"ok": True, "action": "git_ref", "head": head, "ref": ref}
+            return {"ok": True, "action": "git_ref", "head": head, "ref": ref, "active_repo": self.active_repo, "warm_repos": sorted(self.repo_workspaces.keys())}
 
         if action == "apply_patch":
             if payload.get("patch_b64"):
@@ -1972,6 +2192,11 @@ class BridgeState:
             "enable_desktop": self.enable_desktop,
             "cargo_incremental": self.enforce_incremental,
             "workspace_dir": self.workspace_dir,
+            "active_repo": self.active_repo,
+            "home_repo": self.home_repo,
+            "worker_repo": self.worker_repo,
+            "registry_repo": self.registry_repo,
+            "warm_repos": sorted(self.repo_workspaces.keys()),
             "head": head,
             "uptime_sec": round(now - self.started_at, 1),
             "idle_timeout_sec": self.idle_timeout_sec,
@@ -2104,6 +2329,16 @@ def make_handler(state: BridgeState):
                     return
                 if parsed.path == "/git-sync":
                     self._send_json(200, state.run_git_sync(payload))
+                    return
+                if parsed.path == "/repo/switch":
+                    self._send_json(
+                        200,
+                        state.switch_repo(
+                            str(payload.get("repo") or ""),
+                            ref=str(payload.get("ref") or ""),
+                            remote_url=str(payload.get("remote_url") or ""),
+                        ),
+                    )
                     return
                 if parsed.path == "/fs":
                     self._send_json(200, state.run_fs(payload))
@@ -2515,11 +2750,16 @@ def prune_stale_session_assets(
     repo: str,
     token: str,
     *,
+    worker_repo: str = "",
+    worker_token: str = "",
+    shared_registry: bool = False,
     current_run_id: str = "",
     max_runs_to_check: int = 10,
 ) -> list[str]:
     """Best-effort sweep of zombie session/cmd/resp assets left by hard-killed (OOM/evicted) runs."""
     pruned: list[str] = []
+    runs_repo = (worker_repo or repo).strip()
+    runs_token = (worker_token or token).strip()
     try:
         release = ensure_session_draft_release(repo, token)
         release_id = release["id"]
@@ -2545,14 +2785,15 @@ def prune_stale_session_assets(
             try:
                 run_info = _gh_api(
                     "GET",
-                    f"https://api.github.com/repos/{repo}/actions/runs/{rid}",
-                    token,
+                    f"https://api.github.com/repos/{runs_repo}/actions/runs/{rid}",
+                    runs_token,
                     timeout=15,
                 )
                 if isinstance(run_info, dict) and run_info.get("status") == "completed":
                     is_dead = True
             except urllib.error.HTTPError as err:
-                if err.code == 404:
+                # In a shared cross-org registry, 404 on our worker_repo means the run belongs to another org's worker.
+                if err.code == 404 and not shared_registry:
                     is_dead = True
             except Exception:
                 continue
@@ -2573,6 +2814,9 @@ def main(argv: list[str] | None = None) -> int:
     max_min = int(os.environ.get("LIVE_DESKTOP_MAX_MINUTES") or "330")
     target_repo = os.environ.get("TARGET_REPO", "").strip()
     target_token = os.environ.get("TARGET_TOKEN", "").strip()
+    worker_repo = (os.environ.get("LIVE_DESKTOP_WORKER_REPO") or os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    registry_repo = os.environ.get("POOL_REGISTRY_REPO", "").strip() or target_repo
+    shared_registry = bool(registry_repo and target_repo and registry_repo.lower() != target_repo.lower())
     run_id = os.environ.get("GITHUB_RUN_ID", "local").strip()
     sha = os.environ.get("LIVE_DESKTOP_SHA", "").strip()
     ref = os.environ.get("LIVE_DESKTOP_REF", "").strip()
@@ -2597,10 +2841,16 @@ def main(argv: list[str] | None = None) -> int:
     if target_repo and (target_token or token_provider.can_refresh):
         target_token = token_provider.get_token()
 
+    def _get_registry_token(*, force_refresh: bool = False) -> str:
+        if not registry_repo:
+            return ""
+        return token_provider.get_token_for_repo(registry_repo, force_refresh=force_refresh)
+
     if "--cleanup-only" in cli_args:
-        if target_repo and target_token and run_id:
-            cleanup_run_assets(target_repo, target_token, run_id)
-            print(f"==> Cleanup-only completed for run '{run_id}'.", flush=True)
+        reg_tok = _get_registry_token() if (registry_repo and (target_token or token_provider.has_app_credentials)) else ""
+        if registry_repo and reg_tok and run_id:
+            cleanup_run_assets(registry_repo, reg_tok, run_id)
+            print(f"==> Cleanup-only completed for run '{run_id}' on '{registry_repo}'.", flush=True)
         return 0
 
     bearer = secrets.token_urlsafe(32)
@@ -2609,14 +2859,14 @@ def main(argv: list[str] | None = None) -> int:
     asset_name = f"session-{run_id}.json"
 
     def _republish_metadata(pool_meta: dict) -> None:
-        tok = token_provider.get_token() if (target_repo and (target_token or token_provider.can_refresh)) else ""
-        if not target_repo or not tok or not handshake_base:
+        tok = _get_registry_token() if (registry_repo and (target_token or token_provider.has_app_credentials)) else ""
+        if not registry_repo or not tok or not handshake_base:
             return
         with publish_lock:
             merged = dict(handshake_base)
             merged.update(pool_meta)
             merged["updated_at"] = int(time.time())
-            publish_handshake_asset(target_repo, tok, asset_name, merged)
+            publish_handshake_asset(registry_repo, tok, asset_name, merged)
 
     state = BridgeState(
         workspace_dir=workspace_dir,
@@ -2631,6 +2881,9 @@ def main(argv: list[str] | None = None) -> int:
         run_id=run_id,
         enforce_incremental=enforce_incremental,
         on_metadata_change=_republish_metadata,
+        worker_repo=worker_repo,
+        registry_repo=registry_repo,
+        token_getter=token_provider.get_token_for_repo,
     )
 
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
@@ -2683,39 +2936,47 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         handshake = {**handshake_base, **state.pool_metadata()}
-        publish_handshake_asset(target_repo, token_provider.get_token(), asset_name, handshake)
+        reg_token = _get_registry_token()
+        publish_handshake_asset(registry_repo, reg_token, asset_name, handshake)
         print(
-            f"==> Published private handshake asset '{asset_name}' to draft release '{SESSION_RELEASE_TAG}'.",
+            f"==> Published private handshake asset '{asset_name}' to '{registry_repo}' draft release '{SESSION_RELEASE_TAG}'.",
             flush=True,
         )
         print(
-            f"==> Session READY (pool_state=idle, transport={effective_transport}, "
-            f"relay_fallback={relay_fallback}, idle_timeout={idle_min}m, max_duration={max_min}m).",
+            f"==> Session READY (pool_state=idle, worker={worker_repo or '-'}, registry={registry_repo}, "
+            f"transport={effective_transport}, relay_fallback={relay_fallback}, idle_timeout={idle_min}m, max_duration={max_min}m).",
             flush=True,
         )
         threading.Thread(
             target=prune_stale_session_assets,
-            args=(target_repo, token_provider.get_token()),
-            kwargs={"current_run_id": run_id},
+            args=(registry_repo, reg_token),
+            kwargs={
+                "worker_repo": worker_repo or target_repo,
+                "worker_token": token_provider.get_token_for_repo(worker_repo or target_repo)
+                if (worker_repo or target_repo)
+                else reg_token,
+                "shared_registry": shared_registry,
+                "current_run_id": run_id,
+            },
             daemon=True,
         ).start()
 
         if relay_fallback:
             run_github_relay_loop(
                 state,
-                repo=target_repo,
-                token=token_provider.get_token(),
+                repo=registry_repo,
+                token=reg_token,
                 run_id=run_id,
                 local_port=actual_port,
                 bearer=bearer,
-                token_getter=token_provider.get_token if token_provider.can_refresh else None,
+                token_getter=_get_registry_token if token_provider.has_app_credentials else None,
             )
         else:
             state.shutdown_event.wait()
         print(f"==> Live-devbox session stopping (reason: {state.shutdown_reason or 'done'}).", flush=True)
     finally:
-        if target_repo and (target_token or token_provider.can_refresh):
-            cleanup_run_assets(target_repo, token_provider.get_token(), run_id)
+        if registry_repo and (target_token or token_provider.has_app_credentials):
+            cleanup_run_assets(registry_repo, _get_registry_token(), run_id)
             print("==> Cleaned up ephemeral private session assets.", flush=True)
         state.stop_all_apps()
         server.shutdown()

@@ -337,6 +337,8 @@ jobs:
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
           TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          LIVE_DESKTOP_WORKER_REPO: ${{ github.repository }}
+          POOL_REGISTRY_REPO: ${{ vars.POOL_REGISTRY_REPO || secrets.POOL_REGISTRY_REPO || '' }}
           LIVE_DESKTOP_SHA: ${{ needs.resolve.outputs.sha }}
           LIVE_DESKTOP_REF: ${{ needs.resolve.outputs.ref }}
           LIVE_DESKTOP_OS_MODE: linux
@@ -359,6 +361,8 @@ jobs:
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
           TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          LIVE_DESKTOP_WORKER_REPO: ${{ github.repository }}
+          POOL_REGISTRY_REPO: ${{ vars.POOL_REGISTRY_REPO || secrets.POOL_REGISTRY_REPO || '' }}
           LIVE_DESKTOP_SHA: ${{ needs.resolve.outputs.sha }}
           LIVE_DESKTOP_REF: ${{ needs.resolve.outputs.ref }}
           LIVE_DESKTOP_OS_MODE: windows
@@ -382,6 +386,8 @@ jobs:
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
           TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          LIVE_DESKTOP_WORKER_REPO: ${{ github.repository }}
+          POOL_REGISTRY_REPO: ${{ vars.POOL_REGISTRY_REPO || secrets.POOL_REGISTRY_REPO || '' }}
         run: python3 ../worker/scripts/live_desktop_bridge.py --cleanup-only
       - name: Cleanup ephemeral session assets on exit (Windows)
         if: always() && needs.resolve.outputs.os_mode == 'windows'
@@ -392,6 +398,8 @@ jobs:
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
           TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          LIVE_DESKTOP_WORKER_REPO: ${{ github.repository }}
+          POOL_REGISTRY_REPO: ${{ vars.POOL_REGISTRY_REPO || secrets.POOL_REGISTRY_REPO || '' }}
         run: python ..\worker\scripts\live_desktop_bridge.py --cleanup-only
       - name: Save third-party Cargo dependency cache on exit (never caches workspace incremental)
         if: always() && needs.resolve.outputs.rust_cache == 'true' && hashFiles('target/Cargo.lock') != '' && steps.cargo-deps-cache.outputs.cache-hit != 'true'

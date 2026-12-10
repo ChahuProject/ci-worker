@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Zero-dependency CLI client for driving ci-worker Warm DevBox Pool & live-desktop sessions.
 
-Discovers ephemeral session handshakes from TARGET_REPO's private draft release
-(`ci-live-sessions`) using GH_TOKEN / ~/.config/gh_token, and drives Linux & Windows
-workers via github-relay (default) or cloudflared HTTPS tunnel.
+Supports both single-repository pools and federated multi-organization pools:
+- Discovers ephemeral session handshakes from one or more private draft releases
+  (`ci-live-sessions`) using GH_TOKEN / ~/.config/gh_token.
+- Ranks idle workers across organizations by affinity (active repo > warm repo > cross-org borrow).
+- Dispatches new warm workers to the least-loaded organization's `ci-worker` repository.
+- Drives Linux & Windows workers via cloudflared HTTPS tunnel (primary) or ETag-backed github-relay.
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import urllib.parse
 import urllib.request
 
 SESSION_RELEASE_TAG = "ci-live-sessions"
+DEFAULT_PER_ORG_SOFT_LIMIT = 18
 UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 
 
@@ -35,6 +39,84 @@ def load_gh_token() -> str:
     if os.path.exists(path):
         return open(path, encoding="utf-8").read().strip()
     raise RuntimeError("No GitHub token found in GH_TOKEN, GITHUB_TOKEN, or ~/.config/gh_token")
+
+
+def _strip_yaml_scalar(val: str) -> str:
+    s = val.split("#", 1)[0].strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1].strip()
+    return s
+
+
+def load_federation_config(config_path: str = "") -> dict:
+    """Zero-dependency loader for `federation_pool` and `ci_workers` from pengj-cloud-agent's repos.yaml."""
+    candidates = []
+    if config_path:
+        candidates.append(os.path.expanduser(config_path))
+    env_path = os.environ.get("PENGJ_REPOS_YAML", "").strip()
+    if env_path:
+        candidates.append(os.path.expanduser(env_path))
+    candidates.append(os.path.expanduser("~/workspace/pengj-cloud-agent/config/repos.yaml"))
+
+    chosen = next((p for p in candidates if p and os.path.isfile(p)), "")
+    result: dict = {
+        "config_path": chosen,
+        "registry_repos": [],
+        "worker_repos": [],
+        "per_org_soft_limit": DEFAULT_PER_ORG_SOFT_LIMIT,
+    }
+    if not chosen:
+        return result
+
+    with open(chosen, encoding="utf-8") as fh:
+        lines = fh.readlines()
+
+    section = ""
+    subkey = ""
+    ci_workers: list[str] = []
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            subkey = ""
+            if stripped.endswith(":"):
+                section = stripped[:-1].strip()
+            else:
+                section = ""
+            continue
+        if section == "ci_workers" and indent == 2 and ":" in stripped and not stripped.startswith("- "):
+            _, v = stripped.split(":", 1)
+            val = _strip_yaml_scalar(v)
+            if "/" in val:
+                ci_workers.append(val)
+        elif section == "federation_pool":
+            if indent == 2 and ":" in stripped and not stripped.startswith("- "):
+                k, v = stripped.split(":", 1)
+                key = k.strip()
+                val = _strip_yaml_scalar(v)
+                if key == "per_org_soft_limit" and val.isdigit():
+                    result["per_org_soft_limit"] = int(val)
+                    subkey = ""
+                elif key in ("registry_repos", "worker_repos"):
+                    subkey = key
+                    if val.startswith("[") and val.endswith("]"):
+                        items = [_strip_yaml_scalar(x) for x in val[1:-1].split(",")]
+                        result[key].extend([x for x in items if "/" in x])
+                        subkey = ""
+                else:
+                    subkey = ""
+            elif indent >= 4 and stripped.startswith("- ") and subkey in ("registry_repos", "worker_repos"):
+                item = _strip_yaml_scalar(stripped[2:])
+                if "/" in item:
+                    result[subkey].append(item)
+
+    if not result["worker_repos"] and ci_workers:
+        result["worker_repos"] = ci_workers
+    result["registry_repos"] = list(dict.fromkeys(result["registry_repos"]))
+    result["worker_repos"] = list(dict.fromkeys(result["worker_repos"]))
+    return result
 
 
 def _gh_json_conditional(
@@ -133,6 +215,7 @@ def list_pool_sessions(repo: str, token: str) -> list[dict]:
                     continue
                 if not isinstance(hs, dict):
                     continue
+                hs.setdefault("registry_repo", repo)
                 rid = str(hs.get("run_id") or name[len("session-"):-len(".json")])
                 prev = by_run_id.get(rid)
                 if prev is None or int(hs.get("updated_at") or hs.get("created_at") or 0) >= int(
@@ -142,6 +225,179 @@ def list_pool_sessions(repo: str, token: str) -> list[dict]:
     sessions = list(by_run_id.values())
     sessions.sort(key=lambda s: int(s.get("created_at") or 0), reverse=True)
     return sessions
+
+
+def list_federated_pool_sessions(registry_repos: list[str], token: str) -> list[dict]:
+    """Aggregate active warm workers across multiple organization registry repositories."""
+    unique_repos = list(dict.fromkeys([r.strip() for r in registry_repos if r and r.strip()]))
+    by_key: dict[tuple[str, str], dict] = {}
+    for reg_repo in unique_repos:
+        try:
+            items = list_pool_sessions(reg_repo, token)
+        except Exception as exc:
+            print(f"Warn: failed to list pool sessions from {reg_repo}: {exc}", file=sys.stderr)
+            continue
+        for hs in items:
+            hs_copy = dict(hs)
+            hs_copy["registry_repo"] = str(hs_copy.get("registry_repo") or reg_repo)
+            caps = hs_copy.get("capabilities") or {}
+            worker_repo = str(caps.get("worker_repo") or reg_repo)
+            rid = str(hs_copy.get("run_id") or "")
+            key = (worker_repo.lower(), rid)
+            prev = by_key.get(key)
+            if prev is None or int(hs_copy.get("updated_at") or hs_copy.get("created_at") or 0) >= int(
+                prev.get("updated_at") or prev.get("created_at") or 0
+            ):
+                by_key[key] = hs_copy
+    sessions = list(by_key.values())
+    sessions.sort(key=lambda s: int(s.get("created_at") or 0), reverse=True)
+    return sessions
+
+
+def rank_acquire_candidates(
+    sessions: list[dict],
+    *,
+    target_repo: str = "",
+    os_mode: str = "",
+    desktop: str = "",
+    strict_repo: bool = False,
+) -> list[tuple[int, str, dict]]:
+    """Rank idle workers by repository affinity: active_hit (0) > warm_hit (1) > cross_org_borrow (2)."""
+    want_repo = (target_repo or "").strip().lower()
+    want_desktop = desktop == "true" if desktop != "" else None
+    ranked: list[tuple[int, int, str, dict]] = []
+    for s in sessions:
+        if s.get("pool_state", "idle") != "idle" or s.get("max_duration_reached"):
+            continue
+        caps = s.get("capabilities") or {}
+        if os_mode and caps.get("os") != os_mode:
+            continue
+        if want_desktop is not None and bool(caps.get("desktop")) != want_desktop:
+            continue
+
+        active_repo = str(caps.get("repo") or "").strip().lower()
+        home_repo = str(caps.get("home_repo") or "").strip().lower()
+        warm_repos = [str(r).strip().lower() for r in (caps.get("warm_repos") or []) if r]
+
+        if not want_repo or active_repo == want_repo:
+            tier = 0
+            tier_name = "active_hit"
+        elif want_repo in warm_repos or (home_repo and home_repo == want_repo):
+            tier = 1
+            tier_name = "warm_hit"
+        else:
+            if strict_repo:
+                continue
+            tier = 2
+            tier_name = "cross_org_borrow"
+
+        created = int(s.get("created_at") or 0)
+        ranked.append((tier, -created, tier_name, s))
+
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [(tier, tier_name, s) for tier, _, tier_name, s in ranked]
+
+
+def query_worker_loads(worker_repos: list[str], token: str) -> list[dict]:
+    """Query active (in_progress + queued) live-desktop.yml run counts across candidate ci-worker repos."""
+    loads: list[dict] = []
+    for w_repo in list(dict.fromkeys([w.strip() for w in worker_repos if w and w.strip()])):
+        try:
+            in_prog = _gh_json(
+                "GET",
+                f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?status=in_progress&per_page=1",
+                token,
+            ) or {}
+            queued = _gh_json(
+                "GET",
+                f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?status=queued&per_page=1",
+                token,
+            ) or {}
+            ip_count = int(in_prog.get("total_count") or 0)
+            q_count = int(queued.get("total_count") or 0)
+            loads.append(
+                {
+                    "worker_repo": w_repo,
+                    "in_progress": ip_count,
+                    "queued": q_count,
+                    "active_total": ip_count + q_count,
+                    "ok": True,
+                }
+            )
+        except Exception as exc:
+            loads.append(
+                {
+                    "worker_repo": w_repo,
+                    "in_progress": 0,
+                    "queued": 0,
+                    "active_total": 0,
+                    "ok": False,
+                    "error": str(exc),
+                }
+            )
+    return loads
+
+
+def select_dispatch_worker(
+    loads: list[dict],
+    *,
+    target_repo: str = "",
+    soft_limit: int = DEFAULT_PER_ORG_SOFT_LIMIT,
+) -> dict:
+    """Choose the least-loaded healthy ci-worker org, preferring target_repo's org on ties."""
+    healthy = [item for item in loads if item.get("ok")]
+    if not healthy:
+        raise RuntimeError("No healthy ci-worker repositories available for dispatch.")
+    under_limit = [item for item in healthy if int(item.get("active_total") or 0) < soft_limit]
+    pool = under_limit or healthy
+    target_owner = target_repo.split("/", 1)[0].strip().lower() if "/" in (target_repo or "") else ""
+
+    def _sort_key(item: dict) -> tuple[int, int]:
+        w_repo = str(item.get("worker_repo") or "")
+        w_owner = w_repo.split("/", 1)[0].strip().lower() if "/" in w_repo else ""
+        org_tie = 0 if (target_owner and w_owner == target_owner) else 1
+        return (int(item.get("active_total") or 0), org_tie)
+
+    return min(pool, key=_sort_key)
+
+
+def dispatch_live_desktop(
+    worker_repo: str,
+    token: str,
+    *,
+    os_mode: str = "linux",
+    enable_desktop: str = "",
+    ref: str = "",
+    sha: str = "",
+    idle_timeout_minutes: int | None = None,
+    max_duration_minutes: int | None = None,
+    transport: str = "auto",
+) -> dict:
+    """Trigger live-desktop.yml workflow_dispatch on the chosen ci-worker repository."""
+    inputs: dict[str, str] = {
+        "os_mode": os_mode,
+        "transport": transport,
+    }
+    if enable_desktop != "":
+        inputs["enable_desktop"] = enable_desktop
+    if ref:
+        inputs["ref"] = ref
+    if sha:
+        inputs["sha"] = sha
+    if idle_timeout_minutes is not None:
+        inputs["idle_timeout_minutes"] = str(idle_timeout_minutes)
+    if max_duration_minutes is not None:
+        inputs["max_duration_minutes"] = str(max_duration_minutes)
+
+    body = json.dumps({"ref": "main", "inputs": inputs}, ensure_ascii=False).encode("utf-8")
+    _gh_json(
+        "POST",
+        f"https://api.github.com/repos/{worker_repo}/actions/workflows/live-desktop.yml/dispatches",
+        token,
+        body=body,
+        content_type="application/json",
+    )
+    return {"worker_repo": worker_repo, "inputs": inputs}
 
 
 def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
@@ -156,9 +412,21 @@ def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
                 except Exception:
                     continue
                 if isinstance(hs, dict):
+                    hs.setdefault("registry_repo", repo)
                     if best is None or int(hs.get("updated_at") or 0) >= int(best.get("updated_at") or 0):
                         best = hs
     return best
+
+
+def fetch_handshake_federated(registry_repos: list[str], run_id: str, token: str) -> dict | None:
+    for reg_repo in list(dict.fromkeys([r.strip() for r in registry_repos if r and r.strip()])):
+        try:
+            hs = fetch_handshake(reg_repo, run_id, token)
+            if hs:
+                return hs
+        except Exception:
+            continue
+    return None
 
 
 def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 180) -> dict:
@@ -172,7 +440,10 @@ def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 18
             for rel in _iter_session_draft_releases(releases):
                 for asset in rel.get("assets") or []:
                     if asset.get("name") == target_name:
-                        return _download_asset_json(asset["url"], token)
+                        hs = _download_asset_json(asset["url"], token)
+                        if isinstance(hs, dict):
+                            hs.setdefault("registry_repo", repo)
+                        return hs
         time.sleep(4)
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
@@ -187,6 +458,7 @@ def call_bridge(
     payload: dict | None = None,
     timeout: int = 120,
 ) -> tuple[bytes, str]:
+    relay_repo = str(handshake.get("registry_repo") or repo).strip()
     transport = (handshake.get("transport") or ("cloudflared" if handshake.get("url") else "github-relay")).lower()
     if transport == "cloudflared":
         url = handshake["url"].rstrip("/") + path
@@ -213,7 +485,7 @@ def call_bridge(
                         is_valid_json = False
                 if is_valid_json:
                     return raw_resp, ct_resp
-                if handshake.get("relay_fallback", True) and repo and gh_token:
+                if handshake.get("relay_fallback", True) and relay_repo and gh_token:
                     print(
                         "Warn: cloudflared returned empty/non-JSON response; falling back to github-relay.",
                         file=sys.stderr,
@@ -230,7 +502,7 @@ def call_bridge(
                 is_bridge_json = False
             if is_bridge_json:
                 return body, "application/json"
-            if handshake.get("relay_fallback", True) and repo and gh_token:
+            if handshake.get("relay_fallback", True) and relay_repo and gh_token:
                 print(
                     f"Warn: cloudflared blocked/unavailable (HTTP {err.code}); falling back to github-relay.",
                     file=sys.stderr,
@@ -238,7 +510,7 @@ def call_bridge(
             else:
                 return body, "application/json"
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if handshake.get("relay_fallback", True) and repo and gh_token:
+            if handshake.get("relay_fallback", True) and relay_repo and gh_token:
                 print(
                     f"Warn: cloudflared unreachable ({exc}); falling back to github-relay.",
                     file=sys.stderr,
@@ -252,7 +524,7 @@ def call_bridge(
     upload_base = str(handshake.get("upload_base") or "").strip()
 
     def _resolve_relay_release() -> tuple[int, str]:
-        releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", gh_token) or []
+        releases = _gh_json("GET", f"https://api.github.com/repos/{relay_repo}/releases?per_page=100", gh_token) or []
         matched = _iter_session_draft_releases(releases)
         for rel in matched:
             for asset in rel.get("assets") or []:
@@ -260,7 +532,7 @@ def call_bridge(
                     return rel["id"], str(rel["upload_url"]).split("{", 1)[0]
         if matched:
             return matched[0]["id"], str(matched[0]["upload_url"]).split("{", 1)[0]
-        raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {repo}")
+        raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {relay_repo}")
 
     if not rel_id or not upload_base:
         rel_id, upload_base = _resolve_relay_release()
@@ -291,7 +563,7 @@ def call_bridge(
             raise
 
     resp_prefix = f"resp-{run_id}-{req_id}."
-    assets_url = f"https://api.github.com/repos/{repo}/releases/{rel_id}/assets?per_page=100"
+    assets_url = f"https://api.github.com/repos/{relay_repo}/releases/{rel_id}/assets?per_page=100"
     etag: str | None = None
     deadline = time.time() + timeout + 30
     while time.time() < deadline:
@@ -316,31 +588,60 @@ def call_bridge(
                     raw = dl_resp.read()
             finally:
                 try:
-                    _gh_json("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{hit['id']}", gh_token)
+                    _gh_json("DELETE", f"https://api.github.com/repos/{relay_repo}/releases/assets/{hit['id']}", gh_token)
                 except Exception:
                     pass
             ct = "image/png" if str(hit["name"]).endswith(".png") else "application/json"
             return raw, ct
-    raise TimeoutError(f"Timed out waiting for relay response {resp_prefix}* on {repo}")
+    raise TimeoutError(f"Timed out waiting for relay response {resp_prefix}* on {relay_repo}")
+
+
+def _validate_target_repo_arg(repo: str) -> str | None:
+    repo_name = repo.split("/", 1)[-1].strip().lower()
+    if repo_name == "ci-worker" or repo_name.startswith("ci-worker-"):
+        return (
+            f"Error: --repo must be the target repository (e.g. DuntingProject/dunting), "
+            f"not the ci-worker proxy repository ({repo})."
+        )
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Control ci-worker Warm DevBox Pool & live-desktop sessions.")
-    parser.add_argument("--repo", required=True, help="Target repo (owner/repo)")
-    parser.add_argument("--run-id", default="", help="GitHub Actions run ID (optional for pool-list / auto acquire)")
+    parser.add_argument("--repo", default="", help="Target repo (owner/repo); optional when --pools/--federated/dispatch is used")
+    parser.add_argument("--pools", default="", help="Comma-separated registry repos for federated multi-org pool scanning")
+    parser.add_argument("--registry-repo", default="", help="Explicit registry repo hosting the borrowed worker's handshake")
+    parser.add_argument("--federated", action="store_true", help="Auto-load multi-org pools & workers from repos.yaml")
+    parser.add_argument("--config", default="", help="Optional path to repos.yaml for --federated")
+    parser.add_argument("--run-id", default="", help="GitHub Actions run ID (optional for pool-list / auto acquire / dispatch)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     # Pool management commands
-    p_plist = sub.add_parser("pool-list", help="List all alive workers in the Warm DevBox Pool")
+    p_plist = sub.add_parser("pool-list", help="List all alive workers in the Warm DevBox Pool (single or federated)")
     p_plist.add_argument("--os", dest="os_mode", default="", choices=["", "linux", "windows"])
     p_plist.add_argument("--desktop", default="", choices=["", "true", "false"])
     p_plist.add_argument("--state", default="", choices=["", "idle", "leased", "draining"])
 
-    p_acq = sub.add_parser("acquire", help="Atomically acquire a lease on an idle worker")
+    p_acq = sub.add_parser("acquire", help="Atomically acquire a lease on an idle worker (with cross-org affinity ranking)")
     p_acq.add_argument("--owner", required=True, help="Lease owner identifier (e.g. agent/task ID)")
     p_acq.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds (default 1800)")
     p_acq.add_argument("--os", dest="os_mode", default="", choices=["", "linux", "windows"])
     p_acq.add_argument("--desktop", default="", choices=["", "true", "false"])
+    p_acq.add_argument("--target-repo", default="", help="Preferred target repo for affinity ranking (defaults to --repo)")
+    p_acq.add_argument("--strict-repo", action="store_true", help="Disallow cross-org borrowing; only acquire workers warm on target-repo")
+
+    p_disp = sub.add_parser("dispatch", help="Dispatch a new warm worker on the least-loaded ci-worker organization")
+    p_disp.add_argument("--workers", default="", help="Comma-separated candidate ci-worker repos (defaults to --federated config)")
+    p_disp.add_argument("--os", dest="os_mode", default="linux", choices=["linux", "windows"])
+    p_disp.add_argument("--desktop", default="", choices=["", "true", "false"])
+    p_disp.add_argument("--target-repo", default="", help="Target repo for same-org tie-breaking (defaults to --repo)")
+    p_disp.add_argument("--ref", default="")
+    p_disp.add_argument("--sha", default="")
+    p_disp.add_argument("--idle-timeout", type=int, default=None)
+    p_disp.add_argument("--max-duration", type=int, default=None)
+    p_disp.add_argument("--transport", default="auto", choices=["auto", "cloudflared", "github-relay"])
+    p_disp.add_argument("--soft-limit", type=int, default=0, help="Per-org active run soft limit (default 18 or repos.yaml)")
+    p_disp.add_argument("--dry-run", action="store_true", help="Print selected worker and org loads without dispatching")
 
     p_rel = sub.add_parser("release", help="Release worker lease, clean source preserving target/, return to idle")
     p_rel.add_argument("--owner", default="")
@@ -376,13 +677,19 @@ def main(argv: list[str] | None = None) -> int:
     # Sync primitives
     p_sync = sub.add_parser("sync", help="Workspace git sync (git_ref | apply_patch | merge_main | status)")
     p_sync.add_argument("action", choices=["git_ref", "apply_patch", "merge_main", "status"])
+    p_sync.add_argument("--target-repo", default="", help="Optional repo slug to switch workspace to before syncing")
     p_sync.add_argument("--ref", default="")
     p_sync.add_argument("--base-ref", default="main")
     p_sync.add_argument("--patch-file", default="")
     p_sync.add_argument("--check-only", action="store_true")
 
     p_gsync = sub.add_parser("git-sync", help="Legacy alias: fetch and checkout a new ref/SHA")
+    p_gsync.add_argument("--target-repo", default="", help="Optional repo slug to switch workspace to before syncing")
     p_gsync.add_argument("--ref", required=True)
+
+    p_switch = sub.add_parser("switch-repo", help="Switch borrowed worker active workspace to another repository")
+    p_switch.add_argument("--target-repo", required=True, help="Target repository slug (owner/repo)")
+    p_switch.add_argument("--ref", default="", help="Optional branch/SHA to checkout after switching")
 
     # FS primitives
     p_fs = sub.add_parser("fs", help="Workspace-confined file operations (read | write | list | delete | artifact)")
@@ -436,18 +743,73 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("shutdown", help="Cleanly terminate the live-devbox session")
 
     args = parser.parse_args(argv)
-    repo_name = args.repo.split("/", 1)[-1].strip().lower()
-    if repo_name == "ci-worker" or repo_name.startswith("ci-worker-"):
-        print(
-            f"Error: --repo must be the target repository (e.g. DuntingProject/dunting), "
-            f"not the ci-worker proxy repository ({args.repo}).",
-            file=sys.stderr,
-        )
-        return 2
+    if args.repo:
+        err_msg = _validate_target_repo_arg(args.repo)
+        if err_msg:
+            print(err_msg, file=sys.stderr)
+            return 2
+
+    fed_cfg = load_federation_config(args.config) if (args.federated or args.config) else None
+
+    registry_repos: list[str] = []
+    if args.registry_repo:
+        registry_repos.append(args.registry_repo.strip())
+    if args.pools:
+        registry_repos.extend([x.strip() for x in args.pools.split(",") if x.strip()])
+    if fed_cfg:
+        registry_repos.extend(fed_cfg.get("registry_repos") or [])
+    if args.repo:
+        registry_repos.append(args.repo.strip())
+    registry_repos = list(dict.fromkeys(registry_repos))
+
     gh_token = load_gh_token()
 
+    if args.cmd == "dispatch":
+        workers: list[str] = []
+        if args.workers:
+            workers = [x.strip() for x in args.workers.split(",") if x.strip()]
+        else:
+            fed_cfg = fed_cfg or load_federation_config(args.config)
+            workers = list(fed_cfg.get("worker_repos") or [])
+        if not workers:
+            raise ValueError("No candidate ci-worker repositories specified (pass --workers or --federated).")
+        soft_limit = args.soft_limit or int((fed_cfg or {}).get("per_org_soft_limit") or DEFAULT_PER_ORG_SOFT_LIMIT)
+        loads = query_worker_loads(workers, gh_token)
+        target_repo = args.target_repo or args.repo
+        chosen = select_dispatch_worker(loads, target_repo=target_repo, soft_limit=soft_limit)
+        out = {
+            "ok": True,
+            "selected_worker": chosen["worker_repo"],
+            "selected_active_total": chosen["active_total"],
+            "soft_limit": soft_limit,
+            "loads": loads,
+            "dispatched": False,
+        }
+        if not args.dry_run:
+            disp_res = dispatch_live_desktop(
+                chosen["worker_repo"],
+                gh_token,
+                os_mode=args.os_mode,
+                enable_desktop=args.desktop,
+                ref=args.ref,
+                sha=args.sha,
+                idle_timeout_minutes=args.idle_timeout,
+                max_duration_minutes=args.max_duration,
+                transport=args.transport,
+            )
+            out["dispatched"] = True
+            out["inputs"] = disp_res["inputs"]
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if not registry_repos:
+        raise ValueError("--repo, --pools, --registry-repo, or --federated is required.")
+
     if args.cmd == "pool-list":
-        sessions = list_pool_sessions(args.repo, gh_token)
+        if len(registry_repos) == 1:
+            sessions = list_pool_sessions(registry_repos[0], gh_token)
+        else:
+            sessions = list_federated_pool_sessions(registry_repos, gh_token)
         filtered = []
         for s in sessions:
             caps = s.get("capabilities") or {}
@@ -463,6 +825,10 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "run_id": s.get("run_id"),
                     "session_id": s.get("session_id"),
+                    "registry_repo": s.get("registry_repo") or caps.get("registry_repo") or registry_repos[0],
+                    "worker_repo": caps.get("worker_repo", ""),
+                    "home_repo": caps.get("home_repo", caps.get("repo", "")),
+                    "warm_repos": caps.get("warm_repos", [caps["repo"]] if caps.get("repo") else []),
                     "pool_state": s.get("pool_state", "idle"),
                     "capabilities": caps,
                     "lease_owner": s.get("lease_owner", ""),
@@ -471,35 +837,64 @@ def main(argv: list[str] | None = None) -> int:
                     "created_at": s.get("created_at"),
                 }
             )
-        print(json.dumps({"ok": True, "count": len(filtered), "workers": filtered}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"ok": True, "pools": registry_repos, "count": len(filtered), "workers": filtered},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
     if args.cmd == "acquire":
+        target_repo = (args.target_repo or args.repo).strip()
         req_caps: dict = {}
         if args.os_mode:
             req_caps["os"] = args.os_mode
         if args.desktop != "":
             req_caps["desktop"] = args.desktop == "true"
-        payload = {"owner": args.owner, "lease_ttl_sec": args.ttl, "capabilities": req_caps}
-        candidates = []
+        if target_repo and args.strict_repo:
+            req_caps["repo"] = target_repo
+        payload = {
+            "owner": args.owner,
+            "lease_ttl_sec": args.ttl,
+            "capabilities": req_caps,
+            "strict_repo": bool(args.strict_repo),
+        }
+        ranked: list[tuple[int, str, dict]] = []
         if args.run_id:
-            hs = fetch_handshake(args.repo, args.run_id, gh_token)
+            hs = (
+                fetch_handshake(registry_repos[0], args.run_id, gh_token)
+                if len(registry_repos) == 1
+                else fetch_handshake_federated(registry_repos, args.run_id, gh_token)
+            )
             if hs:
-                candidates.append(hs)
+                ranked.append((0, "explicit_run_id", hs))
         else:
-            for s in list_pool_sessions(args.repo, gh_token):
-                if s.get("pool_state", "idle") == "idle" and not s.get("max_duration_reached"):
-                    caps = s.get("capabilities") or {}
-                    if args.os_mode and caps.get("os") != args.os_mode:
-                        continue
-                    if args.desktop != "" and bool(caps.get("desktop")) != (args.desktop == "true"):
-                        continue
-                    candidates.append(s)
-        for hs in candidates:
-            raw, _ = call_bridge(hs, "POST", "/pool/acquire", repo=args.repo, gh_token=gh_token, payload=payload)
+            sessions = (
+                list_pool_sessions(registry_repos[0], gh_token)
+                if len(registry_repos) == 1
+                else list_federated_pool_sessions(registry_repos, gh_token)
+            )
+            ranked = rank_acquire_candidates(
+                sessions,
+                target_repo=target_repo,
+                os_mode=args.os_mode,
+                desktop=args.desktop,
+                strict_repo=args.strict_repo,
+            )
+        for _tier, tier_name, hs in ranked:
+            reg_repo = str(hs.get("registry_repo") or registry_repos[0])
+            raw, _ = call_bridge(hs, "POST", "/pool/acquire", repo=reg_repo, gh_token=gh_token, payload=payload)
             res = json.loads(raw.decode("utf-8"))
             if res.get("ok"):
+                caps = hs.get("capabilities") or {}
                 res["run_id"] = hs.get("run_id")
+                res["registry_repo"] = reg_repo
+                res["worker_repo"] = caps.get("worker_repo", "")
+                res["affinity_tier"] = tier_name
+                active = str(caps.get("repo") or "").strip().lower()
+                res["needs_repo_switch"] = bool(target_repo and active and active != target_repo.lower())
                 print(json.dumps(res, ensure_ascii=False))
                 return 0
         print(json.dumps({"ok": False, "error": "No matching idle worker available to acquire."}))
@@ -508,14 +903,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run_id:
         raise ValueError("--run-id is required for this subcommand.")
 
+    primary_registry = registry_repos[0]
     if args.cmd == "wait":
-        hs = wait_for_handshake(args.repo, args.run_id, gh_token, timeout_sec=args.timeout)
+        hs = wait_for_handshake(primary_registry, args.run_id, gh_token, timeout_sec=args.timeout)
         print(
             json.dumps(
                 {
                     "ok": True,
                     "session_id": hs["session_id"],
                     "run_id": hs["run_id"],
+                    "registry_repo": hs.get("registry_repo", primary_registry),
                     "sha": hs.get("sha"),
                     "pool_state": hs.get("pool_state", "idle"),
                     "capabilities": hs.get("capabilities", {}),
@@ -524,12 +921,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    hs = fetch_handshake(args.repo, args.run_id, gh_token)
+    hs = (
+        fetch_handshake(primary_registry, args.run_id, gh_token)
+        if len(registry_repos) == 1
+        else fetch_handshake_federated(registry_repos, args.run_id, gh_token)
+    )
     if not hs:
-        raise RuntimeError(f"Session handshake session-{args.run_id}.json not found on {args.repo}")
+        raise RuntimeError(f"Session handshake session-{args.run_id}.json not found on {', '.join(registry_repos)}")
+    bridge_repo = str(hs.get("registry_repo") or primary_registry)
 
     if args.cmd == "status":
-        raw, _ = call_bridge(hs, "GET", "/status", repo=args.repo, gh_token=gh_token)
+        raw, _ = call_bridge(hs, "GET", "/status", repo=bridge_repo, gh_token=gh_token)
         print(raw.decode("utf-8"))
         return 0
 
@@ -538,7 +940,7 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/pool/release",
-            repo=args.repo,
+            repo=bridge_repo,
             gh_token=gh_token,
             payload={"owner": args.owner, "force": args.force, "clean": not args.no_clean},
         )
@@ -550,7 +952,7 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/pool/set-idle-timeout",
-            repo=args.repo,
+            repo=bridge_repo,
             gh_token=gh_token,
             payload={"idle_timeout_minutes": args.minutes},
         )
@@ -570,7 +972,7 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/exec",
-            repo=args.repo,
+            repo=bridge_repo,
             gh_token=gh_token,
             payload=payload,
             timeout=args.timeout + 30,
@@ -580,7 +982,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "exec-kill":
         raw, _ = call_bridge(
-            hs, "POST", "/exec/kill", repo=args.repo, gh_token=gh_token, payload={"exec_id": args.exec_id}
+            hs, "POST", "/exec/kill", repo=bridge_repo, gh_token=gh_token, payload={"exec_id": args.exec_id}
         )
         print(raw.decode("utf-8"))
         return 0
@@ -589,21 +991,32 @@ def main(argv: list[str] | None = None) -> int:
         params = urllib.parse.urlencode(
             {"exec_id": args.exec_id, "stream": args.stream, "offset": args.offset, "limit": args.limit}
         )
-        raw, _ = call_bridge(hs, "GET", f"/exec/output?{params}", repo=args.repo, gh_token=gh_token)
+        raw, _ = call_bridge(hs, "GET", f"/exec/output?{params}", repo=bridge_repo, gh_token=gh_token)
         print(raw.decode("utf-8"))
         return 0
 
     if args.cmd == "sync":
-        payload = {"action": args.action, "ref": args.ref, "base_ref": args.base_ref, "check_only": args.check_only}
+        payload: dict = {"action": args.action, "ref": args.ref, "base_ref": args.base_ref, "check_only": args.check_only}
+        if args.target_repo:
+            payload["repo"] = args.target_repo
         if args.patch_file:
             with open(args.patch_file, "rb") as fh:
                 payload["patch_b64"] = base64.b64encode(fh.read()).decode("ascii")
-        raw, _ = call_bridge(hs, "POST", "/sync", repo=args.repo, gh_token=gh_token, payload=payload)
+        raw, _ = call_bridge(hs, "POST", "/sync", repo=bridge_repo, gh_token=gh_token, payload=payload)
         print(raw.decode("utf-8"))
         return 0
 
     if args.cmd == "git-sync":
-        raw, _ = call_bridge(hs, "POST", "/git-sync", repo=args.repo, gh_token=gh_token, payload={"ref": args.ref})
+        payload = {"ref": args.ref}
+        if args.target_repo:
+            payload["repo"] = args.target_repo
+        raw, _ = call_bridge(hs, "POST", "/git-sync", repo=bridge_repo, gh_token=gh_token, payload=payload)
+        print(raw.decode("utf-8"))
+        return 0
+
+    if args.cmd == "switch-repo":
+        payload = {"repo": args.target_repo, "ref": args.ref}
+        raw, _ = call_bridge(hs, "POST", "/repo/switch", repo=bridge_repo, gh_token=gh_token, payload=payload, timeout=240)
         print(raw.decode("utf-8"))
         return 0
 
@@ -615,7 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
                     payload["content_b64"] = base64.b64encode(fh.read()).decode("ascii")
             else:
                 payload["content"] = args.content
-        raw, _ = call_bridge(hs, "POST", "/fs", repo=args.repo, gh_token=gh_token, payload=payload)
+        raw, _ = call_bridge(hs, "POST", "/fs", repo=bridge_repo, gh_token=gh_token, payload=payload)
         if args.action == "artifact" and args.local_file:
             res = json.loads(raw.decode("utf-8"))
             if res.get("ok") and res.get("content_b64"):
@@ -633,7 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.hwnd is not None:
             params["hwnd"] = str(args.hwnd)
         raw, _ = call_bridge(
-            hs, "GET", f"/screenshot?{urllib.parse.urlencode(params)}", repo=args.repo, gh_token=gh_token
+            hs, "GET", f"/screenshot?{urllib.parse.urlencode(params)}", repo=bridge_repo, gh_token=gh_token
         )
         with open(args.out, "wb") as fh:
             fh.write(raw)
@@ -644,7 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
         params = {"max_depth": str(args.max_depth), "max_nodes": str(args.max_nodes)}
         if args.hwnd is not None:
             params["hwnd"] = str(args.hwnd)
-        raw, _ = call_bridge(hs, "GET", f"/uia?{urllib.parse.urlencode(params)}", repo=args.repo, gh_token=gh_token)
+        raw, _ = call_bridge(hs, "GET", f"/uia?{urllib.parse.urlencode(params)}", repo=bridge_repo, gh_token=gh_token)
         print(raw.decode("utf-8"))
         return 0
 
@@ -653,7 +1066,7 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/burst-shot",
-            repo=args.repo,
+            repo=bridge_repo,
             gh_token=gh_token,
             payload={
                 "mode": args.mode,
@@ -682,7 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/window",
-            repo=args.repo,
+            repo=bridge_repo,
             gh_token=gh_token,
             payload={
                 "action": args.action,
@@ -709,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
             payload["to_x"] = args.to_x
         if args.to_y is not None:
             payload["to_y"] = args.to_y
-        raw, _ = call_bridge(hs, "POST", "/input", repo=args.repo, gh_token=gh_token, payload=payload)
+        raw, _ = call_bridge(hs, "POST", "/input", repo=bridge_repo, gh_token=gh_token, payload=payload)
         print(raw.decode("utf-8"))
         return 0
 
@@ -718,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
             hs,
             "POST",
             "/app",
-            repo=args.repo,
+            repo=bridge_repo,
             gh_token=gh_token,
             payload={
                 "action": args.action,
@@ -731,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "shutdown":
-        raw, _ = call_bridge(hs, "POST", "/shutdown", repo=args.repo, gh_token=gh_token, payload={})
+        raw, _ = call_bridge(hs, "POST", "/shutdown", repo=bridge_repo, gh_token=gh_token, payload={})
         print(raw.decode("utf-8"))
         return 0
 
