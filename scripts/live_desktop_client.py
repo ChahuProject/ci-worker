@@ -769,7 +769,13 @@ def call_bridge(
         sleep_s = RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)]
         poll_idx += 1
         time.sleep(sleep_s)
-        status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
+        try:
+            status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
+        except urllib.error.HTTPError as poll_err:
+            if poll_err.code in (404, 502, 503):
+                etag = None
+                continue
+            raise
         if status == 304:
             continue
         assets = data or []
@@ -784,9 +790,18 @@ def call_bridge(
                 },
             )
             opener = urllib.request.build_opener(_NoAuthRedirect())
+            raw = b""
             try:
-                with opener.open(dl_req, timeout=60) as dl_resp:
-                    raw = dl_resp.read()
+                for _attempt in range(4):
+                    try:
+                        with opener.open(dl_req, timeout=60) as dl_resp:
+                            raw = dl_resp.read()
+                        break
+                    except urllib.error.HTTPError as dl_err:
+                        if dl_err.code in (404, 502, 503) and _attempt < 3:
+                            time.sleep(0.6 * (_attempt + 1))
+                            continue
+                        raise
             finally:
                 try:
                     _gh_json("DELETE", f"https://api.github.com/repos/{relay_repo}/releases/assets/{hit['id']}", gh_token)
