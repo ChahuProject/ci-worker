@@ -118,8 +118,19 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(plan["submodules"], "true")
         self.assertEqual(len(plan["windows_entries"]), 1)
         self.assertEqual(len(plan["linux_entries"]), 1)
-        self.assertEqual(plan["windows_entries"][0]["cache_shared_key"], "abcd1234-dunting-windows-release")
-        self.assertEqual(plan["linux_entries"][0]["cache_shared_key"], "abcd1234-release-linux-x64")
+        expected_cf_tag = resolve_release.compute_rust_env_cache_tag(
+            {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true"}, None
+        )
+        self.assertTrue(plan["windows_entries"][0]["cargo_checksum_freshness"])
+        self.assertTrue(plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(
+            plan["windows_entries"][0]["cache_shared_key"],
+            f"abcd1234-dunting-windows-release-{expected_cf_tag}",
+        )
+        self.assertEqual(
+            plan["linux_entries"][0]["cache_shared_key"],
+            f"abcd1234-release-linux-x64-{expected_cf_tag}",
+        )
         self.assertFalse(plan["windows_entries"][0]["delta_enabled"])
         self.assertFalse(plan["linux_entries"][0]["delta_enabled"])
 
@@ -354,6 +365,107 @@ class TestResolveRelease(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             resolve_release.resolve_release_plan(cfg_bad, repo_hash="abcd1234", version_raw="0.2.0")
+
+    def test_auto_checksum_freshness_for_nightly_workspace_cache(self):
+        tag_true = resolve_release.compute_rust_env_cache_tag(
+            {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true"}, None
+        )
+        tag_false = resolve_release.compute_rust_env_cache_tag(
+            {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "false"}, None
+        )
+        self.assertNotEqual(tag_true, tag_false)
+
+        # 1. nightly-* + rust_cache=True + cache_workspace_crates=True -> auto-injects "true"
+        nightly_plan = resolve_release.resolve_release_plan(
+            SAMPLE_MANIFEST,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="nightly-2026-11-23",
+        )
+        self.assertTrue(nightly_plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(
+            nightly_plan["linux_entries"][0]["cache_shared_key"],
+            f"abcd1234-release-linux-x64-{tag_true}",
+        )
+
+        # Also works when toolchain is omitted in cfg and passed from rust-toolchain.toml detection
+        cfg_no_tc = {k: v for k, v in SAMPLE_MANIFEST.items() if k != "toolchain"}
+        detected_nightly = resolve_release.resolve_release_plan(
+            cfg_no_tc,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="NIGHTLY-2026-12-01",
+        )
+        self.assertTrue(detected_nightly["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertTrue(detected_nightly["linux_entries"][0]["cache_shared_key"].endswith(f"-{tag_true}"))
+
+        # 2. stable toolchain -> does NOT inject
+        stable_plan = resolve_release.resolve_release_plan(
+            {**SAMPLE_MANIFEST, "toolchain": "stable"},
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="stable",
+        )
+        self.assertFalse(stable_plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(stable_plan["linux_entries"][0]["cache_shared_key"], "abcd1234-release-linux-x64")
+
+        # 3. cache_workspace_crates=False -> does NOT inject even on nightly
+        cfg_no_ws = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "target": [
+                    {**SAMPLE_MANIFEST["release"]["target"][1], "cache_workspace_crates": False}
+                ],
+            },
+        }
+        no_ws_plan = resolve_release.resolve_release_plan(
+            cfg_no_ws,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="nightly-2026-11-23",
+        )
+        self.assertFalse(no_ws_plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(no_ws_plan["linux_entries"][0]["cache_shared_key"], "abcd1234-release-linux-x64")
+
+        # 4. rust_cache=False -> does NOT inject even on nightly
+        cfg_no_rc = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "target": [
+                    {**SAMPLE_MANIFEST["release"]["target"][1], "rust_cache": False}
+                ],
+            },
+        }
+        no_rc_plan = resolve_release.resolve_release_plan(
+            cfg_no_rc,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="nightly-2026-11-23",
+        )
+        self.assertFalse(no_rc_plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(no_rc_plan["linux_entries"][0]["cache_shared_key"], "abcd1234-release-linux-x64")
+
+        # 5. User explicitly sets CARGO_UNSTABLE_CHECKSUM_FRESHNESS="false" -> respected
+        cfg_explicit_false = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "env": {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "false"},
+            },
+        }
+        explicit_plan = resolve_release.resolve_release_plan(
+            cfg_explicit_false,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="nightly-2026-11-23",
+        )
+        self.assertFalse(explicit_plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(
+            explicit_plan["linux_entries"][0]["cache_shared_key"],
+            f"abcd1234-release-linux-x64-{tag_false}",
+        )
 
 
 class TestRunReleaseTarget(unittest.TestCase):
@@ -1077,6 +1189,10 @@ class TestWorkflowYamlValidity(unittest.TestCase):
         self.assertNotIn('CARGO_TERM_QUIET: "true"', release_wf)
         self.assertEqual(
             release_wf.count("cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}"),
+            2,
+        )
+        self.assertEqual(
+            release_wf.count("RELEASE_AUTO_CHECKSUM_FRESHNESS: ${{ matrix.target.cargo_checksum_freshness && 'true' || 'false' }}"),
             2,
         )
         self.assertIn("Add-MpPreference -ExclusionPath", release_wf)

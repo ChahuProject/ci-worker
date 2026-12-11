@@ -229,6 +229,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ matrix.target.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.target.sccache && 'true' || '' }}
+          RELEASE_AUTO_CHECKSUM_FRESHNESS: ${{ matrix.target.cargo_checksum_freshness && 'true' || 'false' }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
@@ -377,6 +378,7 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           RUSTC_WRAPPER: ${{ matrix.target.sccache && 'sccache' || '' }}
           SCCACHE_GHA_ENABLED: ${{ matrix.target.sccache && 'true' || '' }}
+          RELEASE_AUTO_CHECKSUM_FRESHNESS: ${{ matrix.target.cargo_checksum_freshness && 'true' || 'false' }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}

@@ -203,6 +203,36 @@ def resolve_delta_config(raw_delta: object) -> dict:
     }
 
 
+def resolve_target_release_env(
+    release_env: object,
+    target_env: object,
+    *,
+    rust_cache: bool,
+    cache_workspace_crates: bool,
+    toolchain: str,
+) -> tuple[dict[str, str], bool]:
+    """Merge release/target env and auto-enable CARGO_UNSTABLE_CHECKSUM_FRESHNESS for nightly workspace cache.
+
+    Returns (merged_env, auto_checksum_freshness_enabled).
+    """
+    merged: dict[str, str] = {}
+    for raw in (release_env, target_env):
+        if not isinstance(raw, dict):
+            continue
+        for k, v in raw.items():
+            ks = str(k).strip()
+            if ks:
+                merged[ks] = str(v)
+
+    auto_enabled = False
+    is_nightly = str(toolchain or "").strip().lower().startswith("nightly")
+    if rust_cache and cache_workspace_crates and is_nightly:
+        if "CARGO_UNSTABLE_CHECKSUM_FRESHNESS" not in merged:
+            merged["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] = "true"
+            auto_enabled = True
+    return merged, auto_enabled
+
+
 def compute_rust_env_cache_tag(release_env: object, target_env: object) -> str:
     """Compute deterministic `env-<sha8>` cache tag from sorted CARGO_*/RUST* env vars.
 
@@ -248,6 +278,7 @@ def resolve_release_plan(
     dry_run_raw: str | bool = False,
     targets_raw: str = "",
     cargo_toml_text: str | None = None,
+    toolchain: str = "",
 ) -> dict:
     """Resolve `[release]` manifest section and inputs into a deterministic execution plan."""
     release_cfg = cfg.get("release")
@@ -312,8 +343,16 @@ def resolve_release_plan(
                 )
             cache_workspace_crates = parsed_cwc
         sccache = bool(t.get("sccache", True))
+        eff_toolchain = (toolchain or "").strip() or str(cfg.get("toolchain") or "").strip()
+        effective_env, auto_checksum_freshness = resolve_target_release_env(
+            release_cfg.get("env"),
+            t.get("env"),
+            rust_cache=rust_cache,
+            cache_workspace_crates=cache_workspace_crates,
+            toolchain=eff_toolchain,
+        )
         base_shared = str(t.get("cache_shared_key") or f"release-{tid}").strip()
-        env_tag = compute_rust_env_cache_tag(release_cfg.get("env"), t.get("env"))
+        env_tag = compute_rust_env_cache_tag(effective_env, None)
         explicit_shared = f"{base_shared}-{env_tag}" if env_tag else base_shared
         cache_shared_key = resolve_cache_shared_key(repo_hash, tid, explicit_shared)
         extra_cache_fields = _resolve_target_extra_caches(t.get("extra_cache") or [], tid)
@@ -330,6 +369,7 @@ def resolve_release_plan(
             "apt_packages": apt_pkgs,
             "rust_cache": rust_cache,
             "cache_workspace_crates": cache_workspace_crates,
+            "cargo_checksum_freshness": auto_checksum_freshness,
             "cache_shared_key": cache_shared_key,
             "sccache": sccache,
             **extra_cache_fields,
@@ -491,6 +531,7 @@ def main():
     if not in_version or in_version.lower() == "auto":
         cargo_toml_text = fetch_repo_text(token, repo, "Cargo.toml", sha)
 
+    toolchain = detect_toolchain(token, repo, sha, cfg)
     repo_hash = hashlib.sha256(repo.encode("utf-8")).hexdigest()[:8]
     plan = resolve_release_plan(
         cfg,
@@ -501,6 +542,7 @@ def main():
         dry_run_raw=in_dry_run,
         targets_raw=in_targets,
         cargo_toml_text=cargo_toml_text,
+        toolchain=toolchain,
     )
 
     notes_cfg = plan["notes"]
@@ -569,7 +611,6 @@ def main():
                 if e.code != 404:
                     raise
 
-    toolchain = detect_toolchain(token, repo, sha, cfg)
     delta_cfg = plan["delta"]
     print(
         f"Release plan: version={plan['version']} tag={plan['tag']} name='{plan['release_name']}' "
