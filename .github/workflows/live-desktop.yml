@@ -252,18 +252,67 @@ jobs:
           fi
           free -h || true
 
-      - name: Provision Linux interactive desktop (Xvfb + openbox + Lavapipe)
+      - name: Ensure GitHub CLI >= v2.107.0 (Linux)
+        if: needs.resolve.outputs.os_mode == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MIN_GH="2.107.0"
+          CUR_GH="$(gh --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo '0.0.0')"
+          if ! printf '%s\n%s\n' "$MIN_GH" "$CUR_GH" | sort -V -C; then
+            echo "==> Upgrading gh CLI from ${CUR_GH} to >= ${MIN_GH}..."
+            GH_TAG="$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin).get('tag_name','v2.107.0'))" || echo "v2.107.0")"
+            GH_VER="${GH_TAG#v}"
+            mkdir -p /tmp/gh-cli
+            curl -fsSL "https://github.com/cli/cli/releases/download/${GH_TAG}/gh_${GH_VER}_linux_amd64.tar.gz" | tar -xz -C /tmp/gh-cli
+            echo "/tmp/gh-cli/gh_${GH_VER}_linux_amd64/bin" >> "$GITHUB_PATH"
+          fi
+          gh --version | head -n1 || true
+      - name: Ensure GitHub CLI >= v2.107.0 (Windows)
+        if: needs.resolve.outputs.os_mode == 'windows'
+        shell: pwsh
+        run: |
+          $minVer = [version]"2.107.0"
+          $curStr = ((gh --version 2>$null | Select-Object -First 1) -replace '.*?([0-9]+\.[0-9]+\.[0-9]+).*', '$1')
+          $curVer = if ($curStr -match '^[0-9]+\.[0-9]+\.[0-9]+$') { [version]$curStr } else { [version]"0.0.0" }
+          if ($curVer -lt $minVer) {
+            Write-Host "==> Upgrading gh CLI from $curVer to >= $minVer..."
+            try {
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/cli/cli/releases/latest" -Headers @{ "User-Agent" = "ci-worker-live-desktop/2.0" }
+              $tag = $rel.tag_name
+              $ver = $tag.TrimStart("v")
+              $zip = Join-Path $env:TEMP "gh_${ver}_windows_amd64.zip"
+              $dest = Join-Path $env:TEMP "gh-cli"
+              & curl.exe -fsSL -o $zip "https://github.com/cli/cli/releases/download/${tag}/gh_${ver}_windows_amd64.zip"
+              Expand-Archive -Path $zip -DestinationPath $dest -Force
+              $binDir = Join-Path $dest "bin"
+              if (Test-Path (Join-Path $binDir "gh.exe")) {
+                Add-Content -Path $env:GITHUB_PATH -Value $binDir
+              }
+            } catch {
+              Write-Warning "Failed to upgrade gh CLI: $_"
+            }
+          }
+          gh --version | Select-Object -First 1
+      - name: Cache Linux desktop toolkit (ffmpeg + novnc)
+        if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.enable_desktop == 'true'
+        uses: actions/cache@v6
+        with:
+          path: /tmp/ci-linux-desktop-cache
+          key: linux-desktop-toolkit-v1-ubuntu2404-ffmpeg-x11vnc-novnc
+      - name: Provision Linux interactive desktop (Xvfb + openbox + Lavapipe + ffmpeg + x11vnc/noVNC)
         if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.enable_desktop == 'true'
         shell: bash
         env:
           ENABLE_LAVAPIPE: ${{ needs.resolve.outputs.enable_lavapipe }}
+          LIVE_DESKTOP_CACHE_DIR: /tmp/ci-linux-desktop-cache
         run: bash worker/scripts/setup_linux_desktop.sh
-      - name: Cache Windows desktop toolkit (Lavapipe + VDD + cloudflared)
+      - name: Cache Windows desktop toolkit (Lavapipe + VDD + cloudflared + ffmpeg + TightVNC + noVNC)
         if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.enable_desktop == 'true'
         uses: actions/cache@v6
         with:
           path: C:\ci-win-desktop-cache
-          key: win-desktop-toolkit-v1-mesa26.3.1-vdd26.12.3-nefcon1.21.1
+          key: win-desktop-toolkit-v2-mesa26.3.1-vdd26.12.3-nefcon1.21.1-ffmpeg-tvnc2.8.85-novnc1.5.0
       - name: Provision Windows interactive desktop (Lavapipe + VDD)
         if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.enable_desktop == 'true'
         shell: pwsh
@@ -347,6 +396,7 @@ jobs:
           LIVE_DESKTOP_CARGO_INCREMENTAL: ${{ needs.resolve.outputs.cargo_incremental }}
           LIVE_DESKTOP_IDLE_MINUTES: ${{ needs.resolve.outputs.idle_timeout_minutes }}
           LIVE_DESKTOP_MAX_MINUTES: ${{ needs.resolve.outputs.max_duration_minutes }}
+          LIVE_DESKTOP_CACHE_DIR: /tmp/ci-linux-desktop-cache
           LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'auto' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           CARGO_INCREMENTAL: 1

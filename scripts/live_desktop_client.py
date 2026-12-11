@@ -787,7 +787,8 @@ def call_bridge(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw_resp = resp.read()
                 ct_resp = resp.headers.get("Content-Type", "")
-                if ct_resp.lower().startswith("image/"):
+                ct_low = ct_resp.lower()
+                if ct_low.startswith(("image/", "video/", "application/octet-stream")):
                     return raw_resp, ct_resp
                 is_valid_json = False
                 if raw_resp:
@@ -932,7 +933,17 @@ def call_bridge(
                         _gh_json("DELETE", f"https://api.github.com/repos/{relay_repo}/releases/assets/{asset_id}", gh_token)
                     except Exception:
                         pass
-            ct = "image/png" if str(hit["name"]).endswith(".png") else "application/json"
+            hname = str(hit["name"]).lower()
+            if hname.endswith(".mp4"):
+                ct = "video/mp4"
+            elif hname.endswith(".webp"):
+                ct = "image/webp"
+            elif hname.endswith(".gif"):
+                ct = "image/gif"
+            elif hname.endswith(".png"):
+                ct = "image/png"
+            else:
+                ct = "application/json"
             return raw, ct
     raise TimeoutError(f"Timed out waiting for relay response {resp_prefix}* on {relay_repo}")
 
@@ -1061,6 +1072,48 @@ def main(argv: list[str] | None = None) -> int:
     p_shot.add_argument("-o", "--out", required=True, help="Output PNG path")
     p_shot.add_argument("--mode", default="desktop", help="desktop | display1 | display2 | window")
     p_shot.add_argument("--hwnd", default=None)
+    p_shot.add_argument("--overlay", action="store_true", help="Overlay recent /input click & drag trajectories")
+
+    p_rec = sub.add_parser("record", help="Record desktop video (H.264 MP4/WebP/GIF) and stream download up to 16 MiB")
+    p_rec.add_argument("action", choices=["start", "stop", "download"])
+    p_rec.add_argument("--rec-id", default="", help="Recording ID (for stop/download)")
+    p_rec.add_argument("--mode", default="", help="desktop | display1 | display2 | region")
+    p_rec.add_argument("--fps", type=int, default=15, help="Recording framerate (5..30, default 15)")
+    p_rec.add_argument("--max-sec", type=int, default=20, help="Max recording seconds (1..30, default 20)")
+    p_rec.add_argument("--scale", type=int, default=None, help="Optional target output width (e.g. 1280)")
+    p_rec.add_argument("--format", dest="rec_format", default="mp4", choices=["mp4", "webp", "gif"])
+    p_rec.add_argument("--replace", action="store_true", help="Stop any in-progress recording before starting")
+    p_rec.add_argument("--no-clear-history", action="store_true", help="Keep prior /input history instead of clearing on start")
+    p_rec.add_argument("-o", "--out", default="", help="Local output file path (for download or stop+download)")
+
+    p_ws = sub.add_parser("wait-stable", help="Wait for Lavapipe/UI frames to converge below MAE threshold")
+    p_ws.add_argument("--mode", default="desktop", help="desktop | display1 | display2 | window")
+    p_ws.add_argument("--hwnd", default=None)
+    p_ws.add_argument("--poll-ms", type=int, default=200)
+    p_ws.add_argument("--stable-ms", type=int, default=500)
+    p_ws.add_argument("--max-wait-ms", type=int, default=8000)
+    p_ws.add_argument("--mae-threshold", type=float, default=0.5)
+    p_ws.add_argument("-o", "--out", default="", help="Optional path to save converged PNG frame")
+
+    p_cmp = sub.add_parser("compare", help="Generate Pillow Before/After comparison collage (side_by_side | tri_diff)")
+    p_cmp.add_argument("--before", required=True, help="Local path to Before PNG")
+    p_cmp.add_argument("--after", default="", help="Local path to After PNG (omitted = capture live desktop)")
+    p_cmp.add_argument("-o", "--out", required=True, help="Output collage PNG path")
+    p_cmp.add_argument("--mode", default="side_by_side", choices=["side_by_side", "tri_diff"])
+    p_cmp.add_argument("--title", default="")
+    p_cmp.add_argument("--before-label", default="Before")
+    p_cmp.add_argument("--after-label", default="After")
+    p_cmp.add_argument("--overlay", action="store_true", help="Overlay recent /input trajectories on After panel")
+
+    p_vnc = sub.add_parser("vnc", help="Start or stop on-demand Web VNC (noVNC over cloudflared with OTK->Cookie gate)")
+    p_vnc.add_argument("action", choices=["start", "stop"])
+    p_vnc.add_argument("--owner", default="", help="Lease owner identifier (e.g. human:pengjiaxusz)")
+    p_vnc.add_argument("--ttl", type=int, default=1200, help="Lease TTL in seconds (default 1200 = 20m)")
+    p_vnc.add_argument("--idle-timeout", type=int, default=600, help="VNC idle reclaim timeout in seconds (default 600 = 10m)")
+    p_vnc.add_argument("--otk-ttl", type=int, default=300, help="One-time login key TTL in seconds (default 300)")
+    p_vnc.add_argument("--display", default="", help="Display target (e.g. display2 on Windows)")
+    p_vnc.add_argument("--release", action="store_true", help="Also release pool lease when stopping VNC")
+    p_vnc.add_argument("--no-clean", action="store_true", help="Skip workspace clean when releasing lease")
 
     p_uia = sub.add_parser("uia", help="Dump Windows UI Automation control tree for a window")
     p_uia.add_argument("--hwnd", type=int, default=None)
@@ -1451,13 +1504,173 @@ def main(argv: list[str] | None = None) -> int:
         params = {"mode": args.mode}
         if args.hwnd is not None:
             params["hwnd"] = str(args.hwnd)
+        if args.overlay:
+            params["overlay"] = "1"
         raw, _ = call_bridge(
             hs, "GET", f"/screenshot?{urllib.parse.urlencode(params)}", repo=bridge_repo, gh_token=gh_token
         )
         with open(args.out, "wb") as fh:
             fh.write(raw)
-        print(json.dumps({"ok": True, "out": args.out, "bytes": len(raw)}))
+        print(json.dumps({"ok": True, "out": args.out, "bytes": len(raw), "overlay": bool(args.overlay)}))
         return 0
+
+    if args.cmd == "record":
+        if args.action == "start":
+            payload: dict = {
+                "fps": args.fps,
+                "max_sec": args.max_sec,
+                "replace": bool(args.replace),
+                "clear_input_history": not args.no_clear_history,
+            }
+            if args.mode:
+                payload["mode"] = args.mode
+            if args.scale is not None:
+                payload["scale"] = args.scale
+            raw, _ = call_bridge(hs, "POST", "/record/start", repo=bridge_repo, gh_token=gh_token, payload=payload)
+            print(raw.decode("utf-8"))
+            return 0
+        if args.action == "stop":
+            payload = {"rec_id": args.rec_id, "format": args.rec_format}
+            if args.scale is not None:
+                payload["scale"] = args.scale
+            raw, _ = call_bridge(
+                hs, "POST", "/record/stop", repo=bridge_repo, gh_token=gh_token, payload=payload, timeout=180
+            )
+            res = json.loads(raw.decode("utf-8"))
+            if res.get("ok") and args.out and res.get("rec_id"):
+                dl_raw, dl_ct = call_bridge(
+                    hs,
+                    "GET",
+                    f"/record/download?{urllib.parse.urlencode({'rec_id': res['rec_id']})}",
+                    repo=bridge_repo,
+                    gh_token=gh_token,
+                    timeout=180,
+                )
+                if dl_ct.lower().startswith("application/json"):
+                    print(dl_raw.decode("utf-8"))
+                    return 1
+                with open(args.out, "wb") as fh:
+                    fh.write(dl_raw)
+                res["saved_to"] = args.out
+                res["downloaded_bytes"] = len(dl_raw)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        if args.action == "download":
+            if not args.rec_id:
+                raise ValueError("--rec-id is required for 'record download'.")
+            if not args.out:
+                raise ValueError("-o/--out is required for 'record download'.")
+            raw, ct = call_bridge(
+                hs,
+                "GET",
+                f"/record/download?{urllib.parse.urlencode({'rec_id': args.rec_id})}",
+                repo=bridge_repo,
+                gh_token=gh_token,
+                timeout=180,
+            )
+            if ct.lower().startswith("application/json"):
+                print(raw.decode("utf-8"))
+                return 1
+            with open(args.out, "wb") as fh:
+                fh.write(raw)
+            print(json.dumps({"ok": True, "rec_id": args.rec_id, "out": args.out, "bytes": len(raw), "content_type": ct}))
+            return 0
+
+    if args.cmd == "wait-stable":
+        payload = {
+            "action": "wait_stable",
+            "mode": args.mode,
+            "poll_ms": args.poll_ms,
+            "stable_ms": args.stable_ms,
+            "max_wait_ms": args.max_wait_ms,
+            "mae_threshold": args.mae_threshold,
+            "include_png": bool(args.out),
+        }
+        if args.hwnd is not None:
+            payload["hwnd"] = args.hwnd
+        raw, _ = call_bridge(
+            hs,
+            "POST",
+            "/desktop",
+            repo=bridge_repo,
+            gh_token=gh_token,
+            payload=payload,
+            timeout=max(30, int(args.max_wait_ms / 1000) + 30),
+        )
+        res = json.loads(raw.decode("utf-8"))
+        if args.out and res.get("png_b64"):
+            with open(args.out, "wb") as fh:
+                fh.write(base64.b64decode(res.pop("png_b64")))
+            res["saved_to"] = args.out
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "compare":
+        with open(args.before, "rb") as fh:
+            before_b64 = base64.b64encode(fh.read()).decode("ascii")
+        payload = {
+            "action": "compare_collage",
+            "mode": args.mode,
+            "before_b64": before_b64,
+            "title": args.title,
+            "before_label": args.before_label,
+            "after_label": args.after_label,
+            "overlay": bool(args.overlay),
+        }
+        if args.after:
+            with open(args.after, "rb") as fh:
+                payload["after_b64"] = base64.b64encode(fh.read()).decode("ascii")
+        raw, _ = call_bridge(hs, "POST", "/desktop", repo=bridge_repo, gh_token=gh_token, payload=payload, timeout=120)
+        res = json.loads(raw.decode("utf-8"))
+        if res.get("ok") and res.get("png_b64"):
+            with open(args.out, "wb") as fh:
+                fh.write(base64.b64decode(res.pop("png_b64")))
+            res["saved_to"] = args.out
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "vnc":
+        if args.action == "start":
+            if hs.get("cloudflared_blocked"):
+                err_obj = {
+                    "ok": False,
+                    "error": (
+                        "Web VNC is unavailable because this network cannot reach trycloudflare.com "
+                        "(session fell back to github-relay, which cannot proxy interactive WebSockets). "
+                        "Use 'screenshot' or 'record' instead."
+                    ),
+                    "transport": "github-relay",
+                    "fallback_hint": "screenshot | record",
+                }
+                print(json.dumps(err_obj, ensure_ascii=False))
+                return 1
+            payload = {
+                "owner": args.owner,
+                "lease_ttl_sec": args.ttl,
+                "vnc_idle_timeout_sec": args.idle_timeout,
+                "otk_ttl_sec": args.otk_ttl,
+            }
+            if args.display:
+                payload["display"] = args.display
+            raw, _ = call_bridge(hs, "POST", "/vnc/start", repo=bridge_repo, gh_token=gh_token, payload=payload, timeout=90)
+            res = json.loads(raw.decode("utf-8"))
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        if args.action == "stop":
+            raw, _ = call_bridge(hs, "POST", "/vnc/stop", repo=bridge_repo, gh_token=gh_token, payload={})
+            res = json.loads(raw.decode("utf-8"))
+            if args.release:
+                rel_raw, _ = call_bridge(
+                    hs,
+                    "POST",
+                    "/pool/release",
+                    repo=bridge_repo,
+                    gh_token=gh_token,
+                    payload={"owner": args.owner, "clean": not args.no_clean},
+                )
+                res["release"] = json.loads(rel_raw.decode("utf-8"))
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
 
     if args.cmd == "uia":
         params = {"max_depth": str(args.max_depth), "max_nodes": str(args.max_nodes)}

@@ -22,7 +22,36 @@ import gzip
 import hashlib
 import io
 import hmac
+import http.cookies
 import http.server
+import live_desktop_media
+from live_desktop_media import (
+    DEFAULT_RECORD_FPS,
+    DEFAULT_RECORD_MAX_SEC,
+    DEFAULT_VNC_COOKIE_TTL_SEC,
+    DEFAULT_VNC_IDLE_TIMEOUT_SEC,
+    DEFAULT_VNC_LEASE_TTL_SEC,
+    DEFAULT_VNC_OTK_TTL_SEC,
+    DEFAULT_VNC_PORT,
+    MAX_RECORD_DOWNLOAD_BYTES,
+    MAX_RECORD_SIZE_BYTES,
+    RECORD_CONTENT_TYPES,
+    STREAM_CHUNK_BYTES,
+    VNC_WS_PING_INTERVAL_SEC,
+    bridge_websocket_to_tcp,
+    build_ffmpeg_record_cmd,
+    build_ffmpeg_transcode_cmd,
+    build_tightvnc_share_cmd,
+    build_x11vnc_cmd,
+    compose_compare_collage,
+    compute_ws_accept,
+    desktop_wait_stable,
+    find_ffmpeg_binary,
+    find_novnc_dir,
+    find_tvnserver_binary,
+    render_debug_overlay,
+    resolve_capture_region,
+)
 import json
 import mimetypes
 import os
@@ -30,6 +59,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -1085,6 +1115,12 @@ class BridgeState:
         token_getter: Callable[[str], str] | None = None,
         workspaces_root: str = "",
         min_free_disk_bytes: int = MIN_FREE_DISK_BYTES,
+        cache_dir: str | None = None,
+        tunnel_url: str = "",
+        ensure_tunnel_fn: Callable[[], str] | None = None,
+        vnc_port: int = DEFAULT_VNC_PORT,
+        novnc_dir: str = "",
+        vnc_idle_timeout_sec: int = DEFAULT_VNC_IDLE_TIMEOUT_SEC,
     ) -> None:
         self.workspace_dir = os.path.abspath(workspace_dir)
         self.home_workspace_dir = self.workspace_dir
@@ -1136,6 +1172,30 @@ class BridgeState:
         self.lease_expires_at: int = 0
         self.max_duration_reached: bool = False
         self.draining_since: float = 0.0
+
+        # Screen recording, /input trajectory history, and on-demand Web VNC state
+        self.cache_dir = cache_dir
+        self.tunnel_url = (tunnel_url or "").rstrip("/")
+        self.ensure_tunnel_fn = ensure_tunnel_fn
+        self.input_history: collections.deque = collections.deque(maxlen=50)
+        self.record_dir = tempfile.mkdtemp(prefix="ci_live_rec_")
+        self.recordings: dict[str, dict] = {}
+        self.active_rec_id: str = ""
+
+        self.vnc_port = int(vnc_port)
+        self.novnc_dir = novnc_dir
+        self.vnc_idle_timeout_sec = max(1, int(vnc_idle_timeout_sec))
+        self.vnc_proc: subprocess.Popen | None = None
+        self.vnc_running: bool = False
+        self.vnc_passwd_file: str = ""
+        self.vnc_password: str = ""
+        self.vnc_otks: dict[str, dict] = {}
+        self.vnc_sessions: dict[str, dict] = {}
+        self.vnc_ws_connections: set = set()
+        self.vnc_lease_id: str = ""
+        self.vnc_owner: str = ""
+        self.vnc_started_at: float = 0.0
+        self.vnc_last_activity_at: float = 0.0
 
     def capabilities(self) -> dict:
         return {
@@ -1238,19 +1298,23 @@ class BridgeState:
         }
 
     def reclaim_expired_lease_if_needed(self) -> bool:
-        """Auto-reclaim expired lease back to idle when no exec is actively running."""
+        """Auto-reclaim expired lease back to idle when no exec or active Web VNC session is running."""
         should_reclaim = False
         with self.lock:
             now = time.time()
+            vnc_active = self._has_active_vnc_activity_locked(now)
             if (
                 self.pool_state == "leased"
                 and self.lease_expires_at > 0
                 and now >= self.lease_expires_at
                 and len(self.active_execs) == 0
+                and not vnc_active
             ):
                 should_reclaim = True
         if not should_reclaim:
             return False
+        self.stop_vnc(reason="lease_reclaimed")
+        self.stop_active_recording()
         self.stop_all_apps(remove_log_dir=False)
         try:
             self._clean_workspace_preserve_target()
@@ -1380,6 +1444,8 @@ class BridgeState:
                     {"pool_state": self.pool_state, "lease_owner": self.lease_owner},
                 )
 
+        self.stop_vnc(reason="pool_release")
+        self.stop_active_recording()
         self.stop_all_apps(remove_log_dir=False)
         clean_info = self._clean_workspace_preserve_target() if clean else {"cleaned": False, "target_preserved": True}
 
@@ -2356,6 +2422,594 @@ class BridgeState:
 
         raise ValueError(f"Unknown fs action: {action!r}")
 
+    def sensitive_secrets(self) -> list[str]:
+        """Return all active secret values (tokens, tunnel URL, OTKs, VNC cookies/password) for log redaction."""
+        with self.lock:
+            vals = [
+                self.bearer_token,
+                self.target_token,
+                self.tunnel_url,
+                self.vnc_password,
+                *list(self.vnc_otks.keys()),
+                *list(self.vnc_sessions.keys()),
+            ]
+        return [v for v in vals if v]
+
+    def redact(self, text: str) -> str:
+        return redact_sensitive(text, secrets_to_mask=self.sensitive_secrets())
+
+    def record_input_event(self, payload: dict) -> dict:
+        ev = {
+            "ts_ms": int(time.time() * 1000),
+            "action": str(payload.get("action") or "").strip().lower(),
+            "x": int(payload["x"]) if payload.get("x") is not None else 0,
+            "y": int(payload["y"]) if payload.get("y") is not None else 0,
+            "to_x": int(payload["to_x"]) if payload.get("to_x") is not None else None,
+            "to_y": int(payload["to_y"]) if payload.get("to_y") is not None else None,
+            "delta": int(payload["delta"]) if payload.get("delta") is not None else None,
+        }
+        with self.lock:
+            self.input_history.append(ev)
+        return ev
+
+    def get_input_history(self, *, clear: bool = False) -> list[dict]:
+        with self.lock:
+            items = list(self.input_history)
+            if clear:
+                self.input_history.clear()
+        return items
+
+    # -------------------------------------------------------------------
+    # Screen recording (ffmpeg x11grab / gdigrab) & 16 MiB streaming download
+    # -------------------------------------------------------------------
+
+    def record_start(self, payload: dict) -> dict:
+        if not self.enable_desktop:
+            raise ValueError("Desktop is disabled on this worker (enable_desktop=false).")
+        with self.lock:
+            if self.active_rec_id:
+                active = self.recordings.get(self.active_rec_id)
+                if active and active.get("proc") and active["proc"].poll() is None:
+                    if not payload.get("replace"):
+                        raise ValueError(
+                            f"A recording is already in progress ({self.active_rec_id}). Stop it first or pass replace=true."
+                        )
+        if payload.get("replace"):
+            self.stop_active_recording()
+
+        ffmpeg_bin = find_ffmpeg_binary(self.cache_dir)
+        mode = str(payload.get("mode") or ("display2" if self.os_mode == "windows" else "desktop")).strip().lower()
+        fps = int(payload.get("fps") or DEFAULT_RECORD_FPS)
+        max_sec = int(payload.get("max_sec") or DEFAULT_RECORD_MAX_SEC)
+        scale = int(payload["scale"]) if payload.get("scale") is not None else None
+        crf = int(payload.get("crf") or 26)
+        draw_mouse = bool(payload.get("draw_mouse", True))
+
+        screens = []
+        try:
+            screens = desktop_list_screens()
+        except Exception:
+            screens = []
+        region = resolve_capture_region(
+            mode,
+            os_mode=self.os_mode,
+            screens=screens,
+            x=payload.get("x"),
+            y=payload.get("y"),
+            w=payload.get("w"),
+            h=payload.get("h"),
+        )
+
+        rec_id = f"rec-{int(time.time())}-{secrets.token_hex(4)}"
+        mp4_path = os.path.join(self.record_dir, f"{rec_id}.mp4")
+        stderr_path = os.path.join(self.record_dir, f"{rec_id}.stderr.log")
+        argv = build_ffmpeg_record_cmd(
+            ffmpeg_bin,
+            mp4_path,
+            os_mode=self.os_mode,
+            region=region,
+            fps=fps,
+            max_sec=max_sec,
+            scale=scale,
+            crf=crf,
+            draw_mouse=draw_mouse,
+        )
+
+        if bool(payload.get("clear_input_history", True)):
+            self.get_input_history(clear=True)
+
+        err_fh = open(stderr_path, "wb")
+        popen_kwargs: dict = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.DEVNULL,
+            "stderr": err_fh,
+            "env": build_sanitized_env(enforce_incremental=self.enforce_incremental),
+        }
+        if sys.platform != "win32":
+            popen_kwargs["preexec_fn"] = os.setsid
+        else:
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+        try:
+            proc = subprocess.Popen(argv, **popen_kwargs)
+        except Exception:
+            err_fh.close()
+            raise
+
+        started_at = time.time()
+        rec_entry = {
+            "rec_id": rec_id,
+            "proc": proc,
+            "err_fh": err_fh,
+            "stderr_path": stderr_path,
+            "mp4_path": mp4_path,
+            "output_path": mp4_path,
+            "format": "mp4",
+            "mode": mode,
+            "fps": fps,
+            "max_sec": max_sec,
+            "region": region,
+            "started_at": started_at,
+            "started_at_ms": int(started_at * 1000),
+            "stopped_at": 0.0,
+            "status": "recording",
+            "size_bytes": 0,
+            "sha256": "",
+            "events_path": os.path.join(self.record_dir, f"{rec_id}.events.json"),
+        }
+        with self.lock:
+            self.recordings[rec_id] = rec_entry
+            self.active_rec_id = rec_id
+        return {
+            "ok": True,
+            "rec_id": rec_id,
+            "os": self.os_mode,
+            "mode": mode,
+            "fps": min(max(fps, 5), 30),
+            "max_sec": min(max(max_sec, 1), 30),
+            "region": region,
+            "pid": proc.pid,
+        }
+
+    def stop_active_recording(self) -> None:
+        with self.lock:
+            rec_id = self.active_rec_id
+            rec = self.recordings.get(rec_id) if rec_id else None
+        if not rec:
+            return
+        proc = rec.get("proc")
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc)
+        err_fh = rec.get("err_fh")
+        if err_fh:
+            try:
+                err_fh.close()
+            except Exception:
+                pass
+            rec["err_fh"] = None
+        with self.lock:
+            if self.active_rec_id == rec_id:
+                self.active_rec_id = ""
+            rec["status"] = "stopped"
+
+    def record_stop(self, payload: dict) -> dict:
+        rec_id = str(payload.get("rec_id") or "").strip()
+        with self.lock:
+            if not rec_id:
+                rec_id = self.active_rec_id
+            rec = self.recordings.get(rec_id)
+        if not rec:
+            raise KeyError(f"Recording not found: {rec_id!r}")
+
+        proc = rec.get("proc")
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                _terminate_process_tree(proc)
+        err_fh = rec.get("err_fh")
+        if err_fh:
+            try:
+                err_fh.close()
+            except Exception:
+                pass
+            rec["err_fh"] = None
+
+        stopped_at = time.time()
+        with self.lock:
+            if self.active_rec_id == rec_id:
+                self.active_rec_id = ""
+
+        mp4_path = rec["mp4_path"]
+        if not os.path.isfile(mp4_path) or os.path.getsize(mp4_path) == 0:
+            err_tail = ""
+            try:
+                with open(rec["stderr_path"], "r", encoding="utf-8", errors="replace") as fh:
+                    err_tail = fh.read()[-1024:]
+            except Exception:
+                pass
+            raise RuntimeError(f"Recording produced no video file ({rec_id}). ffmpeg stderr: {self.redact(err_tail)}")
+
+        fmt = str(payload.get("format") or "mp4").strip().lower()
+        if fmt not in RECORD_CONTENT_TYPES:
+            raise ValueError(f"Unsupported recording format: {fmt!r} (expected mp4, webp, or gif)")
+
+        out_path = mp4_path
+        if fmt in ("webp", "gif"):
+            ffmpeg_bin = find_ffmpeg_binary(self.cache_dir)
+            out_path = os.path.join(self.record_dir, f"{rec_id}.{fmt}")
+            transcode_fps = int(payload.get("transcode_fps") or 10)
+            transcode_scale = int(payload["scale"]) if payload.get("scale") is not None else None
+            t_argv = build_ffmpeg_transcode_cmd(
+                ffmpeg_bin, mp4_path, out_path, fmt=fmt, fps=transcode_fps, scale=transcode_scale
+            )
+            res_t = subprocess.run(
+                t_argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                env=build_sanitized_env(enforce_incremental=self.enforce_incremental),
+            )
+            if res_t.returncode != 0 or not os.path.isfile(out_path):
+                raise RuntimeError(f"Transcode to {fmt} failed: {self.redact(res_t.stderr[-800:])}")
+
+        size_bytes = os.path.getsize(out_path)
+        h = hashlib.sha256()
+        with open(out_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(STREAM_CHUNK_BYTES), b""):
+                h.update(chunk)
+        sha256 = h.hexdigest()
+
+        start_ms = rec["started_at_ms"]
+        stop_ms = int(stopped_at * 1000)
+        events = []
+        for ev in self.get_input_history(clear=False):
+            if start_ms <= ev.get("ts_ms", 0) <= stop_ms:
+                ev_copy = dict(ev)
+                ev_copy["rel_ms"] = ev["ts_ms"] - start_ms
+                events.append(ev_copy)
+        try:
+            with open(rec["events_path"], "w", encoding="utf-8") as efh:
+                json.dump(events, efh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+        duration_sec = round(max(0.0, stopped_at - rec["started_at"]), 2)
+        with self.lock:
+            rec["output_path"] = out_path
+            rec["format"] = fmt
+            rec["stopped_at"] = stopped_at
+            rec["status"] = "ready"
+            rec["size_bytes"] = size_bytes
+            rec["sha256"] = sha256
+
+        return {
+            "ok": True,
+            "rec_id": rec_id,
+            "format": fmt,
+            "content_type": RECORD_CONTENT_TYPES[fmt],
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "duration_sec": duration_sec,
+            "within_10mib_target": size_bytes <= MAX_RECORD_SIZE_BYTES,
+            "downloadable": size_bytes <= MAX_RECORD_DOWNLOAD_BYTES,
+            "max_download_bytes": MAX_RECORD_DOWNLOAD_BYTES,
+            "download_path": f"/record/download?rec_id={rec_id}",
+            "events_count": len(events),
+            "events": events,
+        }
+
+    def get_record_download(self, rec_id: str) -> tuple[str, str, int, str, str]:
+        """Return (file_path, content_type, size_bytes, sha256, filename) enforcing 16 MiB cap."""
+        key = (rec_id or "").strip()
+        if not key:
+            raise ValueError("'rec_id' is required.")
+        with self.lock:
+            rec = self.recordings.get(key)
+        if not rec:
+            raise KeyError(f"Recording not found: {key!r}")
+        out_path = str(rec.get("output_path") or "")
+        if not out_path or not os.path.isfile(out_path):
+            raise FileNotFoundError(f"Recording file not found for {key!r}")
+        size_bytes = os.path.getsize(out_path)
+        if size_bytes > MAX_RECORD_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"Recording size {size_bytes} bytes exceeds streaming download limit "
+                f"({MAX_RECORD_DOWNLOAD_BYTES} bytes / 16 MiB). Retry with shorter max_sec or scale=1280."
+            )
+        fmt = str(rec.get("format") or "mp4")
+        ct = RECORD_CONTENT_TYPES.get(fmt, "application/octet-stream")
+        return out_path, ct, size_bytes, str(rec.get("sha256") or ""), os.path.basename(out_path)
+
+    # -------------------------------------------------------------------
+    # On-demand Web VNC (noVNC + x11vnc/TightVNC) with OTK -> HttpOnly Cookie
+    # -------------------------------------------------------------------
+
+    def _has_active_vnc_activity_locked(self, now: float) -> bool:
+        if not self.vnc_running:
+            return False
+        if len(self.vnc_ws_connections) == 0:
+            return False
+        return (now - self.vnc_last_activity_at) < self.vnc_idle_timeout_sec
+
+    def has_active_vnc_activity(self, now: float | None = None) -> bool:
+        t = time.time() if now is None else now
+        with self.lock:
+            return self._has_active_vnc_activity_locked(t)
+
+    def record_vnc_activity(self) -> None:
+        now = time.time()
+        with self.lock:
+            self.vnc_last_activity_at = now
+            self.last_activity_at = now
+
+    def register_vnc_ws(self, sock, stop_event: threading.Event) -> None:
+        now = time.time()
+        with self.lock:
+            self.vnc_ws_connections.add((sock, stop_event))
+            self.vnc_last_activity_at = now
+            self.last_activity_at = now
+
+    def unregister_vnc_ws(self, sock, stop_event: threading.Event) -> None:
+        with self.lock:
+            self.vnc_ws_connections.discard((sock, stop_event))
+
+    def _start_vnc_backend(self, *, display: str = "") -> subprocess.Popen:
+        """Start local loopback-only VNC server (x11vnc on Linux, TightVNC app-mode on Windows)."""
+        rfb_password = secrets.token_hex(4)
+        if self.os_mode == "windows" or sys.platform == "win32":
+            tvn = find_tvnserver_binary(self.cache_dir)
+            if not tvn:
+                raise FileNotFoundError(
+                    "TightVNC tvnserver.exe not found. Ensure setup_win_desktop.ps1 provisioned TightVNC."
+                )
+            ps_cfg = (
+                '$ErrorActionPreference = "Stop"\n'
+                '$key = "HKCU:\\Software\\TightVNC\\Server"\n'
+                'if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }\n'
+                'Set-ItemProperty -Path $key -Name "LoopbackOnly" -Value 1 -Type DWord\n'
+                f'Set-ItemProperty -Path $key -Name "RfbPort" -Value {int(self.vnc_port)} -Type DWord\n'
+                'Set-ItemProperty -Path $key -Name "UseVncAuthentication" -Value 0 -Type DWord\n'
+            )
+            rc, _, err = _run_pwsh(ps_cfg, timeout=15)
+            if rc != 0:
+                raise RuntimeError(f"Failed to configure TightVNC loopback registry: {self.redact(err.strip())}")
+            proc = subprocess.Popen(
+                [tvn, "-run"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=build_sanitized_env(enforce_incremental=self.enforce_incremental),
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+            )
+            time.sleep(1.0)
+            share_cmd = build_tightvnc_share_cmd(tvn, display=display or "display2")
+            subprocess.run(share_cmd, capture_output=True, timeout=10, env=build_sanitized_env())
+            with self.lock:
+                self.vnc_password = ""
+            return proc
+
+        x11vnc_bin = shutil.which("x11vnc")
+        if not x11vnc_bin:
+            raise FileNotFoundError("x11vnc not found. Ensure setup_linux_desktop.sh installed x11vnc.")
+        fd, pw_path = tempfile.mkstemp(prefix="ci_vnc_pw_", dir=self.log_dir)
+        os.chmod(pw_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rfb_password + "\n")
+        disp = os.environ.get("DISPLAY") or ":99"
+        argv = build_x11vnc_cmd(
+            display=disp,
+            rfb_port=self.vnc_port,
+            passwd_file=pw_path,
+            x11vnc_bin=x11vnc_bin,
+        )
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=build_sanitized_env(enforce_incremental=self.enforce_incremental),
+            preexec_fn=os.setsid if sys.platform != "win32" else None,
+        )
+        with self.lock:
+            self.vnc_passwd_file = pw_path
+            self.vnc_password = rfb_password
+        return proc
+
+    def vnc_start(self, payload: dict) -> dict:
+        if not self.enable_desktop:
+            raise ValueError("Desktop is disabled on this worker (enable_desktop=false).")
+
+        tunnel_url = self.tunnel_url
+        if not tunnel_url and self.ensure_tunnel_fn is not None:
+            try:
+                tunnel_url = (self.ensure_tunnel_fn() or "").rstrip("/")
+                if tunnel_url:
+                    with self.lock:
+                        self.tunnel_url = tunnel_url
+            except Exception as exc:
+                raise RuntimeError(
+                    "Web VNC requires a direct cloudflared tunnel and cannot run over github-relay "
+                    f"(on-demand tunnel startup failed: {self.redact(str(exc))}). "
+                    "Use 'screenshot' or 'record' as fallback."
+                ) from exc
+        if not tunnel_url:
+            raise RuntimeError(
+                "Web VNC requires an active cloudflared tunnel and cannot run over github-relay. "
+                "Use 'screenshot' or 'record' as fallback."
+            )
+
+        owner = str(payload.get("owner") or "").strip()
+        lease_ttl_sec = min(max(int(payload.get("lease_ttl_sec") or DEFAULT_VNC_LEASE_TTL_SEC), 30), 21600)
+        vnc_idle_sec = min(max(int(payload.get("vnc_idle_timeout_sec") or DEFAULT_VNC_IDLE_TIMEOUT_SEC), 5), 7200)
+        otk_ttl_sec = min(max(int(payload.get("otk_ttl_sec") or DEFAULT_VNC_OTK_TTL_SEC), 10), 600)
+        display = str(payload.get("display") or ("display2" if self.os_mode == "windows" else "desktop")).strip()
+
+        if owner:
+            self.pool_acquire({"owner": owner, "lease_ttl_sec": lease_ttl_sec})
+        else:
+            with self.lock:
+                if self.pool_state == "draining" or self.max_duration_reached:
+                    raise PoolConflictError("Worker is draining due to max_duration_reached.", {"pool_state": "draining"})
+
+        need_start = False
+        with self.lock:
+            if not self.vnc_running or (self.vnc_proc is not None and self.vnc_proc.poll() is not None):
+                need_start = True
+        if need_start:
+            proc = self._start_vnc_backend(display=display)
+            now = time.time()
+            with self.lock:
+                self.vnc_proc = proc
+                self.vnc_running = True
+                self.vnc_started_at = now
+                self.vnc_last_activity_at = now
+
+        now = time.time()
+        otk = secrets.token_urlsafe(32)
+        otk_expires_at = now + otk_ttl_sec
+        with self.lock:
+            self.vnc_idle_timeout_sec = vnc_idle_sec
+            self.vnc_lease_id = self.lease_id
+            self.vnc_owner = self.lease_owner
+            self.vnc_last_activity_at = now
+            self.last_activity_at = now
+            self.vnc_otks = {k: v for k, v in self.vnc_otks.items() if v.get("expires_at", 0) > now}
+            self.vnc_otks[otk] = {
+                "expires_at": otk_expires_at,
+                "lease_id": self.lease_id,
+                "owner": self.lease_owner,
+            }
+            lease_id = self.lease_id
+            lease_owner = self.lease_owner
+            lease_expires_at = self.lease_expires_at
+
+        return {
+            "ok": True,
+            "login_url": f"{tunnel_url}/vnc/login?otk={otk}",
+            "otk_expires_at": int(otk_expires_at),
+            "otk_ttl_sec": otk_ttl_sec,
+            "lease_id": lease_id,
+            "lease_owner": lease_owner,
+            "lease_expires_at": lease_expires_at,
+            "vnc_idle_timeout_sec": vnc_idle_sec,
+            "vnc_port": self.vnc_port,
+            "display": display,
+        }
+
+    def vnc_consume_otk(self, otk: str) -> str | None:
+        """Validate and immediately burn a 256-bit OTK, returning a 256-bit HttpOnly session token."""
+        candidate = (otk or "").strip()
+        if not candidate:
+            return None
+        now = time.time()
+        with self.lock:
+            if not self.vnc_running:
+                return None
+            matched_key = None
+            for k in list(self.vnc_otks.keys()):
+                if hmac.compare_digest(k, candidate):
+                    matched_key = k
+                    break
+            if matched_key is None:
+                return None
+            meta = self.vnc_otks.pop(matched_key)
+            if meta.get("expires_at", 0) <= now:
+                return None
+            session_token = secrets.token_urlsafe(32)
+            self.vnc_sessions[session_token] = {
+                "expires_at": now + DEFAULT_VNC_COOKIE_TTL_SEC,
+                "lease_id": meta.get("lease_id", ""),
+                "created_at": now,
+            }
+            self.vnc_last_activity_at = now
+            self.last_activity_at = now
+            return session_token
+
+    def vnc_validate_session(self, session_token: str) -> bool:
+        candidate = (session_token or "").strip()
+        if not candidate:
+            return False
+        now = time.time()
+        with self.lock:
+            if not self.vnc_running:
+                return False
+            for k, meta in list(self.vnc_sessions.items()):
+                if meta.get("expires_at", 0) <= now:
+                    self.vnc_sessions.pop(k, None)
+                    continue
+                if hmac.compare_digest(k, candidate):
+                    return True
+        return False
+
+    def stop_vnc(self, *, reason: str = "stopped") -> dict:
+        """Synchronously destroy VNC process, disconnect all WebSockets, and wipe all OTKs & Cookies."""
+        with self.lock:
+            proc = self.vnc_proc
+            ws_conns = list(self.vnc_ws_connections)
+            self.vnc_ws_connections.clear()
+            otks_cleared = len(self.vnc_otks)
+            sessions_cleared = len(self.vnc_sessions)
+            self.vnc_otks.clear()
+            self.vnc_sessions.clear()
+            pw_file = self.vnc_passwd_file
+            self.vnc_passwd_file = ""
+            self.vnc_password = ""
+            self.vnc_proc = None
+            was_running = self.vnc_running
+            self.vnc_running = False
+            self.vnc_lease_id = ""
+            self.vnc_owner = ""
+
+        for sock, stop_ev in ws_conns:
+            try:
+                stop_ev.set()
+            except Exception:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+        if proc is not None:
+            _terminate_process_tree(proc)
+
+        if pw_file and os.path.exists(pw_file):
+            try:
+                os.remove(pw_file)
+            except OSError:
+                pass
+
+        return {
+            "ok": True,
+            "was_running": was_running,
+            "reason": reason,
+            "ws_disconnected": len(ws_conns),
+            "otks_cleared": otks_cleared,
+            "sessions_cleared": sessions_cleared,
+        }
+
     def run_desktop(self, payload: dict) -> dict:
         """Unified cross-platform desktop control primitive."""
         if not self.enable_desktop:
@@ -2372,12 +3026,68 @@ class BridgeState:
                 w=int(payload["w"]) if payload.get("w") is not None else None,
                 h=int(payload["h"]) if payload.get("h") is not None else None,
             )
+            if payload.get("overlay"):
+                events = payload.get("input_events")
+                if events is None:
+                    events = self.get_input_history(clear=False)
+                png = render_debug_overlay(png, input_events=events, boxes=payload.get("boxes"))
             return {
                 "ok": True,
                 "os": self.os_mode,
                 "bytes": len(png),
                 "png_b64": base64.b64encode(png).decode("ascii"),
             }
+        if action == "wait_stable":
+            mode = str(payload.get("mode") or "desktop")
+            hwnd = _parse_linux_window_id(payload.get("hwnd") or payload.get("window_id")) or None
+            x = int(payload["x"]) if payload.get("x") is not None else None
+            y = int(payload["y"]) if payload.get("y") is not None else None
+            w = int(payload["w"]) if payload.get("w") is not None else None
+            h = int(payload["h"]) if payload.get("h") is not None else None
+            return desktop_wait_stable(
+                lambda: desktop_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h),
+                poll_ms=int(payload.get("poll_ms") or 200),
+                stable_ms=int(payload.get("stable_ms") or 500),
+                max_wait_ms=int(payload.get("max_wait_ms") or 8000),
+                mae_threshold=float(payload.get("mae_threshold") if payload.get("mae_threshold") is not None else 0.5),
+                include_png=bool(payload.get("include_png", True)),
+            )
+        if action == "compare_collage":
+            before_b64 = str(payload.get("before_b64") or "").strip()
+            after_b64 = str(payload.get("after_b64") or "").strip()
+            if not before_b64 and payload.get("before_path"):
+                p_before = self._resolve_workspace_path(str(payload["before_path"]))
+                with open(p_before, "rb") as fh:
+                    before_png = fh.read()
+            elif before_b64:
+                before_png = base64.b64decode(before_b64)
+            else:
+                raise ValueError("'before_b64' or 'before_path' is required for compare_collage.")
+            if not after_b64 and payload.get("after_path"):
+                p_after = self._resolve_workspace_path(str(payload["after_path"]))
+                with open(p_after, "rb") as fh:
+                    after_png = fh.read()
+            elif after_b64:
+                after_png = base64.b64decode(after_b64)
+            else:
+                after_png = desktop_capture_screenshot(mode=str(payload.get("capture_mode") or "desktop"))
+            events = None
+            if payload.get("overlay"):
+                events = payload.get("input_events")
+                if events is None:
+                    events = self.get_input_history(clear=False)
+            return compose_compare_collage(
+                before_png,
+                after_png,
+                mode=str(payload.get("mode") or "side_by_side"),
+                title=str(payload.get("title") or ""),
+                before_label=str(payload.get("before_label") or "Before"),
+                after_label=str(payload.get("after_label") or "After"),
+                input_events=events,
+                boxes=payload.get("boxes"),
+            )
+        if action == "input_history":
+            return {"ok": True, "events": self.get_input_history(clear=bool(payload.get("clear", False)))}
         if action == "burst_shot":
             return desktop_burst_screenshot(payload)
         if action in ("windows", "list_windows"):
@@ -2391,9 +3101,13 @@ class BridgeState:
         if action == "input":
             sub = dict(payload)
             sub["action"] = str(payload.get("input_action") or "")
-            return desktop_input_action(sub)
+            res = desktop_input_action(sub)
+            self.record_input_event(sub)
+            return res
         if action in ("move", "click", "double_click", "right_click", "drag", "wheel", "keys"):
-            return desktop_input_action(payload)
+            res = desktop_input_action(payload)
+            self.record_input_event(payload)
+            return res
         raise ValueError(f"Unknown desktop action: {action!r}")
 
     def status_snapshot(self) -> dict:
@@ -2446,6 +3160,9 @@ class BridgeState:
             "max_duration_reached": max_dur_reached,
             "active_exec_count": len(active_execs),
             "active_exec_ids": active_execs,
+            "vnc_running": self.vnc_running,
+            "vnc_ws_count": len(self.vnc_ws_connections),
+            "active_recording": self.active_rec_id,
             "screens": screens,
             "apps": apps,
         }
@@ -2494,10 +3211,106 @@ def make_handler(state: BridgeState):
             raw = self.rfile.read(length).decode("utf-8")
             return json.loads(raw) if raw.strip() else {}
 
+        def _get_vnc_cookie(self) -> str:
+            raw_cookie = self.headers.get("Cookie") or ""
+            if not raw_cookie:
+                return ""
+            jar = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+            except Exception:
+                return ""
+            morsel = jar.get("vnc_session")
+            return morsel.value if morsel is not None else ""
+
+        def _handle_vnc_get(self, parsed) -> None:
+            path = parsed.path
+            if path == "/vnc/login":
+                qs = urllib.parse.parse_qs(parsed.query)
+                otk = (qs.get("otk") or [""])[0]
+                session_token = state.vnc_consume_otk(otk)
+                if not session_token:
+                    self._send_json(403, {"ok": False, "error": "Invalid, expired, or already-used OTK."})
+                    return
+                self.send_response(302)
+                self.send_header(
+                    "Set-Cookie",
+                    f"vnc_session={session_token}; HttpOnly; Secure; SameSite=Strict; Path=/vnc; Max-Age={DEFAULT_VNC_COOKIE_TTL_SEC}",
+                )
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Location", "/vnc/vnc.html?path=vnc/ws&resize=scale&autoconnect=1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            session_token = self._get_vnc_cookie()
+            if not state.vnc_validate_session(session_token):
+                self._send_json(403, {"ok": False, "error": "Valid vnc_session cookie required."})
+                return
+
+            if path == "/vnc/ws":
+                upgrade = (self.headers.get("Upgrade") or "").strip().lower()
+                ws_key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+                if upgrade != "websocket" or not ws_key:
+                    self._send_json(400, {"ok": False, "error": "WebSocket upgrade headers required."})
+                    return
+                accept = compute_ws_accept(ws_key)
+                req_proto = (self.headers.get("Sec-WebSocket-Protocol") or "").strip()
+                resp_lines = [
+                    "HTTP/1.1 101 Switching Protocols",
+                    "Upgrade: websocket",
+                    "Connection: Upgrade",
+                    f"Sec-WebSocket-Accept: {accept}",
+                ]
+                if "binary" in [p.strip().lower() for p in req_proto.split(",") if p.strip()]:
+                    resp_lines.append("Sec-WebSocket-Protocol: binary")
+                resp_lines.append("")
+                resp_lines.append("")
+                self.connection.sendall("\r\n".join(resp_lines).encode("ascii"))
+                self.close_connection = True
+                stop_ev = threading.Event()
+                state.register_vnc_ws(self.connection, stop_ev)
+                try:
+                    bridge_websocket_to_tcp(
+                        self.connection,
+                        "127.0.0.1",
+                        state.vnc_port,
+                        stop_event=stop_ev,
+                        on_client_activity=state.record_vnc_activity,
+                    )
+                finally:
+                    state.unregister_vnc_ws(self.connection, stop_ev)
+                return
+
+            novnc_root = state.novnc_dir or find_novnc_dir(state.cache_dir)
+            if not novnc_root or not os.path.isdir(novnc_root):
+                self._send_json(503, {"ok": False, "error": "noVNC static assets directory not found."})
+                return
+            rel = path[len("/vnc/"):] if path.startswith("/vnc/") else ""
+            if not rel or rel.endswith("/"):
+                rel = "vnc.html"
+            root_real = os.path.realpath(novnc_root)
+            target_real = os.path.realpath(os.path.join(root_real, rel))
+            if os.path.commonpath([root_real, target_real]) != root_real or not os.path.isfile(target_real):
+                self._send_json(404, {"ok": False, "error": "VNC asset not found."})
+                return
+            mime, _ = mimetypes.guess_type(target_real)
+            with open(target_real, "rb") as fh:
+                data = fh.read()
+            self.send_response(200)
+            self.send_header("Content-Type", mime or "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/healthz":
                 self._send_json(200, {"ok": True})
+                return
+            if parsed.path == "/vnc" or parsed.path.startswith("/vnc/"):
+                self._handle_vnc_get(parsed)
                 return
             if not self._check_auth():
                 return
@@ -2538,15 +3351,34 @@ def make_handler(state: BridgeState):
                     w = int(qs["w"][0]) if "w" in qs and qs["w"][0] else None
                     h = int(qs["h"][0]) if "h" in qs and qs["h"][0] else None
                     png = desktop_capture_screenshot(mode=mode, hwnd=hwnd, x=x, y=y, w=w, h=h)
+                    if (qs.get("overlay") or [""])[0].strip().lower() in ("1", "true", "yes"):
+                        png = render_debug_overlay(png, input_events=state.get_input_history(clear=False))
                     self._send_bytes(200, "image/png", png)
                     return
+                if parsed.path == "/record/download":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    rec_id = (qs.get("rec_id") or qs.get("id") or [""])[0]
+                    fpath, ct, size_bytes, sha256, fname = state.get_record_download(rec_id)
+                    self.send_response(200)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Content-Length", str(size_bytes))
+                    if sha256:
+                        self.send_header("X-Content-SHA256", sha256)
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.end_headers()
+                    with open(fpath, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(STREAM_CHUNK_BYTES), b""):
+                            self.wfile.write(chunk)
+                    return
                 self._send_json(404, {"ok": False, "error": f"Unknown path: {parsed.path}"})
+            except FileNotFoundError as exc:
+                self._send_json(404, {"ok": False, "error": state.redact(str(exc))})
             except KeyError as exc:
-                self._send_json(404, {"ok": False, "error": str(exc)})
+                self._send_json(404, {"ok": False, "error": state.redact(str(exc))})
             except ValueError as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
+                self._send_json(400, {"ok": False, "error": state.redact(str(exc))})
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
+                self._send_json(500, {"ok": False, "error": state.redact(str(exc))})
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -2613,7 +3445,21 @@ def make_handler(state: BridgeState):
                     if not state.enable_desktop:
                         self._send_json(400, {"ok": False, "error": "Desktop is disabled (enable_desktop=false)."})
                         return
-                    self._send_json(200, desktop_input_action(payload))
+                    res = desktop_input_action(payload)
+                    state.record_input_event(payload)
+                    self._send_json(200, res)
+                    return
+                if parsed.path == "/record/start":
+                    self._send_json(200, state.record_start(payload))
+                    return
+                if parsed.path == "/record/stop":
+                    self._send_json(200, state.record_stop(payload))
+                    return
+                if parsed.path == "/vnc/start":
+                    self._send_json(200, state.vnc_start(payload))
+                    return
+                if parsed.path == "/vnc/stop":
+                    self._send_json(200, state.stop_vnc(reason="client_requested"))
                     return
                 if parsed.path == "/app":
                     action = str(payload.get("action") or "start").strip().lower()
@@ -2646,15 +3492,15 @@ def make_handler(state: BridgeState):
                     return
                 self._send_json(404, {"ok": False, "error": f"Unknown path: {parsed.path}"})
             except PoolConflictError as exc:
-                self._send_json(409, {"ok": False, "error": str(exc), **exc.extra})
+                self._send_json(409, {"ok": False, "error": state.redact(str(exc)), **exc.extra})
             except FileNotFoundError as exc:
-                self._send_json(404, {"ok": False, "error": str(exc)})
+                self._send_json(404, {"ok": False, "error": state.redact(str(exc))})
             except KeyError as exc:
-                self._send_json(404, {"ok": False, "error": str(exc)})
+                self._send_json(404, {"ok": False, "error": state.redact(str(exc))})
             except ValueError as exc:
-                self._send_json(400, {"ok": False, "error": str(exc)})
+                self._send_json(400, {"ok": False, "error": state.redact(str(exc))})
             except Exception as exc:
-                self._send_json(500, {"ok": False, "error": str(exc)})
+                self._send_json(500, {"ok": False, "error": state.redact(str(exc))})
 
     return LiveDesktopHandler
 
@@ -2715,17 +3561,35 @@ def start_watchdog(state: BridgeState, check_interval: float = 1.0) -> threading
             # Reclaim expired leases automatically
             state.reclaim_expired_lease_if_needed()
 
+            stop_idle_vnc = False
+            lease_extended = False
             with state.lock:
-                busy = len(state.active_execs) > 0
+                vnc_active = state._has_active_vnc_activity_locked(now)
+                if state.vnc_running and not vnc_active and (now - state.vnc_last_activity_at) >= state.vnc_idle_timeout_sec:
+                    stop_idle_vnc = True
+                busy = (len(state.active_execs) > 0) or vnc_active
                 if busy:
-                    # Pause idle timer while any /exec command is running
+                    # Pause idle timer while any /exec command or active Web VNC session is running
                     state.last_activity_at = now
+                if (
+                    vnc_active
+                    and state.pool_state == "leased"
+                    and state.lease_expires_at > 0
+                    and (state.lease_expires_at - now) <= 120
+                    and not state.max_duration_reached
+                ):
+                    state.lease_expires_at = int(now + 600)
+                    lease_extended = True
                 idle_elapsed = now - state.last_activity_at
                 total_elapsed = now - state.started_at
                 idle_limit = state.idle_timeout_sec
                 max_limit = state.max_duration_sec
                 draining_since = state.draining_since
                 drain_grace = state.drain_grace_sec
+            if stop_idle_vnc:
+                state.stop_vnc(reason="vnc_idle_timeout")
+            if lease_extended:
+                state._notify_metadata_change()
 
             if total_elapsed >= max_limit:
                 state.enter_draining()
@@ -2854,7 +3718,17 @@ def run_github_relay_loop(
             resp_bytes = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
             ct = "application/json"
 
-        ext = "png" if "image/png" in ct else "json"
+        ct_low = ct.lower()
+        if "video/mp4" in ct_low:
+            ext, up_ct = "mp4", "video/mp4"
+        elif "image/webp" in ct_low:
+            ext, up_ct = "webp", "image/webp"
+        elif "image/gif" in ct_low:
+            ext, up_ct = "gif", "image/gif"
+        elif "image/png" in ct_low:
+            ext, up_ct = "png", "image/png"
+        else:
+            ext, up_ct = "json", "application/json"
         try:
             tok = token_getter() if token_getter else token
             upload_release_asset_bytes(
@@ -2862,7 +3736,7 @@ def run_github_relay_loop(
                 tok,
                 f"resp-{run_id}-{req_id}.{ext}",
                 resp_bytes,
-                content_type="image/png" if ext == "png" else "application/json",
+                content_type=up_ct,
             )
             with relay_lock:
                 # Force fresh list on next poll since we mutated the release assets.
@@ -3123,6 +3997,7 @@ def main(argv: list[str] | None = None) -> int:
         worker_repo=worker_repo,
         registry_repo=registry_repo,
         token_getter=token_provider.get_token_for_repo,
+        cache_dir=cache_dir,
     )
 
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
@@ -3132,6 +4007,19 @@ def main(argv: list[str] | None = None) -> int:
     start_watchdog(state)
 
     tunnel_proc = None
+    tunnel_lock = threading.Lock()
+
+    def _ensure_cloudflared_on_demand() -> str:
+        nonlocal tunnel_proc
+        with tunnel_lock:
+            if state.tunnel_url and tunnel_proc is not None and tunnel_proc.poll() is None:
+                return state.tunnel_url
+            proc_new, url_new = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
+            tunnel_proc = proc_new
+            state.tunnel_url = url_new.rstrip("/")
+            return state.tunnel_url
+
+    state.ensure_tunnel_fn = _ensure_cloudflared_on_demand
     try:
         if not target_repo or not target_token:
             raise RuntimeError("TARGET_REPO and TARGET_TOKEN are required to publish private session handshake.")
@@ -3147,6 +4035,7 @@ def main(argv: list[str] | None = None) -> int:
             print("==> Opening ephemeral HTTPS tunnel (URL & token kept strictly private)...", flush=True)
             try:
                 tunnel_proc, tunnel_url = start_cloudflared_tunnel(actual_port, cache_dir=cache_dir)
+                state.tunnel_url = tunnel_url.rstrip("/")
                 effective_transport = "cloudflared"
             except Exception as exc:
                 if transport == "auto":
@@ -3217,6 +4106,8 @@ def main(argv: list[str] | None = None) -> int:
         if registry_repo and (target_token or token_provider.has_app_credentials):
             cleanup_run_assets(registry_repo, _get_registry_token(), run_id)
             print("==> Cleaned up ephemeral private session assets.", flush=True)
+        state.stop_vnc(reason="shutdown")
+        state.stop_active_recording()
         state.stop_all_apps()
         server.shutdown()
         server.server_close()

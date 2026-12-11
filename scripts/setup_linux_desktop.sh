@@ -4,6 +4,8 @@
 # - Lightweight window manager (openbox)
 # - Linux native software Vulkan 1.3 (Mesa Lavapipe via mesa-vulkan-drivers)
 # - X11 automation & capture toolkit (xdotool, wmctrl, scrot, x11-utils)
+# - Automatic screen recording & collage toolkit (ffmpeg, python3-pil/Pillow)
+# - On-demand Web VNC backend & static frontend (x11vnc, novnc, python3-websockify)
 # - Reserved extension hook for Wayland display backend (DESKTOP_BACKEND=wayland)
 #
 # Skipped completely by workflow when enable_desktop=false.
@@ -13,6 +15,7 @@ DISPLAY_NUM="${LIVE_DESKTOP_DISPLAY:-:99}"
 SCREEN_RES="${LIVE_DESKTOP_RESOLUTION:-1920x1080x24}"
 BACKEND="${LIVE_DESKTOP_BACKEND:-x11}"
 ENABLE_LAVAPIPE="${ENABLE_LAVAPIPE:-true}"
+LINUX_CACHE_DIR="${LIVE_DESKTOP_CACHE_DIR:-/tmp/ci-linux-desktop-cache}"
 
 echo "==> Provisioning Linux interactive desktop (backend=${BACKEND}, display=${DISPLAY_NUM}, res=${SCREEN_RES}, lavapipe=${ENABLE_LAVAPIPE})"
 
@@ -47,7 +50,11 @@ if [[ "${BACKEND}" != "x11" ]]; then
   exit 1
 fi
 
-PKGS=(xvfb openbox xdotool wmctrl scrot x11-utils dbus-x11)
+CACHED_FFMPEG="${LINUX_CACHE_DIR}/ffmpeg/ffmpeg"
+PKGS=(xvfb openbox xdotool wmctrl scrot x11-utils dbus-x11 x11vnc novnc python3-websockify python3-pil)
+if [[ ! -x "${CACHED_FFMPEG}" ]] && ! command -v ffmpeg >/dev/null 2>&1; then
+  PKGS+=(ffmpeg)
+fi
 if [[ "${ENABLE_LAVAPIPE}" == "true" ]]; then
   PKGS+=(mesa-vulkan-drivers vulkan-tools)
 fi
@@ -58,6 +65,23 @@ if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRON
   exit 1
 fi
 rm -f "$APT_LOG"
+
+# Verify Pillow is importable in default python3 (fallback to wheel install if needed)
+if ! python3 -c "import PIL" >/dev/null 2>&1; then
+  python3 -m pip install --quiet --only-binary=:all: pillow || true
+fi
+
+FFMPEG_BIN=""
+if [[ -x "${CACHED_FFMPEG}" ]]; then
+  FFMPEG_BIN="${CACHED_FFMPEG}"
+elif command -v ffmpeg >/dev/null 2>&1; then
+  FFMPEG_BIN="$(command -v ffmpeg)"
+fi
+
+NOVNC_DIR=""
+if [[ -f /usr/share/novnc/vnc.html ]]; then
+  NOVNC_DIR="/usr/share/novnc"
+fi
 
 # Start Xvfb if not already running on DISPLAY_NUM
 LOCK_FILE="/tmp/.X${DISPLAY_NUM#:}-lock"
@@ -114,7 +138,13 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
       echo "VK_ICD_FILENAMES=${LVP_ICD}"
       echo "VK_DRIVER_FILES=${LVP_ICD}"
     fi
+    if [[ -n "${FFMPEG_BIN}" ]]; then
+      echo "LIVE_DESKTOP_FFMPEG=${FFMPEG_BIN}"
+    fi
+    if [[ -n "${NOVNC_DIR}" ]]; then
+      echo "LIVE_DESKTOP_NOVNC_DIR=${NOVNC_DIR}"
+    fi
   } >> "${GITHUB_ENV}"
 fi
 
-echo "==> Linux interactive desktop READY on DISPLAY=${DISPLAY_NUM} (${SCREEN_RES})"
+echo "==> Linux interactive desktop READY on DISPLAY=${DISPLAY_NUM} (${SCREEN_RES}, ffmpeg=${FFMPEG_BIN:-none}, novnc=${NOVNC_DIR:-none})"

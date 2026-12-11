@@ -19,5 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+      - name: Ensure Pillow for desktop media unit tests
+        run: |
+          python3 -c "import PIL" 2>/dev/null || python3 -m pip install --quiet --only-binary=:all: pillow
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
