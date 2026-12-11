@@ -119,7 +119,11 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(len(plan["windows_entries"]), 1)
         self.assertEqual(len(plan["linux_entries"]), 1)
         expected_cf_tag = resolve_release.compute_rust_env_cache_tag(
-            {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true"}, None
+            {
+                "CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true",
+                "CARGO_BUILD_FINGERPRINT": "content",
+            },
+            None,
         )
         self.assertTrue(plan["windows_entries"][0]["cargo_checksum_freshness"])
         self.assertTrue(plan["linux_entries"][0]["cargo_checksum_freshness"])
@@ -368,7 +372,11 @@ class TestResolveRelease(unittest.TestCase):
 
     def test_auto_checksum_freshness_for_nightly_workspace_cache(self):
         tag_true = resolve_release.compute_rust_env_cache_tag(
-            {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true"}, None
+            {
+                "CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true",
+                "CARGO_BUILD_FINGERPRINT": "content",
+            },
+            None,
         )
         tag_false = resolve_release.compute_rust_env_cache_tag(
             {"CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "false"}, None
@@ -465,6 +473,34 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(
             explicit_plan["linux_entries"][0]["cache_shared_key"],
             f"abcd1234-release-linux-x64-{tag_false}",
+        )
+
+        # 6. User explicitly sets CARGO_BUILD_FINGERPRINT="mtime" -> respected without overwrite
+        tag_mtime = resolve_release.compute_rust_env_cache_tag(
+            {
+                "CARGO_UNSTABLE_CHECKSUM_FRESHNESS": "true",
+                "CARGO_BUILD_FINGERPRINT": "mtime",
+            },
+            None,
+        )
+        self.assertNotEqual(tag_true, tag_mtime)
+        cfg_explicit_mtime = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "env": {"CARGO_BUILD_FINGERPRINT": "mtime"},
+            },
+        }
+        mtime_plan = resolve_release.resolve_release_plan(
+            cfg_explicit_mtime,
+            repo_hash="abcd1234",
+            version_raw="0.2.0",
+            toolchain="nightly-2026-11-23",
+        )
+        self.assertTrue(mtime_plan["linux_entries"][0]["cargo_checksum_freshness"])
+        self.assertEqual(
+            mtime_plan["linux_entries"][0]["cache_shared_key"],
+            f"abcd1234-release-linux-x64-{tag_mtime}",
         )
 
 

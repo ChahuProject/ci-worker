@@ -116,12 +116,16 @@ def main():
         env[str(k)] = str(v)
     for k, v in (target.get("env") or {}).items():
         env[str(k)] = str(v)
-    if (
-        env.get("RELEASE_AUTO_CHECKSUM_FRESHNESS", "").strip().lower() == "true"
-        and "CARGO_UNSTABLE_CHECKSUM_FRESHNESS" not in env
-    ):
-        env["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] = "true"
-        print("==> Auto-enabled CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true (nightly workspace cache)", flush=True)
+    if env.get("RELEASE_AUTO_CHECKSUM_FRESHNESS", "").strip().lower() == "true":
+        injected: list[str] = []
+        if "CARGO_UNSTABLE_CHECKSUM_FRESHNESS" not in env:
+            env["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] = "true"
+            injected.append("CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true")
+        if "CARGO_BUILD_FINGERPRINT" not in env:
+            env["CARGO_BUILD_FINGERPRINT"] = "content"
+            injected.append("CARGO_BUILD_FINGERPRINT=content")
+        if injected:
+            print(f"==> Auto-enabled {' '.join(injected)} (nightly workspace cache)", flush=True)
 
     version = env.get("RELEASE_VERSION", "").strip()
     stamp = env.get("STAMP_CARGO_VERSION", "true").strip().lower() == "true"

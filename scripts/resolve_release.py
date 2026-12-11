@@ -230,6 +230,8 @@ def resolve_target_release_env(
         if "CARGO_UNSTABLE_CHECKSUM_FRESHNESS" not in merged:
             merged["CARGO_UNSTABLE_CHECKSUM_FRESHNESS"] = "true"
             auto_enabled = True
+            if "CARGO_BUILD_FINGERPRINT" not in merged:
+                merged["CARGO_BUILD_FINGERPRINT"] = "content"
     return merged, auto_enabled
 
 
