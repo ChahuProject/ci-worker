@@ -127,6 +127,17 @@ def load_federation_config(config_path: str = "") -> dict:
     return result
 
 
+def _decode_resp_bytes(resp) -> bytes:
+    raw = resp.read()
+    headers = getattr(resp, "headers", None)
+    encoding = ""
+    if headers is not None:
+        encoding = str(headers.get("Content-Encoding") or "").strip().lower()
+    if encoding == "gzip" and raw:
+        return gzip.decompress(raw)
+    return raw
+
+
 def _gh_json_conditional(
     method: str,
     url: str,
@@ -140,6 +151,7 @@ def _gh_json_conditional(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": UA,
     }
@@ -150,7 +162,7 @@ def _gh_json_conditional(
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
+            raw = _decode_resp_bytes(resp)
             new_etag = resp.headers.get("ETag") or etag
             data = json.loads(raw.decode("utf-8")) if raw else None
             return resp.status, data, new_etag
@@ -172,6 +184,7 @@ def _gh_json(
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
+        "Accept-Encoding": "gzip",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": UA,
     }
@@ -179,22 +192,77 @@ def _gh_json(
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read()
+        raw = _decode_resp_bytes(resp)
         return json.loads(raw.decode("utf-8")) if raw else None
 
 
 def _download_asset_json(asset_url: str, token: str) -> dict:
-    dl_req = urllib.request.Request(
-        asset_url,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/octet-stream",
-            "User-Agent": UA,
-        },
-    )
+    parsed = urllib.parse.urlparse(asset_url)
+    headers = {
+        "Accept": "application/octet-stream",
+        "Accept-Encoding": "gzip",
+        "User-Agent": UA,
+    }
+    if parsed.netloc == "api.github.com":
+        headers["Authorization"] = f"Bearer {token}"
+    dl_req = urllib.request.Request(asset_url, headers=headers)
     opener = urllib.request.build_opener(_NoAuthRedirect())
     with opener.open(dl_req, timeout=20) as dl_resp:
-        return json.loads(dl_resp.read().decode("utf-8"))
+        return json.loads(_decode_resp_bytes(dl_resp).decode("utf-8"))
+
+
+def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = None) -> list[dict]:
+    """Discover ci-live-sessions draft releases via GraphQL (0 REST cost), falling back to REST."""
+    if "/" in repo:
+        owner, name = repo.split("/", 1)
+        asset_filter = f"(first: 100, name: {json.dumps(asset_name)})" if asset_name else "(first: 100)"
+        gql = (
+            "query($owner: String!, $name: String!) {"
+            "  repository(owner: $owner, name: $name) {"
+            "    releases(first: 20, orderBy: {field: CREATED_AT, direction: DESC}) {"
+            "      nodes {"
+            "        databaseId"
+            "        isDraft"
+            "        tagName"
+            f"        releaseAssets{asset_filter} {{"
+            "          nodes { name url }"
+            "        }"
+            "      }"
+            "    }"
+            "  }"
+            "}"
+        )
+        payload = json.dumps({"query": gql, "variables": {"owner": owner, "name": name}}).encode("utf-8")
+        try:
+            resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload)
+            if isinstance(resp, list):
+                return resp
+            if isinstance(resp, dict) and not resp.get("errors"):
+                nodes = (((resp.get("data") or {}).get("repository") or {}).get("releases") or {}).get("nodes")
+                if isinstance(nodes, list):
+                    converted: list[dict] = []
+                    for node in nodes:
+                        if not isinstance(node, dict):
+                            continue
+                        rel_id = node.get("databaseId")
+                        if not rel_id:
+                            continue
+                        assets_nodes = ((node.get("releaseAssets") or {}).get("nodes")) or []
+                        converted.append({
+                            "id": rel_id,
+                            "draft": bool(node.get("isDraft")),
+                            "tag_name": node.get("tagName"),
+                            "upload_url": f"https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets{{?name,label}}",
+                            "assets": [
+                                {"name": a.get("name"), "url": a.get("url")}
+                                for a in assets_nodes
+                                if isinstance(a, dict) and a.get("name") and a.get("url")
+                            ],
+                        })
+                    return converted
+        except Exception:
+            pass
+    return _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", token) or []
 
 
 def _iter_session_draft_releases(releases: list[dict] | None) -> list[dict]:
@@ -208,7 +276,7 @@ def _iter_session_draft_releases(releases: list[dict] | None) -> list[dict]:
 
 def list_pool_sessions(repo: str, token: str) -> list[dict]:
     """List all active session-*.json handshakes across all ci-live-sessions draft releases."""
-    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", token) or []
+    releases = _fetch_session_releases(repo, token)
     matched_rels = _iter_session_draft_releases(releases)
     if not matched_rels:
         return []
@@ -409,8 +477,8 @@ def dispatch_live_desktop(
 
 
 def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
-    releases = _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", token) or []
     target_name = f"session-{run_id}.json"
+    releases = _fetch_session_releases(repo, token, asset_name=target_name)
     best: dict | None = None
     for rel in _iter_session_draft_releases(releases):
         for asset in rel.get("assets") or []:
@@ -722,7 +790,7 @@ def call_bridge(
     upload_base = str(handshake.get("upload_base") or "").strip()
 
     def _resolve_relay_release() -> tuple[int, str]:
-        releases = _gh_json("GET", f"https://api.github.com/repos/{relay_repo}/releases?per_page=100", gh_token) or []
+        releases = _fetch_session_releases(relay_repo, gh_token, asset_name=f"session-{run_id}.json")
         matched = _iter_session_draft_releases(releases)
         for rel in matched:
             for asset in rel.get("assets") or []:

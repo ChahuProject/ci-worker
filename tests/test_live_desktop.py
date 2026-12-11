@@ -1001,5 +1001,71 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
             self.assertEqual(ct, "application/json")
             self.assertEqual(json.loads(raw.decode("utf-8"))["via"], "relay-after-empty-200")
 
+
+
+    def test_client_list_pool_sessions_uses_graphql_zero_rest_and_falls_back(self) -> None:
+        import live_desktop_client
+
+        gql_resp = {
+            "data": {
+                "repository": {
+                    "releases": {
+                        "nodes": [
+                            {
+                                "databaseId": 999,
+                                "isDraft": True,
+                                "tagName": "ci-live-sessions",
+                                "releaseAssets": {
+                                    "nodes": [
+                                        {"name": "session-111.json", "url": "https://release-assets.githubusercontent.com/s111"}
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        with mock.patch.object(live_desktop_client, "_gh_json", return_value=gql_resp) as mock_gh, \
+             mock.patch.object(live_desktop_client, "_download_asset_json", return_value={"run_id": "111", "created_at": 100}):
+            sessions = live_desktop_client.list_pool_sessions("DuntingProject/dunting", "tok")
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["run_id"], "111")
+        self.assertEqual(mock_gh.call_args[0][1], "https://api.github.com/graphql")
+
+        # GraphQL 错误时自动回退 REST
+        rest_fallback = [{"id": 10, "draft": True, "tag_name": "ci-live-sessions", "upload_url": "https://uploads.github.com/u{?name}", "assets": []}]
+        with mock.patch.object(live_desktop_client, "_gh_json", side_effect=[{"errors": [{"message": "fail"}]}, rest_fallback]) as mock_fb:
+            rels = live_desktop_client._fetch_session_releases("DuntingProject/dunting", "tok")
+        self.assertEqual(len(rels), 1)
+        self.assertEqual(rels[0]["id"], 10)
+        self.assertIn("/releases?per_page=100", mock_fb.call_args_list[1][0][1])
+
+    def test_client_gh_json_decompresses_gzip_response(self) -> None:
+        import gzip
+        import live_desktop_client
+
+        payload = gzip.compress(b'{"ok": true}')
+
+        class _GzipMockResp:
+            status = 200
+            headers = {"Content-Encoding": "gzip", "ETag": '"e1"'}
+
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_GzipMockResp()):
+            status, data, etag = live_desktop_client._gh_json_conditional("GET", "https://api.github.com/x", "tok")
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(etag, '"e1"')
+
+
 if __name__ == "__main__":
     unittest.main()
