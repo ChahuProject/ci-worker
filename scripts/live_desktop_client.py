@@ -215,7 +215,7 @@ def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = N
     """Discover ci-live-sessions draft releases via GraphQL (0 REST cost), falling back to REST."""
     if "/" in repo:
         owner, name = repo.split("/", 1)
-        asset_filter = f"(first: 100, name: {json.dumps(asset_name)})" if asset_name else "(first: 100)"
+        asset_filter = f"(first: 100, name: {json.dumps(asset_name)})" if asset_name else "(last: 100)"
         gql = (
             "query($owner: String!, $name: String!) {"
             "  repository(owner: $owner, name: $name) {"
@@ -225,7 +225,7 @@ def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = N
             "        isDraft"
             "        tagName"
             f"        releaseAssets{asset_filter} {{"
-            "          nodes { name url }"
+            "          nodes { id name url }"
             "        }"
             "      }"
             "    }"
@@ -254,7 +254,7 @@ def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = N
                             "tag_name": node.get("tagName"),
                             "upload_url": f"https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets{{?name,label}}",
                             "assets": [
-                                {"name": a.get("name"), "url": a.get("url")}
+                                {"id": a.get("id"), "name": a.get("name"), "url": a.get("url")}
                                 for a in assets_nodes
                                 if isinstance(a, dict) and a.get("name") and a.get("url")
                             ],
@@ -263,6 +263,62 @@ def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = N
         except Exception:
             pass
     return _gh_json("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", token) or []
+
+
+def _fetch_relay_assets_graphql(
+    repo: str,
+    token: str,
+    *,
+    release_id: int | str | None = None,
+) -> list[dict] | None:
+    """Poll draft release assets via GraphQL (0 REST cost). Returns None on fallback."""
+    if "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    gql = (
+        "query($owner: String!, $name: String!) {"
+        "  repository(owner: $owner, name: $name) {"
+        "    releases(first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {"
+        "      nodes {"
+        "        databaseId"
+        "        isDraft"
+        "        tagName"
+        "        releaseAssets(last: 100) {"
+        "          nodes { id name url }"
+        "        }"
+        "      }"
+        "    }"
+        "  }"
+        "}"
+    )
+    payload = json.dumps({"query": gql, "variables": {"owner": owner, "name": name}}).encode("utf-8")
+    try:
+        resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload)
+    except Exception:
+        return None
+    if not isinstance(resp, dict) or resp.get("errors") or not isinstance(resp.get("data"), dict):
+        return None
+    nodes = ((resp["data"].get("repository") or {}).get("releases") or {}).get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    matched_assets: list[dict] = []
+    fallback_assets: list[dict] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if not (node.get("isDraft") and node.get("tagName") == SESSION_RELEASE_TAG):
+            continue
+        assets_nodes = ((node.get("releaseAssets") or {}).get("nodes")) or []
+        parsed_assets = [
+            {"id": a.get("id"), "name": a.get("name"), "url": a.get("url")}
+            for a in assets_nodes
+            if isinstance(a, dict) and a.get("name") and a.get("url")
+        ]
+        if release_id is not None and str(node.get("databaseId") or "") == str(release_id):
+            matched_assets.extend(parsed_assets)
+        else:
+            fallback_assets.extend(parsed_assets)
+    return matched_assets if matched_assets else fallback_assets
 
 
 def _iter_session_draft_releases(releases: list[dict] | None) -> list[dict]:
@@ -507,19 +563,16 @@ def fetch_handshake_federated(registry_repos: list[str], run_id: str, token: str
 
 def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 180) -> dict:
     deadline = time.time() + timeout_sec
-    releases_url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
     target_name = f"session-{run_id}.json"
-    etag: str | None = None
     while time.time() < deadline:
-        status, releases, etag = _gh_json_conditional("GET", releases_url, token, etag=etag)
-        if status != 304 and releases:
-            for rel in _iter_session_draft_releases(releases):
-                for asset in rel.get("assets") or []:
-                    if asset.get("name") == target_name:
-                        hs = _download_asset_json(asset["url"], token)
-                        if isinstance(hs, dict):
-                            hs.setdefault("registry_repo", repo)
-                        return hs
+        releases = _fetch_session_releases(repo, token, asset_name=target_name)
+        for rel in _iter_session_draft_releases(releases):
+            for asset in rel.get("assets") or []:
+                if asset.get("name") == target_name:
+                    hs = _download_asset_json(asset["url"], token)
+                    if isinstance(hs, dict):
+                        hs.setdefault("registry_repo", repo)
+                    return hs
         time.sleep(4)
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
@@ -837,33 +890,35 @@ def call_bridge(
         sleep_s = RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)]
         poll_idx += 1
         time.sleep(sleep_s)
-        try:
-            status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
-        except urllib.error.HTTPError as poll_err:
-            if poll_err.code in (404, 502, 503):
-                etag = None
+        assets = _fetch_relay_assets_graphql(relay_repo, gh_token, release_id=rel_id)
+        if assets is None:
+            try:
+                status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
+            except urllib.error.HTTPError as poll_err:
+                if poll_err.code in (404, 502, 503):
+                    etag = None
+                    continue
+                raise
+            if status == 304:
                 continue
-            raise
-        if status == 304:
-            continue
-        assets = data or []
+            assets = data or []
         hit = next((a for a in assets if str(a.get("name") or "").startswith(resp_prefix)), None)
         if hit:
-            dl_req = urllib.request.Request(
-                hit["url"],
-                headers={
-                    "Authorization": f"Bearer {gh_token}",
-                    "Accept": "application/octet-stream",
-                    "User-Agent": UA,
-                },
-            )
+            dl_headers = {
+                "Accept": "application/octet-stream",
+                "Accept-Encoding": "gzip",
+                "User-Agent": UA,
+            }
+            if urllib.parse.urlparse(hit["url"]).netloc == "api.github.com":
+                dl_headers["Authorization"] = f"Bearer {gh_token}"
+            dl_req = urllib.request.Request(hit["url"], headers=dl_headers)
             opener = urllib.request.build_opener(_NoAuthRedirect())
             raw = b""
             try:
                 for _attempt in range(4):
                     try:
                         with opener.open(dl_req, timeout=60) as dl_resp:
-                            raw = dl_resp.read()
+                            raw = _decode_resp_bytes(dl_resp)
                         break
                     except urllib.error.HTTPError as dl_err:
                         if dl_err.code in (404, 502, 503) and _attempt < 3:
@@ -871,10 +926,12 @@ def call_bridge(
                             continue
                         raise
             finally:
-                try:
-                    _gh_json("DELETE", f"https://api.github.com/repos/{relay_repo}/releases/assets/{hit['id']}", gh_token)
-                except Exception:
-                    pass
+                asset_id = hit.get("id")
+                if asset_id is not None and str(asset_id).isdigit():
+                    try:
+                        _gh_json("DELETE", f"https://api.github.com/repos/{relay_repo}/releases/assets/{asset_id}", gh_token)
+                    except Exception:
+                        pass
             ct = "image/png" if str(hit["name"]).endswith(".png") else "application/json"
             return raw, ct
     raise TimeoutError(f"Timed out waiting for relay response {resp_prefix}* on {relay_repo}")

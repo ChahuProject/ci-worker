@@ -1067,5 +1067,113 @@ class TestLiveDesktopWorkflowGuardrails(unittest.TestCase):
         self.assertEqual(etag, '"e1"')
 
 
+
+    def test_client_relay_poll_and_wait_handshake_use_graphql_zero_rest(self) -> None:
+        import gzip
+        import live_desktop_client
+
+        # 1. wait_for_handshake uses GraphQL (_fetch_session_releases)
+        hs_gql_resp = {
+            "data": {
+                "repository": {
+                    "releases": {
+                        "nodes": [
+                            {
+                                "databaseId": 555,
+                                "isDraft": True,
+                                "tagName": "ci-live-sessions",
+                                "releaseAssets": {
+                                    "nodes": [
+                                        {
+                                            "id": "RA_hs_1",
+                                            "name": "session-8888.json",
+                                            "url": "https://release-assets.githubusercontent.com/s8888",
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        with mock.patch.object(live_desktop_client, "_gh_json", return_value=hs_gql_resp) as mock_gh, \
+             mock.patch.object(live_desktop_client, "_download_asset_json", return_value={"run_id": "8888"}):
+            hs = live_desktop_client.wait_for_handshake("DuntingProject/dunting", "8888", "tok", timeout_sec=5)
+        self.assertEqual(hs["run_id"], "8888")
+        self.assertEqual(hs["registry_repo"], "DuntingProject/dunting")
+        self.assertEqual(mock_gh.call_args[0][1], "https://api.github.com/graphql")
+
+        # 2. github-relay poll uses GraphQL, downloads pre-signed URL without Authorization, skips DELETE on node ID
+        handshake = {
+            "run_id": "8888",
+            "transport": "github-relay",
+            "release_id": 555,
+            "upload_base": "https://uploads.github.com/repos/DuntingProject/dunting/releases/555/assets",
+        }
+        calls: list[tuple[str, str]] = []
+        dl_auth_headers: list[str | None] = []
+        gz_payload = gzip.compress(b'{"ok": true, "via": "graphql-relay"}')
+
+        class _GzResp:
+            headers = {"Content-Encoding": "gzip"}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return gz_payload
+
+        class _Opener:
+            def open(self, req, timeout=60):
+                dl_auth_headers.append(req.get_header("Authorization"))
+                return _GzResp()
+
+        def fake_gh_json(method, url, token, **kwargs):
+            calls.append((method, url))
+            if "uploads.github.com" in url:
+                return {"id": 1}
+            if url == "https://api.github.com/graphql":
+                cmd_url = calls[0][1]
+                cmd_name = cmd_url.split("name=")[-1]
+                req_id = cmd_name[len("cmd-8888-"):-len(".json")]
+                return {
+                    "data": {
+                        "repository": {
+                            "releases": {
+                                "nodes": [
+                                    {
+                                        "databaseId": 555,
+                                        "isDraft": True,
+                                        "tagName": "ci-live-sessions",
+                                        "releaseAssets": {
+                                            "nodes": [
+                                                {
+                                                    "id": "RA_kwDO_node_1",
+                                                    "name": f"resp-8888-{req_id}.json",
+                                                    "url": "https://release-assets.githubusercontent.com/resp1",
+                                                }
+                                            ]
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            raise AssertionError(f"Unexpected REST call: {method} {url}")
+
+        with mock.patch.object(live_desktop_client, "_gh_json", side_effect=fake_gh_json), \
+             mock.patch.object(live_desktop_client, "_gh_json_conditional", side_effect=AssertionError("REST poll should not be called")), \
+             mock.patch("urllib.request.build_opener", return_value=_Opener()), \
+             mock.patch("time.sleep"):
+            raw, ct = live_desktop_client.call_bridge(
+                handshake, "GET", "/status", repo="DuntingProject/dunting", gh_token="tok", timeout=10
+            )
+        self.assertEqual(ct, "application/json")
+        self.assertEqual(json.loads(raw.decode("utf-8"))["via"], "graphql-relay")
+        self.assertEqual(dl_auth_headers, [None])
+        self.assertEqual([c[0] for c in calls], ["POST", "POST"])
+
 if __name__ == "__main__":
     unittest.main()
