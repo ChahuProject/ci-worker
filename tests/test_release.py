@@ -1215,7 +1215,36 @@ class TestWorkflowYamlValidity(unittest.TestCase):
                 with_cfg = rust_cache_steps[0]["with"]
                 self.assertIn("shared-key", with_cfg)
                 self.assertIn("cache-workspace-crates", with_cfg)
+                self.assertEqual(with_cfg.get("cache-targets"), "${{ !matrix.target.cache_workspace_crates }}")
                 self.assertNotIn("key", with_cfg)
+
+                steps = parsed_rel["jobs"][job_name]["steps"]
+                sub_steps = [s for s in steps if s.get("id") == "sub_hash"]
+                self.assertEqual(len(sub_steps), 1)
+                self.assertIn("git -C target submodule status", sub_steps[0]["run"])
+                self.assertIn("hash=nosub", sub_steps[0]["run"])
+
+                rel_cache_steps = [
+                    s for s in steps if s.get("name") == "Cache release target artifacts"
+                ]
+                self.assertEqual(len(rel_cache_steps), 1)
+                rc_step = rel_cache_steps[0]
+                self.assertEqual(rc_step["uses"], "actions/cache@v6")
+                self.assertEqual(
+                    rc_step["if"],
+                    "matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true",
+                )
+                rc_with = rc_step["with"]
+                for expected_path in (
+                    "target/target/release/deps",
+                    "target/target/release/.fingerprint",
+                    "target/target/release/build",
+                ):
+                    self.assertIn(expected_path, rc_with["path"])
+                self.assertIn("steps.sub_hash.outputs.hash", rc_with["key"])
+                self.assertIn("matrix.target.cache_shared_key", rc_with["key"])
+                self.assertIn("hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml')", rc_with["key"])
+                self.assertIn("release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-", rc_with["restore-keys"])
 
 
 if __name__ == "__main__":

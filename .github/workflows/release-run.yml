@@ -158,6 +158,17 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
+      - name: Compute submodule hash
+        id: sub_hash
+        shell: bash
+        run: |
+          SUB_STATUS="$(git -C target submodule status 2>/dev/null || true)"
+          if [ -z "$SUB_STATUS" ]; then
+            echo "hash=nosub" >> "$GITHUB_OUTPUT"
+          else
+            SUB_HASH="$(printf '%s' "$SUB_STATUS" | tr -d '\r' | sha256sum | cut -c1-8)"
+            echo "hash=$SUB_HASH" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install apt packages
         if: matrix.target.apt_packages != ''
         run: |
@@ -182,9 +193,22 @@ jobs:
         with:
           workspaces: target
           shared-key: ${{ matrix.target.cache_shared_key }}
+          cache-targets: ${{ !matrix.target.cache_workspace_crates }}
           cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}
           save-if: true
           cache-on-failure: true
+      - name: Cache release target artifacts
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/target/release/deps
+            target/target/release/.fingerprint
+            target/target/release/build
+          key: release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}
+          restore-keys: |
+            release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-
+            release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-
       - name: Extra cache 1
         if: matrix.target.extra_cache_0_path != ''
         uses: actions/cache@v6
@@ -304,6 +328,17 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
           path: target
+      - name: Compute submodule hash
+        id: sub_hash
+        shell: bash
+        run: |
+          SUB_STATUS="$(git -C target submodule status 2>/dev/null || true)"
+          if [ -z "$SUB_STATUS" ]; then
+            echo "hash=nosub" >> "$GITHUB_OUTPUT"
+          else
+            SUB_HASH="$(printf '%s' "$SUB_STATUS" | tr -d '\r' | sha256sum | cut -c1-8)"
+            echo "hash=$SUB_HASH" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -329,9 +364,22 @@ jobs:
         with:
           workspaces: target
           shared-key: ${{ matrix.target.cache_shared_key }}
+          cache-targets: ${{ !matrix.target.cache_workspace_crates }}
           cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}
           save-if: true
           cache-on-failure: true
+      - name: Cache release target artifacts
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/target/release/deps
+            target/target/release/.fingerprint
+            target/target/release/build
+          key: release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}
+          restore-keys: |
+            release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-
+            release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-
       - name: Extra cache 1
         if: matrix.target.extra_cache_0_path != ''
         uses: actions/cache@v6
