@@ -203,6 +203,28 @@ def resolve_delta_config(raw_delta: object) -> dict:
     }
 
 
+def compute_rust_env_cache_tag(release_env: object, target_env: object) -> str:
+    """Compute deterministic `env-<sha8>` cache tag from sorted CARGO_*/RUST* env vars.
+
+    Merges `[release.env]` with `[[release.target]].env` (target overrides release).
+    Returns empty string when no CARGO_*/RUST* variables are declared so existing
+    cache keys without Rust/Cargo env overrides remain backward-compatible.
+    """
+    merged: dict[str, str] = {}
+    for raw in (release_env, target_env):
+        if not isinstance(raw, dict):
+            continue
+        for k, v in raw.items():
+            ks = str(k).strip()
+            if ks.startswith("CARGO_") or ks.startswith("RUST"):
+                merged[ks] = str(v)
+    if not merged:
+        return ""
+    canonical = "\n".join(f"{k}={merged[k]}" for k in sorted(merged))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+    return f"env-{digest}"
+
+
 def _resolve_target_extra_caches(extra_caches: list[dict] | None, target_id: str) -> dict[str, str]:
     """Normalize up to 4 [[release.target.extra_cache]] entries with target_id fallback keys."""
     resolved = resolve_extra_caches(extra_caches, max_slots=MAX_EXTRA_CACHES)
@@ -277,8 +299,22 @@ def resolve_release_plan(
         timeout_minutes = int(t.get("timeout_minutes") or 45)
         apt_pkgs = " ".join(str(p).strip() for p in (t.get("apt_packages") or []) if str(p).strip())
         rust_cache = bool(t.get("rust_cache", True))
+        raw_cwc = t.get("cache_workspace_crates")
+        if raw_cwc is None:
+            cache_workspace_crates = True
+        elif isinstance(raw_cwc, bool):
+            cache_workspace_crates = raw_cwc
+        else:
+            parsed_cwc = parse_optional_bool(raw_cwc)
+            if parsed_cwc is None:
+                raise ValueError(
+                    f"Invalid [[release.target]] '{tid}' cache_workspace_crates '{raw_cwc}': expected boolean"
+                )
+            cache_workspace_crates = parsed_cwc
         sccache = bool(t.get("sccache", True))
-        explicit_shared = str(t.get("cache_shared_key") or f"release-{tid}").strip()
+        base_shared = str(t.get("cache_shared_key") or f"release-{tid}").strip()
+        env_tag = compute_rust_env_cache_tag(release_cfg.get("env"), t.get("env"))
+        explicit_shared = f"{base_shared}-{env_tag}" if env_tag else base_shared
         cache_shared_key = resolve_cache_shared_key(repo_hash, tid, explicit_shared)
         extra_cache_fields = _resolve_target_extra_caches(t.get("extra_cache") or [], tid)
 
@@ -293,6 +329,7 @@ def resolve_release_plan(
             "timeout_minutes": timeout_minutes,
             "apt_packages": apt_pkgs,
             "rust_cache": rust_cache,
+            "cache_workspace_crates": cache_workspace_crates,
             "cache_shared_key": cache_shared_key,
             "sccache": sccache,
             **extra_cache_fields,

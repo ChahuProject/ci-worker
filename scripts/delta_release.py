@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Generate and verify declarative delta update manifests & sliding-window patches via pengj-updater."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import urllib.error
 import urllib.parse
@@ -19,6 +22,10 @@ from resolve_release import decode_public_release_repo, resolve_delta_config
 LZ_MAGIC = b"PJLZ1"
 LZ_HEADER_LEN = 13
 DEFAULT_MAX_DECOMPRESS_BYTES = 512 * 1024 * 1024
+DELTA_DOWNLOAD_WORKERS = 4
+
+_NATIVE_DECOMPRESS_LOCK = threading.Lock()
+_NATIVE_DECOMPRESS_CACHE: dict[str, bool] = {}
 
 
 class NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -106,6 +113,110 @@ def decompress_pjlz1(data: bytes, max_output_bytes: int = DEFAULT_MAX_DECOMPRESS
     if len(out) != expected_len:
         raise ValueError(f"Decompressed size {len(out)} does not match PJLZ1 header size {expected_len}")
     return bytes(out)
+
+
+def clear_native_decompress_cache() -> None:
+    """Clear cached `pengj-updater decompress` capability probe results (primarily for tests)."""
+    with _NATIVE_DECOMPRESS_LOCK:
+        _NATIVE_DECOMPRESS_CACHE.clear()
+
+
+def probe_native_decompress(updater_bin: str) -> bool:
+    """Probe whether `updater_bin` supports `pengj-updater decompress <in> <out>` (cached)."""
+    key = str(updater_bin or "").strip()
+    if not key:
+        return False
+    with _NATIVE_DECOMPRESS_LOCK:
+        if key in _NATIVE_DECOMPRESS_CACHE:
+            return _NATIVE_DECOMPRESS_CACHE[key]
+
+    supported = False
+    try:
+        res = subprocess.run(
+            [key, "decompress", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            supported = True
+        else:
+            top = subprocess.run(
+                [key, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            help_text = f"{top.stdout}\n{top.stderr}"
+            if top.returncode == 0 and re.search(r"\bdecompress\b", help_text):
+                supported = True
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+
+    with _NATIVE_DECOMPRESS_LOCK:
+        _NATIVE_DECOMPRESS_CACHE[key] = supported
+    return supported
+
+
+def decompress_pjlz1_to_file(
+    archive_bytes: bytes,
+    dest_path: str,
+    *,
+    updater_bin: str = "pengj-updater",
+    use_native: bool | None = None,
+) -> str:
+    """Decompress a PJLZ1 payload to `dest_path`, preferring native `pengj-updater decompress`.
+
+    Gracefully falls back to pure-Python `decompress_pjlz1` when the installed
+    `pengj-updater` does not support `decompress` or native invocation fails.
+    Returns `"native"` or `"python"`.
+    """
+    parent = os.path.dirname(dest_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    native = probe_native_decompress(updater_bin) if use_native is None else bool(use_native)
+    if native:
+        tmp_in = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=parent or None,
+                prefix=".pjlz-in-",
+                suffix=".pjlz",
+                delete=False,
+            ) as tf:
+                tmp_in = tf.name
+                tf.write(archive_bytes)
+            res = subprocess.run(
+                [updater_bin, "decompress", tmp_in, dest_path],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and os.path.isfile(dest_path):
+                return "native"
+            err_detail = (res.stderr or res.stdout or "").strip()[:200]
+            print(
+                f"Warn: native '{updater_bin} decompress' exited {res.returncode} ({err_detail}); "
+                "falling back to pure-Python PJLZ1 decoder.",
+                file=sys.stderr,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(
+                f"Warn: native '{updater_bin} decompress' failed ({exc}); "
+                "falling back to pure-Python PJLZ1 decoder.",
+                file=sys.stderr,
+            )
+        finally:
+            if tmp_in and os.path.exists(tmp_in):
+                try:
+                    os.remove(tmp_in)
+                except OSError:
+                    pass
+
+    raw_bytes = decompress_pjlz1(archive_bytes)
+    with open(dest_path, "wb") as f:
+        f.write(raw_bytes)
+    return "python"
 
 
 def normalize_safe_relpath(raw: str) -> str:
@@ -467,92 +578,167 @@ def run_delta_pack(
                 flush=True,
             )
 
-            for idx, (rel_obj, manifest_asset) in enumerate(selected):
-                rel_tag = str(rel_obj.get("tag_name") or f"prev-{idx}")
-                fallback_manifest_url = str(manifest_asset.get("browser_download_url") or "")
-                try:
-                    manifest_bytes = asset_downloader(rel_obj, manifest_filename, fallback_manifest_url, token)
-                    hist_doc = json.loads(manifest_bytes.decode("utf-8"))
-                except Exception as exc:
-                    print(
-                        f"Warn: failed to fetch/parse historical manifest from {rel_tag} ({exc}); skipping.",
-                        file=sys.stderr,
-                    )
-                    continue
+            if selected:
+                use_native_decompress = probe_native_decompress(updater_bin)
+                print(
+                    f"==> Historical PJLZ1 decoder: {'native pengj-updater decompress' if use_native_decompress else 'pure-Python fallback'} "
+                    f"(download_workers={DELTA_DOWNLOAD_WORKERS})",
+                    flush=True,
+                )
 
-                pm_path = os.path.join(prev_manifests_dir, f"prev_{idx}.json")
-                with open(pm_path, "wb") as f:
-                    f.write(manifest_bytes)
-                prev_manifest_paths.append(pm_path)
-
-                prev_dir = os.path.join(prev_dirs_root, f"prev_{idx}")
-                os.makedirs(prev_dir, exist_ok=True)
-                has_baseline_files = False
-
-                for hist_file in hist_doc.get("files") or []:
-                    if not isinstance(hist_file, dict):
-                        continue
+                def _fetch_manifest(item: tuple[int, dict, dict]) -> tuple[int, str, dict, bytes | None, dict | None, Exception | None]:
+                    idx, rel_obj, manifest_asset = item
+                    rel_tag = str(rel_obj.get("tag_name") or f"prev-{idx}")
+                    fallback_manifest_url = str(manifest_asset.get("browser_download_url") or "")
                     try:
-                        rel_path = normalize_safe_relpath(str(hist_file.get("path") or ""))
-                    except ValueError as exc:
-                        print(f"Warn: skipping unsafe path in {rel_tag} manifest ({exc})", file=sys.stderr)
+                        m_bytes = asset_downloader(rel_obj, manifest_filename, fallback_manifest_url, token)
+                        doc = json.loads(m_bytes.decode("utf-8"))
+                        return idx, rel_tag, rel_obj, m_bytes, doc, None
+                    except Exception as exc:
+                        return idx, rel_tag, rel_obj, None, None, exc
+
+                manifest_results: dict[int, tuple[str, dict, bytes | None, dict | None, Exception | None]] = {}
+                with ThreadPoolExecutor(max_workers=min(DELTA_DOWNLOAD_WORKERS, len(selected))) as pool:
+                    futures = [pool.submit(_fetch_manifest, (idx, rel_obj, manifest_asset)) for idx, (rel_obj, manifest_asset) in enumerate(selected)]
+                    for fut in as_completed(futures):
+                        idx, rel_tag, rel_obj, m_bytes, doc, exc = fut.result()
+                        manifest_results[idx] = (rel_tag, rel_obj, m_bytes, doc, exc)
+
+                planned_keys: set[tuple[str, str]] = set()
+                prev_dirs_by_idx: dict[int, str] = {}
+                baseline_tasks: list[dict] = []
+
+                for idx in range(len(selected)):
+                    rel_tag, rel_obj, manifest_bytes, hist_doc, exc = manifest_results[idx]
+                    if exc is not None or manifest_bytes is None or hist_doc is None:
+                        print(
+                            f"Warn: failed to fetch/parse historical manifest from {rel_tag} ({exc}); skipping.",
+                            file=sys.stderr,
+                        )
                         continue
 
-                    current_sha = current_hashes.get(rel_path)
-                    from_sha = str(hist_file.get("sha256") or "").strip().lower()
-                    if not current_sha or not from_sha or current_sha == from_sha:
-                        continue
+                    pm_path = os.path.join(prev_manifests_dir, f"prev_{idx}.json")
+                    with open(pm_path, "wb") as f:
+                        f.write(manifest_bytes)
+                    prev_manifest_paths.append(pm_path)
 
-                    component = str(hist_file.get("component") or "").strip() or infer_component(rel_path)
-                    if not is_delta_eligible(
-                        rel_path,
-                        component,
-                        delta_cfg["immutable_components"],
-                        delta_cfg["delta_targets"],
-                    ):
-                        continue
+                    prev_dir = os.path.join(prev_dirs_root, f"prev_{idx}")
+                    os.makedirs(prev_dir, exist_ok=True)
+                    prev_dirs_by_idx[idx] = prev_dir
 
-                    key = (rel_path, from_sha)
-                    if key in downloaded_baselines:
-                        continue
+                    for hist_file in hist_doc.get("files") or []:
+                        if not isinstance(hist_file, dict):
+                            continue
+                        try:
+                            rel_path = normalize_safe_relpath(str(hist_file.get("path") or ""))
+                        except ValueError as path_exc:
+                            print(f"Warn: skipping unsafe path in {rel_tag} manifest ({path_exc})", file=sys.stderr)
+                            continue
 
-                    archive_url = str(hist_file.get("archive_url") or "").strip()
-                    archive_sha = str(hist_file.get("archive_sha256") or "").strip().lower()
-                    compression = str(hist_file.get("compression") or "none").strip().lower()
-                    if not archive_url:
-                        continue
+                        current_sha = current_hashes.get(rel_path)
+                        from_sha = str(hist_file.get("sha256") or "").strip().lower()
+                        if not current_sha or not from_sha or current_sha == from_sha:
+                            continue
 
-                    asset_name = urllib.parse.unquote(
-                        os.path.basename(urllib.parse.urlparse(archive_url).path)
-                    )
+                        component = str(hist_file.get("component") or "").strip() or infer_component(rel_path)
+                        if not is_delta_eligible(
+                            rel_path,
+                            component,
+                            delta_cfg["immutable_components"],
+                            delta_cfg["delta_targets"],
+                        ):
+                            continue
+
+                        key = (rel_path, from_sha)
+                        if key in planned_keys:
+                            continue
+
+                        archive_url = str(hist_file.get("archive_url") or "").strip()
+                        archive_sha = str(hist_file.get("archive_sha256") or "").strip().lower()
+                        compression = str(hist_file.get("compression") or "none").strip().lower()
+                        if not archive_url:
+                            continue
+
+                        asset_name = urllib.parse.unquote(
+                            os.path.basename(urllib.parse.urlparse(archive_url).path)
+                        )
+                        dest_path = os.path.join(prev_dir, *rel_path.split("/"))
+                        planned_keys.add(key)
+                        baseline_tasks.append(
+                            {
+                                "idx": idx,
+                                "rel_tag": rel_tag,
+                                "rel_obj": rel_obj,
+                                "rel_path": rel_path,
+                                "from_sha": from_sha,
+                                "asset_name": asset_name,
+                                "archive_url": archive_url,
+                                "archive_sha": archive_sha,
+                                "compression": compression,
+                                "dest_path": dest_path,
+                            }
+                        )
+
+                def _fetch_and_restore_baseline(task: dict) -> tuple[int, tuple[str, str], bool]:
+                    idx = task["idx"]
+                    rel_tag = task["rel_tag"]
+                    rel_path = task["rel_path"]
+                    from_sha = task["from_sha"]
+                    dest_path = task["dest_path"]
+                    compression = task["compression"]
+                    archive_bytes: bytes | None = None
                     try:
-                        archive_bytes = asset_downloader(rel_obj, asset_name, archive_url, token)
+                        archive_bytes = asset_downloader(
+                            task["rel_obj"],
+                            task["asset_name"],
+                            task["archive_url"],
+                            token,
+                        )
+                        archive_sha = task["archive_sha"]
                         if archive_sha and compute_sha256_bytes(archive_bytes) != archive_sha:
-                            raise ValueError(f"archive sha256 mismatch for {asset_name}")
+                            raise ValueError(f"archive sha256 mismatch for {task['asset_name']}")
                         if compression == "lz":
-                            raw_bytes = decompress_pjlz1(archive_bytes)
+                            decompress_pjlz1_to_file(
+                                archive_bytes,
+                                dest_path,
+                                updater_bin=updater_bin,
+                                use_native=use_native_decompress,
+                            )
                         elif compression == "none":
-                            raw_bytes = archive_bytes
+                            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                            with open(dest_path, "wb") as f:
+                                f.write(archive_bytes)
                         else:
                             raise ValueError(f"unsupported historical compression '{compression}'")
-                        if compute_sha256_bytes(raw_bytes) != from_sha:
+                        archive_bytes = None
+                        if compute_sha256_file(dest_path) != from_sha:
+                            try:
+                                os.remove(dest_path)
+                            except OSError:
+                                pass
                             raise ValueError(f"decompressed sha256 mismatch for {rel_path}")
+                        return idx, (rel_path, from_sha), True
                     except Exception as exc:
                         print(
                             f"Warn: failed to fetch/restore baseline '{rel_path}' from {rel_tag} ({exc}); skipping delta.",
                             file=sys.stderr,
                         )
-                        continue
+                        return idx, (rel_path, from_sha), False
+                    finally:
+                        archive_bytes = None
 
-                    dest_path = os.path.join(prev_dir, *rel_path.split("/"))
-                    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                    with open(dest_path, "wb") as f:
-                        f.write(raw_bytes)
-                    downloaded_baselines.add(key)
-                    has_baseline_files = True
+                succeeded_idxs: set[int] = set()
+                if baseline_tasks:
+                    with ThreadPoolExecutor(max_workers=min(DELTA_DOWNLOAD_WORKERS, len(baseline_tasks))) as pool:
+                        futures = [pool.submit(_fetch_and_restore_baseline, t) for t in baseline_tasks]
+                        for fut in as_completed(futures):
+                            idx, key, ok = fut.result()
+                            if ok:
+                                downloaded_baselines.add(key)
+                                succeeded_idxs.add(idx)
 
-                if has_baseline_files:
-                    prev_dir_paths.append(prev_dir)
+                for idx in sorted(succeeded_idxs):
+                    prev_dir_paths.append(prev_dirs_by_idx[idx])
 
         out_manifest_staged = os.path.join(staging_out, manifest_filename)
         pack_cmd = build_pack_manifest_cmd(

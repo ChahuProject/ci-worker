@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Generate unified SHA256SUMS.txt and publish GitHub Release + assets to TARGET_REPO."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+import email.utils
 import hashlib
 import json
 import mimetypes
 import os
+import random
+import re
 import sys
 import time
 import urllib.error
@@ -71,35 +76,232 @@ def guess_content_type(filename: str) -> str:
     return ctype or "application/octet-stream"
 
 
-def upload_asset_with_retry(token: str, upload_base_url: str, file_path: str, retries: int = 3):
+UPLOAD_MAX_WORKERS = 6
+DEFAULT_UPLOAD_RETRIES = 4
+_UPLOAD_URL_RE = re.compile(r"/repos/([^/]+/[^/]+)/releases/(\d+)/assets(?:/|$)")
+
+
+def _parse_repo_and_release_id(upload_base_url: str) -> tuple[str, str]:
+    m = _UPLOAD_URL_RE.search(str(upload_base_url or ""))
+    if not m:
+        return "", ""
+    return m.group(1), m.group(2)
+
+
+def _is_already_exists_422(err_body: str) -> bool:
+    text = (err_body or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            for item in parsed.get("errors") or []:
+                if isinstance(item, dict) and str(item.get("code") or "").lower() == "already_exists":
+                    return True
+    except (ValueError, TypeError):
+        pass
+    return "already_exists" in text.lower()
+
+
+def _delete_existing_release_asset(token: str, repo: str, release_id: str | int, asset_name: str) -> bool:
+    """Query existing assets on a release and delete any matching `asset_name` (idempotent 422 recovery)."""
+    assets = gh(token, "GET", f"https://api.github.com/repos/{repo}/releases/{release_id}/assets?per_page=100")
+    if not isinstance(assets, list):
+        return False
+    deleted = False
+    for asset in assets:
+        if isinstance(asset, dict) and str(asset.get("name") or "") == asset_name:
+            asset_id = asset.get("id")
+            if asset_id is not None:
+                gh(token, "DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}")
+                deleted = True
+    return deleted
+
+
+def _parse_retry_after(raw_header: str | None, *, max_delay: float = 60.0) -> float | None:
+    raw = str(raw_header or "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        return min(max(val, 0.5), max_delay)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return min(max(delta, 0.5), max_delay)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_retry_delay(
+    attempt: int,
+    retry_after: str | None = None,
+    *,
+    base_delay: float = 2.0,
+    max_delay: float = 60.0,
+) -> float:
+    parsed = _parse_retry_after(retry_after, max_delay=max_delay)
+    if parsed is not None:
+        return parsed
+    exp_delay = min(base_delay * (2 ** max(attempt - 1, 0)), max_delay)
+    return exp_delay + random.uniform(0.0, 1.0)
+
+
+def upload_asset_with_retry(
+    token: str,
+    upload_base_url: str,
+    file_path: str,
+    retries: int = DEFAULT_UPLOAD_RETRIES,
+    *,
+    repo: str = "",
+    release_id: str | int | None = None,
+    sleep_fn=time.sleep,
+):
     name = os.path.basename(file_path)
     url = f"{upload_base_url}?name={urllib.parse.quote(name)}"
     content_type = guess_content_type(name)
-    with open(file_path, "rb") as f:
-        payload = f.read()
+    parsed_repo, parsed_rid = _parse_repo_and_release_id(upload_base_url)
+    eff_repo = (repo or "").strip() or parsed_repo
+    eff_rid = str(release_id).strip() if release_id is not None and str(release_id).strip() else parsed_rid
 
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                method="POST",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github+json",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                    "Content-Type": content_type,
-                    "Content-Length": str(len(payload)),
-                },
-            )
-            with urllib.request.urlopen(req, timeout=180) as r:
-                return json.loads(r.read().decode("utf-8"))
-        except Exception as e:
-            if attempt == retries:
+    payload: bytes | None = None
+    try:
+        with open(file_path, "rb") as f:
+            payload = f.read()
+        content_length = str(len(payload))
+
+        for attempt in range(1, retries + 1):
+            req = None
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    method="POST",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                        "Content-Type": content_type,
+                        "Content-Length": content_length,
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                req = None
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                code = int(getattr(e, "code", 0) or 0)
+
+                if code == 422 and _is_already_exists_422(err_body):
+                    if attempt == retries:
+                        raise
+                    deleted = False
+                    if eff_repo and eff_rid:
+                        try:
+                            deleted = _delete_existing_release_asset(token, eff_repo, eff_rid, name)
+                        except Exception as del_exc:
+                            print(
+                                f"Warn: failed to delete existing asset '{name}' on {eff_repo}#{eff_rid} ({del_exc})",
+                                file=sys.stderr,
+                            )
+                    wait_s = _compute_retry_delay(attempt, base_delay=1.0)
+                    print(
+                        f"Warn: upload '{name}' hit HTTP 422 already_exists (deleted_existing={deleted}); "
+                        f"retrying attempt {attempt + 1}/{retries} in {wait_s:.1f}s...",
+                        file=sys.stderr,
+                    )
+                    sleep_fn(wait_s)
+                    continue
+
+                if code in (429, 403) or 500 <= code < 600:
+                    if attempt == retries:
+                        raise
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    wait_s = _compute_retry_delay(attempt, retry_after)
+                    print(
+                        f"Warn: upload '{name}' attempt {attempt}/{retries} failed with HTTP {code} "
+                        f"(Retry-After={retry_after or '-'}); retrying in {wait_s:.1f}s...",
+                        file=sys.stderr,
+                    )
+                    sleep_fn(wait_s)
+                    continue
+
                 raise
-            wait_s = attempt * 3
-            print(f"Warn: upload '{name}' attempt {attempt}/{retries} failed ({e}); retrying in {wait_s}s...", file=sys.stderr)
-            time.sleep(wait_s)
+            except Exception as e:
+                req = None
+                if attempt == retries:
+                    raise
+                wait_s = _compute_retry_delay(attempt)
+                print(
+                    f"Warn: upload '{name}' attempt {attempt}/{retries} failed ({e}); "
+                    f"retrying in {wait_s:.1f}s...",
+                    file=sys.stderr,
+                )
+                sleep_fn(wait_s)
+    finally:
+        payload = None
+
+
+def upload_assets_concurrently(
+    token: str,
+    tasks: list[dict],
+    *,
+    max_workers: int = UPLOAD_MAX_WORKERS,
+    uploader=None,
+) -> list[dict]:
+    """Upload release assets across private/mirror releases concurrently, largest files first."""
+    if not tasks:
+        return []
+    ordered = sorted(
+        tasks,
+        key=lambda t: (
+            -int(t.get("size", 0)),
+            str(t.get("name") or os.path.basename(t["file_path"])),
+            str(t.get("label") or ""),
+        ),
+    )
+    upload_fn = uploader or upload_asset_with_retry
+    workers = max(1, min(int(max_workers), len(ordered)))
+    print(
+        f"Uploading {len(ordered)} asset task(s) concurrently (max_workers={workers}, largest-first)...",
+        flush=True,
+    )
+
+    def _run_one(task: dict) -> dict:
+        fp = task["file_path"]
+        fname = str(task.get("name") or os.path.basename(fp))
+        size_mib = int(task.get("size", 0)) / (1024 * 1024)
+        label = str(task.get("label") or "asset")
+        print(f"Uploading {label} asset: {fname} ({size_mib:.2f} MiB)...", flush=True)
+        return upload_fn(
+            token,
+            task["upload_base_url"],
+            fp,
+            repo=str(task.get("repo") or ""),
+            release_id=task.get("release_id"),
+        )
+
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {pool.submit(_run_one, task): task for task in ordered}
+        for fut in as_completed(future_map):
+            task = future_map[fut]
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                fname = str(task.get("name") or os.path.basename(task["file_path"]))
+                label = str(task.get("label") or "asset")
+                print(f"Error: failed to upload {label} asset '{fname}': {exc}", file=sys.stderr)
+                raise
+    return results
 
 
 def build_release_payload(
@@ -284,20 +486,13 @@ def main():
     print(f"Creating GitHub Release {tag} on {repo} (draft={is_draft}, prerelease={is_prerelease})...")
     release = gh(token, "POST", f"https://api.github.com/repos/{repo}/releases", payload)
     release_url = release.get("html_url", "")
+    release_id = release.get("id")
     upload_base = str(release["upload_url"]).split("{", 1)[0]
     print(f"Created Release: {release_url}")
 
-    upload_files = sorted(
-        os.path.join(assets_dir, name)
-        for name in os.listdir(assets_dir)
-        if os.path.isfile(os.path.join(assets_dir, name))
-    )
-    for fp in upload_files:
-        fname = os.path.basename(fp)
-        print(f"Uploading asset: {fname} ({os.path.getsize(fp) / (1024 * 1024):.2f} MiB)...", flush=True)
-        upload_asset_with_retry(token, upload_base, fp)
-
     mirror_release_url: str | None = None
+    mirror_release_id = None
+    mirror_upload_base: str | None = None
     public_notes_preview: str | None = None
     if has_public_mirror:
         try:
@@ -332,16 +527,44 @@ def main():
             mirror_payload,
         )
         mirror_release_url = mirror_release.get("html_url", "")
+        mirror_release_id = mirror_release.get("id")
         mirror_upload_base = str(mirror_release["upload_url"]).split("{", 1)[0]
         print(f"Created Public Mirror Release: {mirror_release_url}")
 
-        for fp in upload_files:
-            fname = os.path.basename(fp)
-            print(
-                f"Uploading mirror asset: {fname} ({os.path.getsize(fp) / (1024 * 1024):.2f} MiB)...",
-                flush=True,
+    upload_files = sorted(
+        os.path.join(assets_dir, name)
+        for name in os.listdir(assets_dir)
+        if os.path.isfile(os.path.join(assets_dir, name))
+    )
+    upload_tasks: list[dict] = []
+    for fp in upload_files:
+        fname = os.path.basename(fp)
+        fsize = os.path.getsize(fp)
+        upload_tasks.append(
+            {
+                "label": "private",
+                "repo": repo,
+                "release_id": release_id,
+                "upload_base_url": upload_base,
+                "file_path": fp,
+                "name": fname,
+                "size": fsize,
+            }
+        )
+        if mirror_upload_base:
+            upload_tasks.append(
+                {
+                    "label": "mirror",
+                    "repo": public_release_repo,
+                    "release_id": mirror_release_id,
+                    "upload_base_url": mirror_upload_base,
+                    "file_path": fp,
+                    "name": fname,
+                    "size": fsize,
+                }
             )
-            upload_asset_with_retry(token, mirror_upload_base, fp)
+
+    upload_assets_concurrently(token, upload_tasks, max_workers=UPLOAD_MAX_WORKERS)
 
     write_summary(
         repo=repo,

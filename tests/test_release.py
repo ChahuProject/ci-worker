@@ -6,8 +6,14 @@ import os
 from pathlib import Path
 import struct
 import sys
+import io
+import stat
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
+import urllib.error
 import urllib.request
 
 try:
@@ -260,6 +266,95 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(win["extra_cache_path"], "target/.cache/sdk")
         self.assertEqual(win["extra_cache_key"], "sdk-v1")
 
+    def test_rust_env_cache_tag_merges_sorts_filters_and_isolates_shared_key(self):
+        # Non-CARGO/RUST env vars produce empty tag and keep backward-compatible cache_shared_key
+        self.assertEqual(resolve_release.compute_rust_env_cache_tag({"FOO": "1"}, {"BAR": "2"}), "")
+
+        tag_a = resolve_release.compute_rust_env_cache_tag(
+            {"CARGO_PROFILE_RELEASE_LTO": "off", "RUSTFLAGS": "-C target-cpu=x86-64", "IGNORED": "1"},
+            {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"},
+        )
+        tag_b = resolve_release.compute_rust_env_cache_tag(
+            {"RUSTFLAGS": "-C target-cpu=x86-64", "CARGO_PROFILE_RELEASE_LTO": "off"},
+            {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16", "OTHER": "x"},
+        )
+        self.assertRegex(tag_a, r"^env-[0-9a-f]{8}$")
+        self.assertEqual(tag_a, tag_b)
+
+        # Target env overrides release env and changes the hash
+        tag_override = resolve_release.compute_rust_env_cache_tag(
+            {"CARGO_PROFILE_RELEASE_LTO": "off"},
+            {"CARGO_PROFILE_RELEASE_LTO": "thin"},
+        )
+        self.assertNotEqual(tag_a, tag_override)
+
+        cfg = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "env": {"CARGO_PROFILE_RELEASE_LTO": "off"},
+                "target": [
+                    {
+                        "id": "linux-x64",
+                        "runs_on": "ubuntu-24.04",
+                        "cache_shared_key": "dunting-linux-release",
+                        "env": {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"},
+                        "commands": ["cargo build --release"],
+                        "assets": ["target/packaging/*.tar.gz"],
+                    }
+                ],
+            },
+        }
+        plan1 = resolve_release.resolve_release_plan(cfg, repo_hash="abcd1234", version_raw="0.5.0")
+        key1 = plan1["linux_entries"][0]["cache_shared_key"]
+        self.assertRegex(key1, r"^abcd1234-dunting-linux-release-env-[0-9a-f]{8}$")
+
+        cfg2 = {
+            **cfg,
+            "release": {
+                **cfg["release"],
+                "env": {"CARGO_PROFILE_RELEASE_LTO": "thin"},
+            },
+        }
+        plan2 = resolve_release.resolve_release_plan(cfg2, repo_hash="abcd1234", version_raw="0.5.0")
+        key2 = plan2["linux_entries"][0]["cache_shared_key"]
+        self.assertNotEqual(key1, key2)
+
+    def test_cache_workspace_crates_default_true_and_override(self):
+        plan = resolve_release.resolve_release_plan(SAMPLE_MANIFEST, repo_hash="abcd1234", version_raw="0.2.0")
+        self.assertTrue(plan["windows_entries"][0]["cache_workspace_crates"])
+        self.assertTrue(plan["linux_entries"][0]["cache_workspace_crates"])
+
+        cfg_false = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "target": [
+                    {
+                        **SAMPLE_MANIFEST["release"]["target"][0],
+                        "cache_workspace_crates": False,
+                    }
+                ],
+            },
+        }
+        plan_false = resolve_release.resolve_release_plan(cfg_false, repo_hash="abcd1234", version_raw="0.2.0")
+        self.assertFalse(plan_false["windows_entries"][0]["cache_workspace_crates"])
+
+        cfg_bad = {
+            **SAMPLE_MANIFEST,
+            "release": {
+                **SAMPLE_MANIFEST["release"],
+                "target": [
+                    {
+                        **SAMPLE_MANIFEST["release"]["target"][0],
+                        "cache_workspace_crates": "maybe",
+                    }
+                ],
+            },
+        }
+        with self.assertRaises(ValueError):
+            resolve_release.resolve_release_plan(cfg_bad, repo_hash="abcd1234", version_raw="0.2.0")
+
 
 class TestRunReleaseTarget(unittest.TestCase):
     def test_stamp_cargo_toml_version_updates_only_package_section(self):
@@ -505,6 +600,168 @@ class TestDeltaRelease(unittest.TestCase):
             self.assertIn("--prev-dir", invocations[2])
             self.assertEqual(invocations[3][0], "verify-manifest")
 
+    def test_probe_and_native_decompress_with_graceful_fallback(self):
+        raw = b"native-decompress-test-payload-0123456789" * 4
+        compressed = _encode_pjlz1_literal(raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Fake new pengj-updater supporting `decompress <in> <out>`
+            new_bin = os.path.join(td, "pengj-updater-new")
+            with open(new_bin, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import struct, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if args == ['decompress', '--help'] or args == ['--help']:\n"
+                    "    print('decompress <IN> <OUT>')\n"
+                    "    sys.exit(0)\n"
+                    "if len(args) == 3 and args[0] == 'decompress':\n"
+                    "    data = open(args[1], 'rb').read()\n"
+                    "    assert data[:5] == b'PJLZ1'\n"
+                    "    out = bytearray()\n"
+                    "    c = 13\n"
+                    "    while c < len(data):\n"
+                    "        n = data[c] + 1; c += 1\n"
+                    "        out.extend(data[c:c+n]); c += n\n"
+                    "    open(args[2], 'wb').write(out)\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(1)\n"
+                )
+            os.chmod(new_bin, os.stat(new_bin).st_mode | stat.S_IXUSR)
+
+            # Fake old pengj-updater without `decompress` subcommand
+            old_bin = os.path.join(td, "pengj-updater-old")
+            with open(old_bin, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import sys\n"
+                    "if sys.argv[1:] == ['--help']:\n"
+                    "    print('COMMANDS: pack-manifest verify-manifest')\n"
+                    "    sys.exit(0)\n"
+                    "sys.stderr.write('unknown subcommand decompress\\n')\n"
+                    "sys.exit(1)\n"
+                )
+            os.chmod(old_bin, os.stat(old_bin).st_mode | stat.S_IXUSR)
+
+            delta_release.clear_native_decompress_cache()
+            self.assertTrue(delta_release.probe_native_decompress(new_bin))
+            self.assertFalse(delta_release.probe_native_decompress(old_bin))
+
+            out_native = os.path.join(td, "out_native.bin")
+            mode_native = delta_release.decompress_pjlz1_to_file(compressed, out_native, updater_bin=new_bin)
+            self.assertEqual(mode_native, "native")
+            self.assertEqual(Path(out_native).read_bytes(), raw)
+
+            out_old = os.path.join(td, "out_old.bin")
+            mode_old = delta_release.decompress_pjlz1_to_file(compressed, out_old, updater_bin=old_bin)
+            self.assertEqual(mode_old, "python")
+            self.assertEqual(Path(out_old).read_bytes(), raw)
+
+            # Even if forced use_native=True on old_bin, it gracefully falls back to pure Python
+            out_fb = os.path.join(td, "out_fb.bin")
+            mode_fb = delta_release.decompress_pjlz1_to_file(compressed, out_fb, updater_bin=old_bin, use_native=True)
+            self.assertEqual(mode_fb, "python")
+            self.assertEqual(Path(out_fb).read_bytes(), raw)
+
+    def test_run_delta_pack_concurrent_downloads_preserve_deterministic_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            delta_root = os.path.join(td, "portable")
+            os.makedirs(delta_root, exist_ok=True)
+            with open(os.path.join(delta_root, "app.bin"), "wb") as f:
+                f.write(b"v4-current")
+
+            payloads = {
+                "v0.3.0": b"v3-payload",
+                "v0.2.0": b"v2-payload",
+                "v0.1.0": b"v1-payload",
+            }
+            manifests = {}
+            archives = {}
+            releases = []
+            for tag, raw in payloads.items():
+                lz = _encode_pjlz1_literal(raw)
+                aname = f"app-{tag}.pjlz"
+                archives[aname] = lz
+                manifests[tag] = json.dumps({
+                    "schema_version": 1,
+                    "version": tag.lstrip("v"),
+                    "files": [
+                        {
+                            "path": "app.bin",
+                            "sha256": hashlib.sha256(raw).hexdigest(),
+                            "component": "app",
+                            "archive_url": f"https://example/{aname}",
+                            "archive_sha256": hashlib.sha256(lz).hexdigest(),
+                            "compression": "lz",
+                        }
+                    ],
+                }).encode("utf-8")
+                releases.append({
+                    "tag_name": tag,
+                    "draft": False,
+                    "assets": [
+                        {"name": "update-manifest-linux-x64.json", "browser_download_url": f"https://example/{tag}/m.json"},
+                        {"name": aname, "browser_download_url": f"https://example/{aname}"},
+                    ],
+                })
+
+            lock = threading.Lock()
+            in_flight = 0
+            max_in_flight = 0
+
+            def concurrent_downloader(rel_obj, asset_name, fallback_url, token):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                time.sleep(0.05)
+                try:
+                    if asset_name == "update-manifest-linux-x64.json":
+                        return manifests[rel_obj["tag_name"]]
+                    return archives[asset_name]
+                finally:
+                    with lock:
+                        in_flight -= 1
+
+            captured_prev_dirs: list[bytes] = []
+
+            def fake_runner(cmd: list[str]):
+                sub = cmd[1]
+                args = cmd[2:]
+                if sub == "pack-manifest":
+                    out_dir = args[args.index("--out-dir") + 1]
+                    out_manifest = args[args.index("--out-manifest") + 1]
+                    for i, a in enumerate(args):
+                        if a == "--prev-dir":
+                            captured_prev_dirs.append(Path(args[i + 1], "app.bin").read_bytes())
+                    os.makedirs(out_dir, exist_ok=True)
+                    Path(out_manifest).write_text("{}", encoding="utf-8")
+
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir)
+            delta_cfg = resolve_release.resolve_delta_config({"enabled": True, "window": 3})
+            res = delta_release.run_delta_pack(
+                target_id="linux-x64",
+                delta_root=delta_root,
+                delta_platform="linux-x64",
+                version="0.4.0",
+                tag="v0.4.0",
+                is_prerelease=False,
+                delta_cfg=delta_cfg,
+                out_dir=out_dir,
+                target_repo="org/app",
+                token="tok",
+                updater_bin="nonexistent-pengj-updater-for-test",
+                releases_fetcher=lambda r, t: releases,
+                asset_downloader=concurrent_downloader,
+                command_runner=fake_runner,
+            )
+            self.assertEqual(res["prev_manifests_count"], 3)
+            self.assertEqual(res["prev_baselines_count"], 3)
+            self.assertGreaterEqual(max_in_flight, 2)
+            # Deterministic order matching release window (v0.3.0, v0.2.0, v0.1.0)
+            self.assertEqual(captured_prev_dirs, [b"v3-payload", b"v2-payload", b"v1-payload"])
+
 
 class TestPublishRelease(unittest.TestCase):
     def test_generate_sha256sums_skips_sha_files(self):
@@ -581,6 +838,216 @@ class TestPublishRelease(unittest.TestCase):
         self.assertNotIn("target_commitish", empty_sha_p)
         self.assertTrue(empty_sha_p["generate_release_notes"])
 
+    def test_upload_assets_concurrently_schedules_largest_first(self):
+        with tempfile.TemporaryDirectory() as td:
+            files = []
+            for name, sz in (("small.txt", 10), ("large.zip", 5000), ("medium.tar.gz", 500)):
+                fp = os.path.join(td, name)
+                Path(fp).write_bytes(b"x" * sz)
+                files.append((name, fp, sz))
+
+            started_order: list[str] = []
+            lock = threading.Lock()
+            in_flight = 0
+            max_in_flight = 0
+
+            def fake_uploader(token, upload_base_url, file_path, **kwargs):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    started_order.append(os.path.basename(file_path))
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                time.sleep(0.03)
+                with lock:
+                    in_flight -= 1
+                return {"name": os.path.basename(file_path)}
+
+            tasks = [
+                {
+                    "label": "private",
+                    "repo": "org/priv",
+                    "release_id": 1,
+                    "upload_base_url": "https://uploads.github.com/repos/org/priv/releases/1/assets",
+                    "file_path": fp,
+                    "name": name,
+                    "size": sz,
+                }
+                for name, fp, sz in files
+            ]
+            # Sequential check of largest-first ordering (max_workers=1)
+            res_seq = publish_release.upload_assets_concurrently("tok", tasks, max_workers=1, uploader=fake_uploader)
+            self.assertEqual(len(res_seq), 3)
+            self.assertEqual(started_order, ["large.zip", "medium.tar.gz", "small.txt"])
+
+            # Concurrent execution check (max_workers=6)
+            started_order.clear()
+            res_par = publish_release.upload_assets_concurrently("tok", tasks, max_workers=6, uploader=fake_uploader)
+            self.assertEqual(len(res_par), 3)
+            self.assertGreaterEqual(max_in_flight, 2)
+
+    def test_upload_asset_with_retry_handles_422_already_exists_idempotently(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "app.zip")
+            Path(fp).write_bytes(b"zip-content")
+
+            attempts = {"n": 0}
+            gh_calls: list[tuple[str, str]] = []
+            sleeps: list[float] = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return b'{"id": 1001, "name": "app.zip"}'
+
+            def fake_urlopen(req, timeout=180):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    body = json.dumps({"message": "Validation Failed", "errors": [{"code": "already_exists"}]}).encode("utf-8")
+                    raise urllib.error.HTTPError(req.full_url, 422, "Unprocessable Entity", {}, io.BytesIO(body))
+                return _FakeResp()
+
+            def fake_gh(token, method, url, body=None):
+                gh_calls.append((method, url))
+                if method == "GET":
+                    return [{"id": 999, "name": "app.zip"}, {"id": 888, "name": "other.zip"}]
+                return {}
+
+            with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen),                  mock.patch.object(publish_release, "gh", side_effect=fake_gh):
+                res = publish_release.upload_asset_with_retry(
+                    "tok",
+                    "https://uploads.github.com/repos/org/app/releases/42/assets",
+                    fp,
+                    retries=4,
+                    sleep_fn=sleeps.append,
+                )
+            self.assertEqual(res["id"], 1001)
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(gh_calls, [
+                ("GET", "https://api.github.com/repos/org/app/releases/42/assets?per_page=100"),
+                ("DELETE", "https://api.github.com/repos/org/app/releases/assets/999"),
+            ])
+            self.assertEqual(len(sleeps), 1)
+
+    def test_upload_asset_with_retry_respects_retry_after_on_429_403_5xx_and_fails_fast_on_400(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "app.zip")
+            Path(fp).write_bytes(b"zip-content")
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def read(self):
+                    return b'{"ok": true}'
+
+            responses = [
+                urllib.error.HTTPError("https://u", 429, "Too Many Requests", {"Retry-After": "7"}, io.BytesIO(b"rate limit")),
+                urllib.error.HTTPError("https://u", 403, "Forbidden", {"Retry-After": "3"}, io.BytesIO(b"secondary limit")),
+                urllib.error.HTTPError("https://u", 503, "Service Unavailable", {}, io.BytesIO(b"unavailable")),
+                _FakeResp(),
+            ]
+            idx = {"i": 0}
+            sleeps: list[float] = []
+
+            def fake_urlopen(req, timeout=180):
+                item = responses[idx["i"]]
+                idx["i"] += 1
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            with mock.patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                res = publish_release.upload_asset_with_retry(
+                    "tok",
+                    "https://uploads.github.com/repos/org/app/releases/42/assets",
+                    fp,
+                    retries=4,
+                    sleep_fn=sleeps.append,
+                )
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(sleeps[0], 7.0)
+            self.assertEqual(sleeps[1], 3.0)
+            self.assertGreaterEqual(sleeps[2], 8.0)
+
+            # Non-retryable HTTP 400 fails immediately without sleeping
+            sleeps_400: list[float] = []
+            def fake_400(req, timeout=180):
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(b"bad"))
+            with mock.patch.object(urllib.request, "urlopen", side_effect=fake_400):
+                with self.assertRaises(urllib.error.HTTPError):
+                    publish_release.upload_asset_with_retry(
+                        "tok",
+                        "https://uploads.github.com/repos/org/app/releases/42/assets",
+                        fp,
+                        retries=4,
+                        sleep_fn=sleeps_400.append,
+                    )
+            self.assertEqual(sleeps_400, [])
+
+    def test_publish_main_creates_both_releases_before_merged_concurrent_upload(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "app.zip").write_bytes(b"zip-bytes")
+            events: list[str] = []
+            lock = threading.Lock()
+
+            def fake_gh(token, method, url, payload=None):
+                with lock:
+                    events.append(f"gh:{method}:{url}")
+                if url.endswith("/repos/Org/priv/releases"):
+                    return {
+                        "id": 10,
+                        "html_url": "https://github.com/Org/priv/releases/tag/v1.0.0",
+                        "upload_url": "https://uploads.github.com/repos/Org/priv/releases/10/assets{?name}",
+                        "body": "ok",
+                    }
+                if url.endswith("/repos/Org/pub/releases"):
+                    return {
+                        "id": 20,
+                        "html_url": "https://github.com/Org/pub/releases/tag/v1.0.0",
+                        "upload_url": "https://uploads.github.com/repos/Org/pub/releases/20/assets{?name}",
+                        "body": "ok",
+                    }
+                raise AssertionError(f"Unexpected gh call: {method} {url}")
+
+            def fake_upload(token, upload_base_url, file_path, **kwargs):
+                with lock:
+                    events.append(f"upload:{kwargs.get('repo')}:{os.path.basename(file_path)}")
+                return {"ok": True}
+
+            env = {
+                "TARGET_REPO": "Org/priv",
+                "TARGET_TOKEN": "tok",
+                "RELEASE_TAG": "v1.0.0",
+                "RELEASE_NAME": "v1.0.0",
+                "RELEASE_SHA": "abcdef1234",
+                "IS_PRERELEASE": "false",
+                "IS_DRAFT": "false",
+                "DRY_RUN": "false",
+                "RELEASE_NOTES": "### ✨ 新功能\n\n- 支持加速发版",
+                "RELEASE_NOTES_SOURCE": "curated_file",
+                "PUBLIC_RELEASE_REPO_B64": resolve_release.encode_public_release_repo("Org/pub"),
+                "ASSETS_DIR": td,
+            }
+            with mock.patch.dict(os.environ, env, clear=False),                  mock.patch.object(publish_release, "gh", side_effect=fake_gh),                  mock.patch.object(publish_release, "upload_asset_with_retry", side_effect=fake_upload):
+                publish_release.main()
+
+            # Both releases must be created BEFORE any upload begins
+            self.assertEqual(events[:2], [
+                "gh:POST:https://api.github.com/repos/Org/priv/releases",
+                "gh:POST:https://api.github.com/repos/Org/pub/releases",
+            ])
+            uploads = sorted(events[2:])
+            self.assertEqual(uploads, [
+                "upload:Org/priv:SHA256SUMS.txt",
+                "upload:Org/priv:app.zip",
+                "upload:Org/pub:SHA256SUMS.txt",
+                "upload:Org/pub:app.zip",
+            ])
+
 
 class TestWorkflowYamlValidity(unittest.TestCase):
     def test_all_workflow_yaml_files_parse_and_release_guardrails(self):
@@ -606,6 +1073,33 @@ class TestWorkflowYamlValidity(unittest.TestCase):
             release_wf.count("PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}"),
             3,
         )
+        self.assertIn('CARGO_TERM_QUIET: "false"', release_wf)
+        self.assertNotIn('CARGO_TERM_QUIET: "true"', release_wf)
+        self.assertEqual(
+            release_wf.count("cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}"),
+            2,
+        )
+        self.assertIn("Add-MpPreference -ExclusionPath", release_wf)
+        self.assertIn("$env:USERPROFILE", release_wf)
+        # Ensure Windows Defender exclusion appears before Rust cache in build-windows
+        win_section = release_wf.split("build-windows:", 1)[1]
+        self.assertLess(
+            win_section.index("Add-MpPreference -ExclusionPath"),
+            win_section.index("uses: Swatinem/rust-cache@v2"),
+        )
+        # Ensure Swatinem/rust-cache@v2 never receives an invalid `key:` input alongside `shared-key:`
+        if yaml is not None:
+            parsed_rel = yaml.safe_load(release_wf)
+            for job_name in ("build-linux", "build-windows"):
+                rust_cache_steps = [
+                    s for s in parsed_rel["jobs"][job_name]["steps"]
+                    if str(s.get("uses") or "").startswith("Swatinem/rust-cache")
+                ]
+                self.assertEqual(len(rust_cache_steps), 1)
+                with_cfg = rust_cache_steps[0]["with"]
+                self.assertIn("shared-key", with_cfg)
+                self.assertIn("cache-workspace-crates", with_cfg)
+                self.assertNotIn("key", with_cfg)
 
 
 if __name__ == "__main__":

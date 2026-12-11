@@ -57,7 +57,7 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  CARGO_TERM_QUIET: "true"
+  CARGO_TERM_QUIET: "false"
   CARGO_TERM_PROGRESS_WHEN: never
   RUST_BACKTRACE: 1
 
@@ -182,6 +182,7 @@ jobs:
         with:
           workspaces: target
           shared-key: ${{ matrix.target.cache_shared_key }}
+          cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}
           save-if: true
           cache-on-failure: true
       - name: Extra cache 1
@@ -309,12 +310,25 @@ jobs:
       - name: Enable sccache
         if: matrix.target.sccache == true
         uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Exclude workspace & cargo from Windows Defender (best-effort)
+        shell: pwsh
+        run: |
+          $paths = @("${{ github.workspace }}", (Join-Path $env:USERPROFILE ".cargo"))
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Added Windows Defender exclusion: $p"
+            } catch {
+              Write-Host "::warning::Failed to add Windows Defender exclusion for '$p': $_"
+            }
+          }
       - name: Rust cache
         if: matrix.target.rust_cache == true
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target
           shared-key: ${{ matrix.target.cache_shared_key }}
+          cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}
           save-if: true
           cache-on-failure: true
       - name: Extra cache 1
