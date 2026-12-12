@@ -1179,6 +1179,7 @@ class TestAcquireAutoDispatch(unittest.TestCase):
                 "call_bridge",
                 return_value=(json.dumps({"ok": True, "lease_owner": "qa-auto"}).encode("utf-8"), "application/json"),
             ),
+            mock.patch.object(client, "check_dispatched_run_status", return_value={"id": 1, "status": "in_progress", "conclusion": ""}),
             mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
             mock.patch.object(client.time, "sleep", side_effect=fake_sleep),
             redirect_stdout(out),
@@ -1291,6 +1292,7 @@ class TestAcquireAutoDispatch(unittest.TestCase):
                 "dispatch_live_desktop",
                 return_value={"worker_repo": "ChahuProject/ci-worker", "inputs": {}},
             ) as mock_disp,
+            mock.patch.object(client, "check_dispatched_run_status", return_value={"id": 2, "status": "queued", "conclusion": ""}),
             mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
             mock.patch.object(client.time, "sleep", side_effect=fake_sleep),
             redirect_stdout(out),
@@ -1361,6 +1363,280 @@ class TestAcquireAutoDispatch(unittest.TestCase):
         self.assertGreaterEqual(captured_kwargs["idle_timeout_minutes"], 15)
         self.assertEqual(captured_kwargs["worker_repos"], ["DuntingProject/ci-worker"])
         self.assertTrue(json.loads(out.getvalue())["auto_dispatched"])
+
+
+    def test_query_worker_loads_detects_blackhole_and_select_demotes_it(self) -> None:
+        def fake_gh(method: str, url: str, token: str, **kwargs):
+            if "OrgBlackhole/ci-worker" in url:
+                if "status=completed" in url:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "conclusion": "failure",
+                                "created_at": "2026-12-12T10:00:00Z",
+                                "updated_at": "2026-12-12T10:00:12Z",
+                            },
+                            {
+                                "conclusion": "failure",
+                                "created_at": "2026-12-12T09:50:00Z",
+                                "updated_at": "2026-12-12T09:50:18Z",
+                            },
+                        ]
+                    }
+                return {"total_count": 0}
+            if "OrgHealthy/ci-worker" in url:
+                if "status=completed" in url:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "conclusion": "failure",
+                                "created_at": "2026-12-12T10:00:00Z",
+                                "updated_at": "2026-12-12T10:05:00Z",  # 300s -> not fast fail
+                            },
+                            {
+                                "conclusion": "success",
+                                "created_at": "2026-12-12T09:00:00Z",
+                                "updated_at": "2026-12-12T09:20:00Z",
+                            },
+                        ]
+                    }
+                if "status=in_progress" in url:
+                    return {"total_count": 4}
+                return {"total_count": 1}
+            return {"total_count": 0, "workflow_runs": []}
+
+        with mock.patch.object(client, "_gh_json", side_effect=fake_gh):
+            loads = client.query_worker_loads(["OrgBlackhole/ci-worker", "OrgHealthy/ci-worker"], "ghp_test")
+
+        by_repo = {item["worker_repo"]: item for item in loads}
+        self.assertTrue(by_repo["OrgBlackhole/ci-worker"]["blackhole_suspected"])
+        self.assertEqual(by_repo["OrgBlackhole/ci-worker"]["active_total"], 0)
+        self.assertFalse(by_repo["OrgHealthy/ci-worker"]["blackhole_suspected"])
+        self.assertEqual(by_repo["OrgHealthy/ci-worker"]["active_total"], 5)
+
+        # Even though OrgBlackhole has 0 load, select_dispatch_worker picks OrgHealthy (load=5)
+        chosen = client.select_dispatch_worker(loads, target_repo="OrgBlackhole/app", soft_limit=18)
+        self.assertEqual(chosen["worker_repo"], "OrgHealthy/ci-worker")
+
+        # Only when NO non-blackhole healthy repo exists does it fall back to blackhole repo
+        chosen_fallback = client.select_dispatch_worker(
+            [by_repo["OrgBlackhole/ci-worker"]], target_repo="OrgBlackhole/app", soft_limit=18
+        )
+        self.assertEqual(chosen_fallback["worker_repo"], "OrgBlackhole/ci-worker")
+
+    def test_acquire_auto_dispatch_fast_fails_and_falls_back_to_next_healthy_org(self) -> None:
+        loads = [
+            {
+                "worker_repo": "OrgA/ci-worker",
+                "in_progress": 0,
+                "queued": 0,
+                "active_total": 0,
+                "blackhole_suspected": False,
+                "ok": True,
+            },
+            {
+                "worker_repo": "OrgB/ci-worker",
+                "in_progress": 2,
+                "queued": 0,
+                "active_total": 2,
+                "blackhole_suspected": False,
+                "ok": True,
+            },
+        ]
+        ready_b = self._make_worker(
+            "888",
+            os_mode="windows",
+            desktop=True,
+            repo="OrgB/app",
+            worker_repo="OrgB/ci-worker",
+            registry_repo="OrgB/app",
+        )
+        dispatched_order: list[str] = []
+
+        def fake_dispatch(worker_repo: str, token: str, **kwargs) -> dict:
+            dispatched_order.append(worker_repo)
+            return {"worker_repo": worker_repo, "inputs": kwargs}
+
+        def fake_check_run(worker_repo: str, token: str, *, dispatched_after_epoch: float, skew_sec: float = 10.0):
+            if worker_repo == "OrgA/ci-worker":
+                return {
+                    "id": 90001,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "html_url": "https://github.com/OrgA/ci-worker/actions/runs/90001",
+                }
+            return {"id": 90002, "status": "in_progress", "conclusion": ""}
+
+        discover_calls = [0]
+
+        def fake_discover(repos: list[str], token: str) -> list[dict]:
+            discover_calls[0] += 1
+            # Poll 1 (while waiting on OrgA): empty -> triggers fast-fail & fallback to OrgB
+            # Poll 2 (while waiting on OrgB): ready_b appears
+            if discover_calls[0] >= 2:
+                return [ready_b]
+            return []
+
+        clock = [1000.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += sec
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(client, "query_worker_loads", return_value=loads),
+            mock.patch.object(client, "dispatch_live_desktop", side_effect=fake_dispatch),
+            mock.patch.object(client, "check_dispatched_run_status", side_effect=fake_check_run),
+            mock.patch.object(client, "_discover_pool_sessions", side_effect=fake_discover),
+            mock.patch.object(
+                client,
+                "call_bridge",
+                return_value=(json.dumps({"ok": True, "lease_owner": "qa-fb"}).encode("utf-8"), "application/json"),
+            ),
+            mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(client.time, "sleep", side_effect=fake_sleep),
+            redirect_stderr(err),
+        ):
+            rc, res = client.auto_dispatch_and_acquire(
+                registry_repos=["OrgA/app", "OrgB/app"],
+                worker_repos=["OrgA/ci-worker", "OrgB/ci-worker"],
+                gh_token="ghp_test",
+                payload={"owner": "qa-fb", "lease_ttl_sec": 1800, "capabilities": {"os": "windows", "desktop": True}},
+                target_repo="OrgA/app",
+                os_mode="windows",
+                desktop="true",
+                wait_timeout_sec=120,
+                poll_interval_sec=5,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(dispatched_order, ["OrgA/ci-worker", "OrgB/ci-worker"])
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["auto_dispatched"])
+        self.assertEqual(res["dispatched_worker_repo"], "OrgB/ci-worker")
+        self.assertEqual(res["run_id"], "888")
+        self.assertEqual(len(res["fallback_attempts"]), 1)
+        self.assertEqual(res["fallback_attempts"][0]["worker_repo"], "OrgA/ci-worker")
+        self.assertEqual(res["fallback_attempts"][0]["reason"], "run_failed")
+        self.assertEqual(res["fallback_attempts"][0]["conclusion"], "failure")
+
+    def test_acquire_auto_dispatch_fast_fails_when_all_orgs_exhausted(self) -> None:
+        loads = [
+            {"worker_repo": "OrgA/ci-worker", "active_total": 0, "blackhole_suspected": False, "ok": True},
+            {"worker_repo": "OrgB/ci-worker", "active_total": 1, "blackhole_suspected": False, "ok": True},
+        ]
+        clock = [2000.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += sec
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(client, "query_worker_loads", return_value=loads),
+            mock.patch.object(client, "dispatch_live_desktop", return_value={"worker_repo": "x", "inputs": {}}),
+            mock.patch.object(
+                client,
+                "check_dispatched_run_status",
+                return_value={"id": 123, "status": "completed", "conclusion": "cancelled", "html_url": ""},
+            ),
+            mock.patch.object(client, "_discover_pool_sessions", return_value=[]),
+            mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(client.time, "sleep", side_effect=fake_sleep),
+            redirect_stderr(err),
+        ):
+            rc, res = client.auto_dispatch_and_acquire(
+                registry_repos=["OrgA/app", "OrgB/app"],
+                worker_repos=["OrgA/ci-worker", "OrgB/ci-worker"],
+                gh_token="ghp_test",
+                payload={"owner": "qa-all-fail", "lease_ttl_sec": 1800, "capabilities": {}},
+                wait_timeout_sec=360,
+                poll_interval_sec=5,
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "all_workers_failed")
+        self.assertEqual([a["worker_repo"] for a in res["fallback_attempts"]], ["OrgA/ci-worker", "OrgB/ci-worker"])
+        # Exited fast (10s elapsed) instead of burning full 360s wait_timeout
+        self.assertLess(clock[0] - 2000.0, 30.0)
+
+    def test_try_acquire_skips_unreachable_zombie_and_enforces_strict_deadline(self) -> None:
+        zombie = self._make_worker("601", os_mode="windows", desktop=True)
+        healthy = self._make_worker("602", os_mode="windows", desktop=True)
+        ranked = [(0, "active_hit", zombie), (0, "active_hit", healthy)]
+
+        recorded_timeouts: list[int] = []
+        clock = [3000.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_call(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+            recorded_timeouts.append(timeout)
+            if hs["run_id"] == "601":
+                clock[0] += timeout
+                raise TimeoutError("cloudflared tunnel dead")
+            return json.dumps({"ok": True, "lease_owner": "qa-zombie-skip"}).encode("utf-8"), "application/json"
+
+        skip_map: dict[str, float] = {}
+        err = io.StringIO()
+        with (
+            mock.patch.object(client, "call_bridge", side_effect=fake_call),
+            mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
+            redirect_stderr(err),
+        ):
+            res = client._try_acquire_candidates(
+                ranked,
+                registry_repos=["ChahuProject/chahu-render-debugger"],
+                payload={"owner": "qa-zombie-skip"},
+                target_repo="DuntingProject/dunting",
+                gh_token="ghp_test",
+                deadline=3020.0,
+                probe_timeout_sec=12,
+                zombie_skip_until=skip_map,
+            )
+
+        self.assertIsNotNone(res)
+        self.assertEqual(res["run_id"], "602")
+        # Zombie got capped short timeout (12s); healthy got remaining deadline (8s)
+        self.assertEqual(recorded_timeouts, [12, 8])
+        self.assertIn("601", skip_map)
+        self.assertGreater(skip_map["601"], clock[0])
+
+        # Second scenario: deadline already exhausted after zombie probe -> stops immediately without probing second node
+        recorded_timeouts_2: list[int] = []
+        clock[0] = 4000.0
+
+        def fake_call_exhaust(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+            recorded_timeouts_2.append(timeout)
+            clock[0] += timeout
+            raise urllib.error.URLError("connection refused")
+
+        with (
+            mock.patch.object(client, "call_bridge", side_effect=fake_call_exhaust),
+            mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
+            redirect_stderr(io.StringIO()),
+        ):
+            res2 = client._try_acquire_candidates(
+                ranked,
+                registry_repos=["ChahuProject/chahu-render-debugger"],
+                payload={"owner": "qa-deadline"},
+                target_repo="DuntingProject/dunting",
+                gh_token="ghp_test",
+                deadline=4007.0,
+                probe_timeout_sec=15,
+            )
+
+        self.assertIsNone(res2)
+        # First probe capped to remaining 7s; second candidate skipped because deadline reached
+        self.assertEqual(recorded_timeouts_2, [7])
+        self.assertEqual(clock[0], 4007.0)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime
 import gzip
 import io
 import json
@@ -37,6 +38,10 @@ DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC = 360
 DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC = 6.0
 DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 20
 MIN_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 15
+ACQUIRE_PROBE_TIMEOUT_SEC = 15
+ZOMBIE_PROBE_COOLDOWN_SEC = 60.0
+BLACKHOLE_RECENT_RUN_COUNT = 2
+BLACKHOLE_FAST_FAIL_SEC = 60.0
 HANDSHAKE_CACHE_TTL_SEC = 600
 MAX_LOCAL_DELTA_RAW_BYTES = 8 * 1024 * 1024
 RELAY_CLIENT_POLL_SCHEDULE = (0.5, 0.8, 1.2, 1.5)
@@ -439,8 +444,34 @@ def rank_acquire_candidates(
     return [(tier, tier_name, s) for tier, _, tier_name, s in ranked]
 
 
+def _parse_github_iso_ts(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def _is_fast_failure_run(run: dict, threshold_sec: float = BLACKHOLE_FAST_FAIL_SEC) -> bool:
+    if not isinstance(run, dict):
+        return False
+    if str(run.get("conclusion") or "").strip().lower() != "failure":
+        return False
+    created = _parse_github_iso_ts(run.get("created_at"))
+    updated = _parse_github_iso_ts(run.get("updated_at"))
+    if created is None or updated is None:
+        return False
+    return (updated - created) < threshold_sec
+
+
 def query_worker_loads(worker_repos: list[str], token: str) -> list[dict]:
-    """Query active (in_progress + queued) live-desktop.yml run counts across candidate ci-worker repos."""
+    """Query active (in_progress + queued) live-desktop.yml run counts and recent blackhole failures."""
     loads: list[dict] = []
     for w_repo in list(dict.fromkeys([w.strip() for w in worker_repos if w and w.strip()])):
         try:
@@ -456,12 +487,27 @@ def query_worker_loads(worker_repos: list[str], token: str) -> list[dict]:
             ) or {}
             ip_count = int(in_prog.get("total_count") or 0)
             q_count = int(queued.get("total_count") or 0)
+            blackhole_suspected = False
+            try:
+                completed = _gh_json(
+                    "GET",
+                    f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?status=completed&per_page={BLACKHOLE_RECENT_RUN_COUNT}",
+                    token,
+                ) or {}
+                recent_completed = completed.get("workflow_runs") or []
+                blackhole_suspected = (
+                    len(recent_completed) >= BLACKHOLE_RECENT_RUN_COUNT
+                    and all(_is_fast_failure_run(r) for r in recent_completed[:BLACKHOLE_RECENT_RUN_COUNT])
+                )
+            except Exception:
+                blackhole_suspected = False
             loads.append(
                 {
                     "worker_repo": w_repo,
                     "in_progress": ip_count,
                     "queued": q_count,
                     "active_total": ip_count + q_count,
+                    "blackhole_suspected": blackhole_suspected,
                     "ok": True,
                 }
             )
@@ -472,6 +518,7 @@ def query_worker_loads(worker_repos: list[str], token: str) -> list[dict]:
                     "in_progress": 0,
                     "queued": 0,
                     "active_total": 0,
+                    "blackhole_suspected": False,
                     "ok": False,
                     "error": str(exc),
                 }
@@ -484,13 +531,21 @@ def select_dispatch_worker(
     *,
     target_repo: str = "",
     soft_limit: int = DEFAULT_PER_ORG_SOFT_LIMIT,
+    excluded_workers: set[str] | list[str] | None = None,
 ) -> dict:
-    """Choose the least-loaded healthy ci-worker org, preferring target_repo's org on ties."""
-    healthy = [item for item in loads if item.get("ok")]
+    """Choose the least-loaded healthy ci-worker org, demoting suspected blackhole repos and preferring target_repo's org on ties."""
+    excluded = {str(w).strip().lower() for w in (excluded_workers or []) if w and str(w).strip()}
+    healthy = [
+        item
+        for item in loads
+        if item.get("ok") and str(item.get("worker_repo") or "").strip().lower() not in excluded
+    ]
     if not healthy:
         raise RuntimeError("No healthy ci-worker repositories available for dispatch.")
     under_limit = [item for item in healthy if int(item.get("active_total") or 0) < soft_limit]
     pool = under_limit or healthy
+    non_blackhole = [item for item in pool if not item.get("blackhole_suspected")]
+    effective_pool = non_blackhole or pool
     target_owner = target_repo.split("/", 1)[0].strip().lower() if "/" in (target_repo or "") else ""
 
     def _sort_key(item: dict) -> tuple[int, int]:
@@ -499,7 +554,7 @@ def select_dispatch_worker(
         org_tie = 0 if (target_owner and w_owner == target_owner) else 1
         return (int(item.get("active_total") or 0), org_tie)
 
-    return min(pool, key=_sort_key)
+    return min(effective_pool, key=_sort_key)
 
 
 def dispatch_live_desktop(
@@ -541,6 +596,41 @@ def dispatch_live_desktop(
     return {"worker_repo": worker_repo, "inputs": inputs}
 
 
+def check_dispatched_run_status(
+    worker_repo: str,
+    token: str,
+    *,
+    dispatched_after_epoch: float,
+    skew_sec: float = 10.0,
+) -> dict | None:
+    """Inspect the latest workflow_dispatch live-desktop.yml run created around/after dispatch time."""
+    try:
+        data = _gh_json(
+            "GET",
+            f"https://api.github.com/repos/{worker_repo}/actions/workflows/live-desktop.yml/runs?event=workflow_dispatch&per_page=5",
+            token,
+        ) or {}
+    except Exception:
+        return None
+    runs = data.get("workflow_runs") or []
+    cutoff = dispatched_after_epoch - skew_sec
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        created_ts = _parse_github_iso_ts(run.get("created_at"))
+        if created_ts is None or created_ts < cutoff:
+            continue
+        return {
+            "id": run.get("id"),
+            "status": str(run.get("status") or "").strip().lower(),
+            "conclusion": str(run.get("conclusion") or "").strip().lower(),
+            "html_url": str(run.get("html_url") or ""),
+            "created_at": run.get("created_at"),
+            "updated_at": run.get("updated_at"),
+        }
+    return None
+
+
 def _discover_pool_sessions(registry_repos: list[str], token: str) -> list[dict]:
     if len(registry_repos) == 1:
         return list_pool_sessions(registry_repos[0], token)
@@ -555,18 +645,44 @@ def _try_acquire_candidates(
     target_repo: str,
     gh_token: str,
     no_cache: bool = False,
+    deadline: float | None = None,
+    probe_timeout_sec: int = ACQUIRE_PROBE_TIMEOUT_SEC,
+    zombie_skip_until: dict[str, float] | None = None,
 ) -> dict | None:
-    """Attempt atomic POST /pool/acquire across ranked idle workers; return first successful response."""
+    """Attempt atomic POST /pool/acquire across ranked idle workers with short probe timeouts and deadline enforcement."""
     for _tier, tier_name, hs in ranked:
+        now = time.monotonic()
+        if deadline is not None:
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+            req_timeout = max(1, min(int(probe_timeout_sec), int(remaining) if remaining >= 1 else 1))
+        else:
+            req_timeout = max(1, int(probe_timeout_sec))
+
+        run_id = str(hs.get("run_id") or "")
+        if zombie_skip_until is not None and run_id and zombie_skip_until.get(run_id, 0.0) > now:
+            continue
+
         reg_repo = str(hs.get("registry_repo") or registry_repos[0])
         try:
-            raw, _ = call_bridge(hs, "POST", "/pool/acquire", repo=reg_repo, gh_token=gh_token, payload=payload)
+            raw, _ = call_bridge(
+                hs,
+                "POST",
+                "/pool/acquire",
+                repo=reg_repo,
+                gh_token=gh_token,
+                payload=payload,
+                timeout=req_timeout,
+            )
             res = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             print(
                 f"Warn: acquire probe failed for run {hs.get('run_id')} on {reg_repo}: {exc}",
                 file=sys.stderr,
             )
+            if zombie_skip_until is not None and run_id:
+                zombie_skip_until[run_id] = time.monotonic() + ZOMBIE_PROBE_COOLDOWN_SEC
             continue
         if isinstance(res, dict) and res.get("ok"):
             caps = hs.get("capabilities") or {}
@@ -598,71 +714,104 @@ def auto_dispatch_and_acquire(
     idle_timeout_minutes: int = DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES,
     transport: str = "auto",
     no_cache: bool = False,
+    probe_timeout_sec: int = ACQUIRE_PROBE_TIMEOUT_SEC,
+    zombie_skip_until: dict[str, float] | None = None,
 ) -> tuple[int, dict]:
-    """Select least-loaded org under soft_limit, dispatch live-desktop.yml, and poll until an idle worker is acquired."""
+    """Select least-loaded org under soft_limit, dispatch live-desktop.yml with fast-fail cross-org fallback, and poll until deadline."""
     wait_timeout = max(0, int(wait_timeout_sec))
     poll_interval = max(1.0, float(poll_interval_sec))
     idle_minutes = max(MIN_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES, int(idle_timeout_minutes))
     dispatch_os = os_mode or "linux"
 
+    deadline = time.monotonic() + wait_timeout
     loads = query_worker_loads(worker_repos, gh_token)
-    try:
-        chosen = select_dispatch_worker(loads, target_repo=target_repo, soft_limit=soft_limit)
-    except RuntimeError as exc:
-        return 1, {
-            "ok": False,
-            "error": str(exc),
-            "reason": "no_healthy_workers",
-            "auto_dispatched": False,
-            "soft_limit": soft_limit,
-            "wait_timeout": wait_timeout,
-            "loads": loads,
-        }
+    excluded_workers: set[str] = set()
+    fallback_attempts: list[dict] = []
+    skip_map = zombie_skip_until if zombie_skip_until is not None else {}
 
-    if int(chosen.get("active_total") or 0) >= soft_limit:
-        return 1, {
-            "ok": False,
-            "error": (
-                f"All healthy ci-worker organizations reached per-org soft limit ({soft_limit}); "
-                "refusing auto-dispatch."
-            ),
-            "reason": "soft_limit_reached",
-            "auto_dispatched": False,
-            "soft_limit": soft_limit,
-            "wait_timeout": wait_timeout,
-            "loads": loads,
-        }
+    def _dispatch_next_worker() -> tuple[str | None, float, dict | None]:
+        while True:
+            try:
+                chosen = select_dispatch_worker(
+                    loads,
+                    target_repo=target_repo,
+                    soft_limit=soft_limit,
+                    excluded_workers=excluded_workers,
+                )
+            except RuntimeError as exc:
+                return None, 0.0, {
+                    "ok": False,
+                    "error": str(exc),
+                    "reason": "all_workers_failed" if fallback_attempts else "no_healthy_workers",
+                    "auto_dispatched": bool(fallback_attempts),
+                    "soft_limit": soft_limit,
+                    "wait_timeout": wait_timeout,
+                    "loads": loads,
+                    "fallback_attempts": fallback_attempts,
+                }
 
-    dispatched_worker = str(chosen["worker_repo"])
-    try:
-        dispatch_live_desktop(
-            dispatched_worker,
-            gh_token,
-            os_mode=dispatch_os,
-            enable_desktop=desktop,
-            idle_timeout_minutes=idle_minutes,
-            transport=transport,
-        )
-    except Exception as exc:
-        return 1, {
+            if int(chosen.get("active_total") or 0) >= soft_limit:
+                return None, 0.0, {
+                    "ok": False,
+                    "error": (
+                        f"All healthy ci-worker organizations reached per-org soft limit ({soft_limit}); "
+                        "refusing auto-dispatch."
+                    ),
+                    "reason": "soft_limit_reached",
+                    "auto_dispatched": bool(fallback_attempts),
+                    "soft_limit": soft_limit,
+                    "wait_timeout": wait_timeout,
+                    "loads": loads,
+                    "fallback_attempts": fallback_attempts,
+                }
+
+            candidate = str(chosen["worker_repo"])
+            dispatched_at = time.time()
+            try:
+                dispatch_live_desktop(
+                    candidate,
+                    gh_token,
+                    os_mode=dispatch_os,
+                    enable_desktop=desktop,
+                    idle_timeout_minutes=idle_minutes,
+                    transport=transport,
+                )
+            except Exception as exc:
+                print(
+                    f"Warn: failed to auto-dispatch live-desktop.yml on {candidate}: {exc}; trying next org...",
+                    file=sys.stderr,
+                )
+                excluded_workers.add(candidate.lower())
+                fallback_attempts.append(
+                    {
+                        "worker_repo": candidate,
+                        "reason": "dispatch_failed",
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            print(
+                f"Info: no matching idle worker; auto-dispatched {candidate} "
+                f"(os={dispatch_os}, desktop={desktop or 'auto'}, idle={idle_minutes}m). "
+                f"Polling up to {max(0, int(deadline - time.monotonic()))}s...",
+                file=sys.stderr,
+            )
+            return candidate, dispatched_at, None
+
+    dispatched_worker, dispatched_at_epoch, init_err = _dispatch_next_worker()
+    if init_err is not None or not dispatched_worker:
+        return 1, init_err or {
             "ok": False,
-            "error": f"Failed to auto-dispatch live-desktop.yml on {dispatched_worker}: {exc}",
+            "error": "Unable to auto-dispatch any worker.",
             "reason": "dispatch_failed",
             "auto_dispatched": False,
-            "dispatched_worker_repo": dispatched_worker,
             "soft_limit": soft_limit,
             "wait_timeout": wait_timeout,
             "loads": loads,
+            "fallback_attempts": fallback_attempts,
         }
 
-    print(
-        f"Info: no matching idle worker; auto-dispatched {dispatched_worker} "
-        f"(os={dispatch_os}, desktop={desktop or 'auto'}, idle={idle_minutes}m). "
-        f"Polling up to {wait_timeout}s...",
-        file=sys.stderr,
-    )
-
-    deadline = time.monotonic() + wait_timeout
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -683,11 +832,58 @@ def auto_dispatch_and_acquire(
             target_repo=target_repo,
             gh_token=gh_token,
             no_cache=no_cache,
+            deadline=deadline,
+            probe_timeout_sec=probe_timeout_sec,
+            zombie_skip_until=skip_map,
         )
         if res is not None:
             res["auto_dispatched"] = True
             res["dispatched_worker_repo"] = dispatched_worker
+            if fallback_attempts:
+                res["fallback_attempts"] = fallback_attempts
             return 0, res
+
+        if deadline - time.monotonic() <= 0:
+            break
+
+        run_info = check_dispatched_run_status(
+            dispatched_worker,
+            gh_token,
+            dispatched_after_epoch=dispatched_at_epoch,
+        )
+        if run_info and run_info.get("status") == "completed" and run_info.get("conclusion") != "success":
+            conclusion = run_info.get("conclusion") or "unknown"
+            print(
+                f"Warn: auto-dispatched live-desktop.yml on {dispatched_worker} ended with "
+                f"conclusion={conclusion!r} (run {run_info.get('id')}); failing over to next healthy org...",
+                file=sys.stderr,
+            )
+            excluded_workers.add(dispatched_worker.lower())
+            fallback_attempts.append(
+                {
+                    "worker_repo": dispatched_worker,
+                    "reason": "run_failed",
+                    "run_id": run_info.get("id"),
+                    "conclusion": conclusion,
+                    "html_url": run_info.get("html_url", ""),
+                }
+            )
+            next_worker, next_ts, fb_err = _dispatch_next_worker()
+            if fb_err is not None or not next_worker:
+                out_err = fb_err or {
+                    "ok": False,
+                    "error": "All candidate ci-worker organizations failed during auto-dispatch fallback.",
+                    "reason": "all_workers_failed",
+                    "auto_dispatched": True,
+                    "soft_limit": soft_limit,
+                    "wait_timeout": wait_timeout,
+                    "loads": loads,
+                    "fallback_attempts": fallback_attempts,
+                }
+                out_err.setdefault("dispatched_worker_repo", dispatched_worker)
+                return 1, out_err
+            dispatched_worker = next_worker
+            dispatched_at_epoch = next_ts
 
     return 1, {
         "ok": False,
@@ -701,6 +897,7 @@ def auto_dispatch_and_acquire(
         "soft_limit": soft_limit,
         "wait_timeout": wait_timeout,
         "loads": loads,
+        "fallback_attempts": fallback_attempts,
     }
 
 
@@ -943,6 +1140,8 @@ def call_bridge(
 ) -> tuple[bytes, str]:
     relay_repo = str(handshake.get("registry_repo") or repo).strip()
     transport = (handshake.get("transport") or ("cloudflared" if handshake.get("url") else "github-relay")).lower()
+    grace_sec = 30 if timeout > 20 else 0
+    overall_deadline = time.monotonic() + max(1, int(timeout)) + grace_sec
     if handshake.get("cloudflared_blocked") and handshake.get("relay_fallback", True) and relay_repo and gh_token:
         transport = "github-relay"
     if transport == "cloudflared":
@@ -1057,10 +1256,12 @@ def call_bridge(
     resp_prefix = f"resp-{run_id}-{req_id}."
     assets_url = f"https://api.github.com/repos/{relay_repo}/releases/{rel_id}/assets?per_page=100"
     etag: str | None = None
-    deadline = time.time() + timeout + 30
     poll_idx = 0
-    while time.time() < deadline:
-        sleep_s = RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)]
+    while time.monotonic() < overall_deadline:
+        rem_relay = overall_deadline - time.monotonic()
+        if rem_relay <= 0:
+            break
+        sleep_s = min(RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)], rem_relay)
         poll_idx += 1
         time.sleep(sleep_s)
         assets = _fetch_relay_assets_graphql(relay_repo, gh_token, release_id=rel_id)
@@ -1504,6 +1705,7 @@ def main(argv: list[str] | None = None) -> int:
                 desktop=args.desktop,
                 strict_repo=args.strict_repo,
             )
+        zombie_skip_until: dict[str, float] = {}
         res = _try_acquire_candidates(
             ranked,
             registry_repos=registry_repos,
@@ -1511,6 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
             target_repo=target_repo,
             gh_token=gh_token,
             no_cache=args.no_cache,
+            zombie_skip_until=zombie_skip_until,
         )
         if res is not None:
             res["auto_dispatched"] = False
@@ -1548,6 +1751,7 @@ def main(argv: list[str] | None = None) -> int:
             idle_timeout_minutes=args.idle_timeout,
             transport=args.transport,
             no_cache=args.no_cache,
+            zombie_skip_until=zombie_skip_until,
         )
         print(json.dumps(auto_res, ensure_ascii=False))
         return rc
