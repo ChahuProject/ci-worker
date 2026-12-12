@@ -307,6 +307,43 @@ jobs:
           ENABLE_LAVAPIPE: ${{ needs.resolve.outputs.enable_lavapipe }}
           LIVE_DESKTOP_CACHE_DIR: /tmp/ci-linux-desktop-cache
         run: bash worker/scripts/setup_linux_desktop.sh
+      - name: Provision lightweight Mesa Lavapipe Vulkan ICD (Linux headless)
+        if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.enable_desktop == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LVP_ICD=""
+          find_lvp_icd() {
+            for candidate in \
+              /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              /usr/share/vulkan/icd.d/lvp_icd.*.json \
+              /usr/share/vulkan/icd.d/lvp_icd.json; do
+              if [[ -f "${candidate}" ]]; then
+                LVP_ICD="${candidate}"
+                return 0
+              fi
+            done
+            return 1
+          }
+          if ! find_lvp_icd; then
+            APT_LOG="$(mktemp)"
+            if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 mesa-vulkan-drivers) >"$APT_LOG" 2>&1; then
+              cat "$APT_LOG" >&2
+              rm -f "$APT_LOG"
+              exit 1
+            fi
+            rm -f "$APT_LOG"
+            find_lvp_icd || true
+          fi
+          if [[ -n "${LVP_ICD}" ]]; then
+            echo "==> Ready headless Mesa Lavapipe Vulkan ICD: ${LVP_ICD}"
+            {
+              echo "VK_ICD_FILENAMES=${LVP_ICD}"
+              echo "VK_DRIVER_FILES=${LVP_ICD}"
+            } >> "$GITHUB_ENV"
+          else
+            echo "Warn: mesa-vulkan-drivers installed but lvp_icd*.json not found under /usr/share/vulkan/icd.d" >&2
+          fi
       - name: Cache Windows desktop toolkit (Lavapipe + VDD + cloudflared + ffmpeg + TightVNC + noVNC)
         if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.enable_desktop == 'true'
         uses: actions/cache@v6

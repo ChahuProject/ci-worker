@@ -28,6 +28,15 @@ import urllib.request
 
 SESSION_RELEASE_TAG = "ci-live-sessions"
 DEFAULT_PER_ORG_SOFT_LIMIT = 18
+DEFAULT_FEDERATED_WORKER_REPOS = (
+    "DuntingProject/ci-worker",
+    "ChahuProject/ci-worker",
+    "pengjiaxusz/ci-worker",
+)
+DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC = 360
+DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC = 6.0
+DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 20
+MIN_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 15
 HANDSHAKE_CACHE_TTL_SEC = 600
 MAX_LOCAL_DELTA_RAW_BYTES = 8 * 1024 * 1024
 RELAY_CLIENT_POLL_SCHEDULE = (0.5, 0.8, 1.2, 1.5)
@@ -532,6 +541,169 @@ def dispatch_live_desktop(
     return {"worker_repo": worker_repo, "inputs": inputs}
 
 
+def _discover_pool_sessions(registry_repos: list[str], token: str) -> list[dict]:
+    if len(registry_repos) == 1:
+        return list_pool_sessions(registry_repos[0], token)
+    return list_federated_pool_sessions(registry_repos, token)
+
+
+def _try_acquire_candidates(
+    ranked: list[tuple[int, str, dict]],
+    *,
+    registry_repos: list[str],
+    payload: dict,
+    target_repo: str,
+    gh_token: str,
+    no_cache: bool = False,
+) -> dict | None:
+    """Attempt atomic POST /pool/acquire across ranked idle workers; return first successful response."""
+    for _tier, tier_name, hs in ranked:
+        reg_repo = str(hs.get("registry_repo") or registry_repos[0])
+        try:
+            raw, _ = call_bridge(hs, "POST", "/pool/acquire", repo=reg_repo, gh_token=gh_token, payload=payload)
+            res = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            print(
+                f"Warn: acquire probe failed for run {hs.get('run_id')} on {reg_repo}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        if isinstance(res, dict) and res.get("ok"):
+            caps = hs.get("capabilities") or {}
+            res["run_id"] = hs.get("run_id")
+            res["registry_repo"] = reg_repo
+            res["worker_repo"] = caps.get("worker_repo", "")
+            res["affinity_tier"] = tier_name
+            active = str(caps.get("repo") or "").strip().lower()
+            res["needs_repo_switch"] = bool(target_repo and active and active != target_repo.lower())
+            if hs.get("run_id") and not no_cache:
+                save_cached_handshake(str(hs["run_id"]), hs)
+            return res
+    return None
+
+
+def auto_dispatch_and_acquire(
+    *,
+    registry_repos: list[str],
+    worker_repos: list[str],
+    gh_token: str,
+    payload: dict,
+    target_repo: str = "",
+    os_mode: str = "",
+    desktop: str = "",
+    strict_repo: bool = False,
+    soft_limit: int = DEFAULT_PER_ORG_SOFT_LIMIT,
+    wait_timeout_sec: int = DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC,
+    poll_interval_sec: float = DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC,
+    idle_timeout_minutes: int = DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES,
+    transport: str = "auto",
+    no_cache: bool = False,
+) -> tuple[int, dict]:
+    """Select least-loaded org under soft_limit, dispatch live-desktop.yml, and poll until an idle worker is acquired."""
+    wait_timeout = max(0, int(wait_timeout_sec))
+    poll_interval = max(1.0, float(poll_interval_sec))
+    idle_minutes = max(MIN_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES, int(idle_timeout_minutes))
+    dispatch_os = os_mode or "linux"
+
+    loads = query_worker_loads(worker_repos, gh_token)
+    try:
+        chosen = select_dispatch_worker(loads, target_repo=target_repo, soft_limit=soft_limit)
+    except RuntimeError as exc:
+        return 1, {
+            "ok": False,
+            "error": str(exc),
+            "reason": "no_healthy_workers",
+            "auto_dispatched": False,
+            "soft_limit": soft_limit,
+            "wait_timeout": wait_timeout,
+            "loads": loads,
+        }
+
+    if int(chosen.get("active_total") or 0) >= soft_limit:
+        return 1, {
+            "ok": False,
+            "error": (
+                f"All healthy ci-worker organizations reached per-org soft limit ({soft_limit}); "
+                "refusing auto-dispatch."
+            ),
+            "reason": "soft_limit_reached",
+            "auto_dispatched": False,
+            "soft_limit": soft_limit,
+            "wait_timeout": wait_timeout,
+            "loads": loads,
+        }
+
+    dispatched_worker = str(chosen["worker_repo"])
+    try:
+        dispatch_live_desktop(
+            dispatched_worker,
+            gh_token,
+            os_mode=dispatch_os,
+            enable_desktop=desktop,
+            idle_timeout_minutes=idle_minutes,
+            transport=transport,
+        )
+    except Exception as exc:
+        return 1, {
+            "ok": False,
+            "error": f"Failed to auto-dispatch live-desktop.yml on {dispatched_worker}: {exc}",
+            "reason": "dispatch_failed",
+            "auto_dispatched": False,
+            "dispatched_worker_repo": dispatched_worker,
+            "soft_limit": soft_limit,
+            "wait_timeout": wait_timeout,
+            "loads": loads,
+        }
+
+    print(
+        f"Info: no matching idle worker; auto-dispatched {dispatched_worker} "
+        f"(os={dispatch_os}, desktop={desktop or 'auto'}, idle={idle_minutes}m). "
+        f"Polling up to {wait_timeout}s...",
+        file=sys.stderr,
+    )
+
+    deadline = time.monotonic() + wait_timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+        sessions = _discover_pool_sessions(registry_repos, gh_token)
+        ranked = rank_acquire_candidates(
+            sessions,
+            target_repo=target_repo,
+            os_mode=os_mode,
+            desktop=desktop,
+            strict_repo=strict_repo,
+        )
+        res = _try_acquire_candidates(
+            ranked,
+            registry_repos=registry_repos,
+            payload=payload,
+            target_repo=target_repo,
+            gh_token=gh_token,
+            no_cache=no_cache,
+        )
+        if res is not None:
+            res["auto_dispatched"] = True
+            res["dispatched_worker_repo"] = dispatched_worker
+            return 0, res
+
+    return 1, {
+        "ok": False,
+        "error": (
+            f"Timed out after {wait_timeout}s waiting for a matching idle worker "
+            f"after auto-dispatching {dispatched_worker}."
+        ),
+        "reason": "wait_timeout",
+        "auto_dispatched": True,
+        "dispatched_worker_repo": dispatched_worker,
+        "soft_limit": soft_limit,
+        "wait_timeout": wait_timeout,
+        "loads": loads,
+    }
+
+
 def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
     target_name = f"session-{run_id}.json"
     releases = _fetch_session_releases(repo, token, asset_name=target_name)
@@ -975,13 +1147,55 @@ def main(argv: list[str] | None = None) -> int:
     p_plist.add_argument("--desktop", default="", choices=["", "true", "false"])
     p_plist.add_argument("--state", default="", choices=["", "idle", "leased", "draining"])
 
-    p_acq = sub.add_parser("acquire", help="Atomically acquire a lease on an idle worker (with cross-org affinity ranking)")
+    p_acq = sub.add_parser("acquire", help="Atomically acquire a lease on an idle worker (with cross-org affinity ranking & auto-dispatch)")
     p_acq.add_argument("--owner", required=True, help="Lease owner identifier (e.g. agent/task ID)")
     p_acq.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds (default 1800)")
     p_acq.add_argument("--os", dest="os_mode", default="", choices=["", "linux", "windows"])
     p_acq.add_argument("--desktop", default="", choices=["", "true", "false"])
     p_acq.add_argument("--target-repo", default="", help="Preferred target repo for affinity ranking (defaults to --repo)")
     p_acq.add_argument("--strict-repo", action="store_true", help="Disallow cross-org borrowing; only acquire workers warm on target-repo")
+    p_acq.add_argument(
+        "--auto-dispatch",
+        dest="auto_dispatch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-dispatch a new warm worker on the least-loaded org when no idle worker matches (default: enabled; use --no-auto-dispatch to disable)",
+    )
+    p_acq.add_argument(
+        "--wait-timeout",
+        type=int,
+        default=DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC,
+        help="Max seconds to wait for an idle worker after auto-dispatch (default 360)",
+    )
+    p_acq.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC,
+        help="Polling interval in seconds while waiting after auto-dispatch (default 6)",
+    )
+    p_acq.add_argument(
+        "--workers",
+        default="",
+        help="Comma-separated candidate ci-worker repos for auto-dispatch (defaults to --federated config)",
+    )
+    p_acq.add_argument(
+        "--soft-limit",
+        type=int,
+        default=0,
+        help="Per-org active run soft limit for auto-dispatch (default 18 or repos.yaml)",
+    )
+    p_acq.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES,
+        help="Idle timeout minutes for auto-dispatched worker (>=15, default 20)",
+    )
+    p_acq.add_argument(
+        "--transport",
+        default="auto",
+        choices=["auto", "cloudflared", "github-relay"],
+        help="Control transport for auto-dispatched worker",
+    )
 
     p_disp = sub.add_parser("dispatch", help="Dispatch a new warm worker on the least-loaded ci-worker organization")
     p_disp.add_argument("--workers", default="", help="Comma-separated candidate ci-worker repos (defaults to --federated config)")
@@ -1282,11 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
             if hs:
                 ranked.append((0, "explicit_run_id", hs))
         else:
-            sessions = (
-                list_pool_sessions(registry_repos[0], gh_token)
-                if len(registry_repos) == 1
-                else list_federated_pool_sessions(registry_repos, gh_token)
-            )
+            sessions = _discover_pool_sessions(registry_repos, gh_token)
             ranked = rank_acquire_candidates(
                 sessions,
                 target_repo=target_repo,
@@ -1294,24 +1504,53 @@ def main(argv: list[str] | None = None) -> int:
                 desktop=args.desktop,
                 strict_repo=args.strict_repo,
             )
-        for _tier, tier_name, hs in ranked:
-            reg_repo = str(hs.get("registry_repo") or registry_repos[0])
-            raw, _ = call_bridge(hs, "POST", "/pool/acquire", repo=reg_repo, gh_token=gh_token, payload=payload)
-            res = json.loads(raw.decode("utf-8"))
-            if res.get("ok"):
-                caps = hs.get("capabilities") or {}
-                res["run_id"] = hs.get("run_id")
-                res["registry_repo"] = reg_repo
-                res["worker_repo"] = caps.get("worker_repo", "")
-                res["affinity_tier"] = tier_name
-                active = str(caps.get("repo") or "").strip().lower()
-                res["needs_repo_switch"] = bool(target_repo and active and active != target_repo.lower())
-                if hs.get("run_id") and not args.no_cache:
-                    save_cached_handshake(str(hs["run_id"]), hs)
-                print(json.dumps(res, ensure_ascii=False))
-                return 0
-        print(json.dumps({"ok": False, "error": "No matching idle worker available to acquire."}))
-        return 1
+        res = _try_acquire_candidates(
+            ranked,
+            registry_repos=registry_repos,
+            payload=payload,
+            target_repo=target_repo,
+            gh_token=gh_token,
+            no_cache=args.no_cache,
+        )
+        if res is not None:
+            res["auto_dispatched"] = False
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.run_id or not args.auto_dispatch:
+            print(json.dumps({"ok": False, "error": "No matching idle worker available to acquire."}))
+            return 1
+
+        workers: list[str] = []
+        if args.workers:
+            workers = [x.strip() for x in args.workers.split(",") if x.strip()]
+        else:
+            fed_cfg = fed_cfg or load_federation_config(args.config)
+            workers = list(fed_cfg.get("worker_repos") or [])
+        if not workers:
+            workers = list(DEFAULT_FEDERATED_WORKER_REPOS)
+        soft_limit = args.soft_limit or int((fed_cfg or {}).get("per_org_soft_limit") or DEFAULT_PER_ORG_SOFT_LIMIT)
+        poll_registry_repos = list(registry_repos)
+        if fed_cfg and not args.pools and not args.registry_repo:
+            poll_registry_repos = list(dict.fromkeys(poll_registry_repos + list(fed_cfg.get("registry_repos") or [])))
+
+        rc, auto_res = auto_dispatch_and_acquire(
+            registry_repos=poll_registry_repos,
+            worker_repos=workers,
+            gh_token=gh_token,
+            payload=payload,
+            target_repo=target_repo,
+            os_mode=args.os_mode,
+            desktop=args.desktop,
+            strict_repo=args.strict_repo,
+            soft_limit=soft_limit,
+            wait_timeout_sec=args.wait_timeout,
+            poll_interval_sec=args.poll_interval,
+            idle_timeout_minutes=args.idle_timeout,
+            transport=args.transport,
+            no_cache=args.no_cache,
+        )
+        print(json.dumps(auto_res, ensure_ascii=False))
+        return rc
 
     if not args.run_id:
         raise ValueError("--run-id is required for this subcommand.")

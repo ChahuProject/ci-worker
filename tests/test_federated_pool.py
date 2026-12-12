@@ -1022,5 +1022,346 @@ federation_pool:
         )
 
 
+    def test_workflow_provisions_headless_linux_lavapipe_without_xvfb_or_openbox(self) -> None:
+        wf = (ROOT / ".github" / "workflows" / "live-desktop.yml").read_text(encoding="utf-8")
+        marker = "- name: Provision lightweight Mesa Lavapipe Vulkan ICD (Linux headless)"
+        self.assertIn(marker, wf)
+        step_section = wf.split(marker, 1)[1].split("- name: ", 1)[0]
+        self.assertIn("needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.enable_desktop == 'false'", step_section)
+        self.assertIn("mesa-vulkan-drivers", step_section)
+        self.assertIn("VK_ICD_FILENAMES=${LVP_ICD}", step_section)
+        self.assertIn("VK_DRIVER_FILES=${LVP_ICD}", step_section)
+        self.assertNotIn("Xvfb", step_section)
+        self.assertNotIn("openbox", step_section)
+
+
+class TestAcquireAutoDispatch(unittest.TestCase):
+    def _make_worker(
+        self,
+        run_id: str,
+        *,
+        os_mode: str = "windows",
+        desktop: bool = True,
+        pool_state: str = "idle",
+        repo: str = "DuntingProject/dunting",
+        worker_repo: str = "ChahuProject/ci-worker",
+        registry_repo: str = "ChahuProject/chahu-render-debugger",
+    ) -> dict:
+        return {
+            "run_id": run_id,
+            "session_id": f"s-{run_id}",
+            "registry_repo": registry_repo,
+            "pool_state": pool_state,
+            "created_at": 1700000000 + int(run_id),
+            "capabilities": {
+                "os": os_mode,
+                "desktop": desktop,
+                "repo": repo,
+                "home_repo": repo,
+                "worker_repo": worker_repo,
+                "warm_repos": [repo],
+            },
+        }
+
+    def test_acquire_hits_existing_idle_worker_without_auto_dispatch(self) -> None:
+        existing = self._make_worker("501", os_mode="windows", desktop=True)
+        out = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "list_pool_sessions", side_effect=lambda r, t: [existing] if r == "DuntingProject/dunting" else []),
+            mock.patch.object(
+                client,
+                "call_bridge",
+                return_value=(json.dumps({"ok": True, "lease_owner": "qa-1"}).encode("utf-8"), "application/json"),
+            ),
+            mock.patch.object(client, "query_worker_loads") as mock_loads,
+            mock.patch.object(client, "dispatch_live_desktop") as mock_disp,
+            redirect_stdout(out),
+        ):
+            rc = client.main(
+                [
+                    "--pools",
+                    "DuntingProject/dunting,ChahuProject/chahu-render-debugger",
+                    "acquire",
+                    "--owner",
+                    "qa-1",
+                    "--os",
+                    "windows",
+                    "--desktop",
+                    "true",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        mock_loads.assert_not_called()
+        mock_disp.assert_not_called()
+        parsed = json.loads(out.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["run_id"], "501")
+        self.assertFalse(parsed["auto_dispatched"])
+
+    def test_acquire_no_auto_dispatch_fails_fast_without_dispatching(self) -> None:
+        out = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "list_pool_sessions", return_value=[]),
+            mock.patch.object(client, "query_worker_loads") as mock_loads,
+            mock.patch.object(client, "dispatch_live_desktop") as mock_disp,
+            redirect_stdout(out),
+        ):
+            rc = client.main(
+                [
+                    "--pools",
+                    "DuntingProject/dunting,ChahuProject/chahu-render-debugger",
+                    "acquire",
+                    "--owner",
+                    "qa-fast-fail",
+                    "--os",
+                    "windows",
+                    "--desktop",
+                    "true",
+                    "--no-auto-dispatch",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        mock_loads.assert_not_called()
+        mock_disp.assert_not_called()
+        parsed = json.loads(out.getvalue())
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["error"], "No matching idle worker available to acquire.")
+
+    def test_acquire_auto_dispatches_least_loaded_org_and_polls_until_ready(self) -> None:
+        fake_loads = [
+            {"worker_repo": "DuntingProject/ci-worker", "in_progress": 5, "queued": 1, "active_total": 6, "ok": True},
+            {"worker_repo": "ChahuProject/ci-worker", "in_progress": 1, "queued": 0, "active_total": 1, "ok": True},
+            {"worker_repo": "pengjiaxusz/ci-worker", "in_progress": 3, "queued": 0, "active_total": 3, "ok": True},
+        ]
+        ready_worker = self._make_worker(
+            "777",
+            os_mode="windows",
+            desktop=True,
+            repo="ChahuProject/chahu-render-debugger",
+            worker_repo="ChahuProject/ci-worker",
+            registry_repo="ChahuProject/chahu-render-debugger",
+        )
+        # Discovery sequence: initial empty -> poll 1 empty -> poll 2 worker ready
+        discover_calls = [0]
+
+        def fake_discover(repos: list[str], token: str) -> list[dict]:
+            discover_calls[0] += 1
+            if discover_calls[0] < 3:
+                return []
+            return [ready_worker]
+
+        clock = [1000.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        slept: list[float] = []
+
+        def fake_sleep(sec: float) -> None:
+            slept.append(sec)
+            clock[0] += sec
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_discover_pool_sessions", side_effect=fake_discover),
+            mock.patch.object(client, "query_worker_loads", return_value=fake_loads) as mock_loads,
+            mock.patch.object(
+                client,
+                "dispatch_live_desktop",
+                return_value={"worker_repo": "ChahuProject/ci-worker", "inputs": {}},
+            ) as mock_disp,
+            mock.patch.object(
+                client,
+                "call_bridge",
+                return_value=(json.dumps({"ok": True, "lease_owner": "qa-auto"}).encode("utf-8"), "application/json"),
+            ),
+            mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(client.time, "sleep", side_effect=fake_sleep),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = client.main(
+                [
+                    "--pools",
+                    "DuntingProject/dunting,ChahuProject/chahu-render-debugger,pengjiaxusz/pengj-cloud-agent",
+                    "acquire",
+                    "--owner",
+                    "qa-auto",
+                    "--os",
+                    "windows",
+                    "--desktop",
+                    "true",
+                    "--target-repo",
+                    "DuntingProject/dunting",
+                    "--workers",
+                    "DuntingProject/ci-worker,ChahuProject/ci-worker,pengjiaxusz/ci-worker",
+                    "--idle-timeout",
+                    "10",  # should clamp to >= 15
+                    "--wait-timeout",
+                    "120",
+                    "--poll-interval",
+                    "5",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        mock_loads.assert_called_once()
+        mock_disp.assert_called_once_with(
+            "ChahuProject/ci-worker",
+            "ghp_test",
+            os_mode="windows",
+            enable_desktop="true",
+            idle_timeout_minutes=15,
+            transport="auto",
+        )
+        self.assertEqual(slept, [5.0, 5.0])
+        parsed = json.loads(out.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["run_id"], "777")
+        self.assertTrue(parsed["auto_dispatched"])
+        self.assertEqual(parsed["dispatched_worker_repo"], "ChahuProject/ci-worker")
+        self.assertTrue(parsed["needs_repo_switch"])
+        self.assertIn("auto-dispatched ChahuProject/ci-worker", err.getvalue())
+
+    def test_acquire_auto_dispatch_rejects_when_all_orgs_at_soft_limit(self) -> None:
+        full_loads = [
+            {"worker_repo": "DuntingProject/ci-worker", "in_progress": 18, "queued": 0, "active_total": 18, "ok": True},
+            {"worker_repo": "ChahuProject/ci-worker", "in_progress": 17, "queued": 2, "active_total": 19, "ok": True},
+            {"worker_repo": "pengjiaxusz/ci-worker", "in_progress": 18, "queued": 1, "active_total": 19, "ok": True},
+        ]
+        out = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_discover_pool_sessions", return_value=[]),
+            mock.patch.object(client, "query_worker_loads", return_value=full_loads),
+            mock.patch.object(client, "dispatch_live_desktop") as mock_disp,
+            redirect_stdout(out),
+        ):
+            rc = client.main(
+                [
+                    "--pools",
+                    "DuntingProject/dunting,ChahuProject/chahu-render-debugger",
+                    "acquire",
+                    "--owner",
+                    "qa-full",
+                    "--os",
+                    "linux",
+                    "--workers",
+                    "DuntingProject/ci-worker,ChahuProject/ci-worker,pengjiaxusz/ci-worker",
+                    "--soft-limit",
+                    "18",
+                    "--wait-timeout",
+                    "300",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        mock_disp.assert_not_called()
+        parsed = json.loads(out.getvalue())
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["reason"], "soft_limit_reached")
+        self.assertFalse(parsed["auto_dispatched"])
+        self.assertEqual(parsed["soft_limit"], 18)
+        self.assertEqual(parsed["wait_timeout"], 300)
+        self.assertEqual(parsed["loads"], full_loads)
+
+    def test_acquire_auto_dispatch_returns_structured_timeout_error(self) -> None:
+        fake_loads = [
+            {"worker_repo": "DuntingProject/ci-worker", "in_progress": 2, "queued": 0, "active_total": 2, "ok": True},
+            {"worker_repo": "ChahuProject/ci-worker", "in_progress": 0, "queued": 0, "active_total": 0, "ok": True},
+        ]
+        clock = [500.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += sec
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_discover_pool_sessions", return_value=[]),
+            mock.patch.object(client, "query_worker_loads", return_value=fake_loads),
+            mock.patch.object(
+                client,
+                "dispatch_live_desktop",
+                return_value={"worker_repo": "ChahuProject/ci-worker", "inputs": {}},
+            ) as mock_disp,
+            mock.patch.object(client.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(client.time, "sleep", side_effect=fake_sleep),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = client.main(
+                [
+                    "--pools",
+                    "DuntingProject/dunting,ChahuProject/chahu-render-debugger",
+                    "acquire",
+                    "--owner",
+                    "qa-timeout",
+                    "--os",
+                    "windows",
+                    "--desktop",
+                    "true",
+                    "--workers",
+                    "DuntingProject/ci-worker,ChahuProject/ci-worker",
+                    "--wait-timeout",
+                    "12",
+                    "--poll-interval",
+                    "5",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        mock_disp.assert_called_once()
+        parsed = json.loads(out.getvalue())
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["reason"], "wait_timeout")
+        self.assertTrue(parsed["auto_dispatched"])
+        self.assertEqual(parsed["dispatched_worker_repo"], "ChahuProject/ci-worker")
+        self.assertEqual(parsed["wait_timeout"], 12)
+        self.assertEqual(parsed["loads"], fake_loads)
+        self.assertIn("Timed out after 12s", parsed["error"])
+
+    def test_acquire_auto_dispatch_defaults_and_arg_parsing(self) -> None:
+        # Verify default --auto-dispatch=True and --wait-timeout=360 via explicit dispatch + immediate timeout=0
+        fake_loads = [
+            {"worker_repo": "DuntingProject/ci-worker", "in_progress": 0, "queued": 0, "active_total": 0, "ok": True},
+        ]
+        captured_kwargs: dict = {}
+
+        def fake_auto(**kwargs):
+            captured_kwargs.update(kwargs)
+            return 0, {"ok": True, "run_id": "999", "auto_dispatched": True, "dispatched_worker_repo": "DuntingProject/ci-worker"}
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_discover_pool_sessions", return_value=[]),
+            mock.patch.object(client, "auto_dispatch_and_acquire", side_effect=fake_auto),
+            redirect_stdout(out),
+        ):
+            rc = client.main(
+                [
+                    "--pools",
+                    "DuntingProject/dunting",
+                    "acquire",
+                    "--owner",
+                    "qa-defaults",
+                    "--workers",
+                    "DuntingProject/ci-worker",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_kwargs["wait_timeout_sec"], 360)
+        self.assertEqual(captured_kwargs["poll_interval_sec"], client.DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC)
+        self.assertGreaterEqual(captured_kwargs["idle_timeout_minutes"], 15)
+        self.assertEqual(captured_kwargs["worker_repos"], ["DuntingProject/ci-worker"])
+        self.assertTrue(json.loads(out.getvalue())["auto_dispatched"])
+
+
 if __name__ == "__main__":
     unittest.main()
