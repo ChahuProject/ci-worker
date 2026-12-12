@@ -1224,37 +1224,72 @@ class TestWorkflowYamlValidity(unittest.TestCase):
         self.assertIn('CARGO_TERM_QUIET: "false"', release_wf)
         self.assertNotIn('CARGO_TERM_QUIET: "true"', release_wf)
         self.assertEqual(
-            release_wf.count("cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}"),
-            2,
-        )
-        self.assertEqual(
             release_wf.count("RELEASE_AUTO_CHECKSUM_FRESHNESS: ${{ matrix.target.cargo_checksum_freshness && 'true' || 'false' }}"),
             2,
         )
         self.assertIn("Add-MpPreference -ExclusionPath", release_wf)
         self.assertIn("$env:USERPROFILE", release_wf)
-        # Ensure Windows Defender exclusion appears before Rust cache in build-windows
+        # Ensure Windows Defender exclusion appears after Checkout worker scripts and before Checkout target repo & caches in build-windows
         win_section = release_wf.split("build-windows:", 1)[1]
         self.assertLess(
+            win_section.index("name: Checkout worker scripts"),
             win_section.index("Add-MpPreference -ExclusionPath"),
-            win_section.index("uses: Swatinem/rust-cache@v2"),
         )
-        # Ensure Swatinem/rust-cache@v2 never receives an invalid `key:` input alongside `shared-key:`
+        self.assertLess(
+            win_section.index("Add-MpPreference -ExclusionPath"),
+            win_section.index("name: Checkout target repo"),
+        )
+        self.assertLess(
+            win_section.index("Add-MpPreference -ExclusionPath"),
+            win_section.index("name: Cache Cargo registry & git deps"),
+        )
+        # Ensure Swatinem/rust-cache@v2 and native Cargo/target caches satisfy the split caching contract
         if yaml is not None:
             parsed_rel = yaml.safe_load(release_wf)
             for job_name in ("build-linux", "build-windows"):
+                steps = parsed_rel["jobs"][job_name]["steps"]
+                step_names = [s.get("name") for s in steps]
+
                 rust_cache_steps = [
-                    s for s in parsed_rel["jobs"][job_name]["steps"]
+                    s for s in steps
                     if str(s.get("uses") or "").startswith("Swatinem/rust-cache")
                 ]
                 self.assertEqual(len(rust_cache_steps), 1)
+                self.assertEqual(
+                    rust_cache_steps[0].get("if"),
+                    "matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == false",
+                )
                 with_cfg = rust_cache_steps[0]["with"]
                 self.assertIn("shared-key", with_cfg)
-                self.assertIn("cache-workspace-crates", with_cfg)
-                self.assertEqual(with_cfg.get("cache-targets"), "${{ !matrix.target.cache_workspace_crates }}")
+                self.assertIs(with_cfg.get("cache-targets"), True)
+                self.assertIs(with_cfg.get("cache-workspace-crates"), False)
                 self.assertNotIn("key", with_cfg)
 
-                steps = parsed_rel["jobs"][job_name]["steps"]
+                cargo_cache_steps = [
+                    s for s in steps if s.get("name") == "Cache Cargo registry & git deps"
+                ]
+                self.assertEqual(len(cargo_cache_steps), 1)
+                cc_step = cargo_cache_steps[0]
+                self.assertEqual(cc_step["uses"], "actions/cache@v6")
+                self.assertEqual(
+                    cc_step["if"],
+                    "matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true",
+                )
+                cc_with = cc_step["with"]
+                for expected_path in (
+                    "~/.cargo/registry/index",
+                    "~/.cargo/registry/cache",
+                    "~/.cargo/registry/src/*/*-sys-*",
+                    "~/.cargo/git/db",
+                    "~/.cargo/git/checkouts",
+                ):
+                    self.assertIn(expected_path, cc_with["path"])
+                self.assertEqual(
+                    cc_with["key"],
+                    "release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ hashFiles('target/Cargo.lock') }}",
+                )
+                self.assertNotIn("restore-keys", cc_with)
+
                 sub_steps = [s for s in steps if s.get("id") == "sub_hash"]
                 self.assertEqual(len(sub_steps), 1)
                 self.assertIn("git -C target submodule status", sub_steps[0]["run"])
@@ -1281,6 +1316,25 @@ class TestWorkflowYamlValidity(unittest.TestCase):
                 self.assertIn("matrix.target.cache_shared_key", rc_with["key"])
                 self.assertIn("hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml')", rc_with["key"])
                 self.assertIn("release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-", rc_with["restore-keys"])
+
+                # Ordering: native Cargo cache before release target cache
+                self.assertLess(
+                    step_names.index("Cache Cargo registry & git deps"),
+                    step_names.index("Cache release target artifacts"),
+                )
+                if job_name == "build-windows":
+                    self.assertLess(
+                        step_names.index("Checkout worker scripts"),
+                        step_names.index("Exclude workspace & cargo from Windows Defender (best-effort)"),
+                    )
+                    self.assertLess(
+                        step_names.index("Exclude workspace & cargo from Windows Defender (best-effort)"),
+                        step_names.index("Checkout target repo"),
+                    )
+                    self.assertLess(
+                        step_names.index("Exclude workspace & cargo from Windows Defender (best-effort)"),
+                        step_names.index("Cache Cargo registry & git deps"),
+                    )
 
 
 if __name__ == "__main__":

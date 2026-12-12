@@ -188,15 +188,26 @@ jobs:
         if: matrix.target.sccache == true
         uses: mozilla-actions/sccache-action@v0.0.11
       - name: Rust cache
-        if: matrix.target.rust_cache == true
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == false
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target
           shared-key: ${{ matrix.target.cache_shared_key }}
-          cache-targets: ${{ !matrix.target.cache_workspace_crates }}
-          cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}
+          cache-targets: true
+          cache-workspace-crates: false
           save-if: true
           cache-on-failure: true
+      - name: Cache Cargo registry & git deps
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src/*/*-sys-*
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ hashFiles('target/Cargo.lock') }}
       - name: Cache release target artifacts
         if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
         uses: actions/cache@v6
@@ -300,6 +311,18 @@ jobs:
         with:
           path: worker
           sparse-checkout: scripts
+      - name: Exclude workspace & cargo from Windows Defender (best-effort)
+        shell: pwsh
+        run: |
+          $paths = @("${{ github.workspace }}", (Join-Path $env:USERPROFILE ".cargo"))
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Added Windows Defender exclusion: $p"
+            } catch {
+              Write-Host "::warning::Failed to add Windows Defender exclusion for '$p': $_"
+            }
+          }
       - name: Check GitHub App credentials
         id: app_check
         shell: bash
@@ -346,28 +369,27 @@ jobs:
       - name: Enable sccache
         if: matrix.target.sccache == true
         uses: mozilla-actions/sccache-action@v0.0.11
-      - name: Exclude workspace & cargo from Windows Defender (best-effort)
-        shell: pwsh
-        run: |
-          $paths = @("${{ github.workspace }}", (Join-Path $env:USERPROFILE ".cargo"))
-          foreach ($p in $paths) {
-            try {
-              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
-              Write-Host "Added Windows Defender exclusion: $p"
-            } catch {
-              Write-Host "::warning::Failed to add Windows Defender exclusion for '$p': $_"
-            }
-          }
       - name: Rust cache
-        if: matrix.target.rust_cache == true
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == false
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: target
           shared-key: ${{ matrix.target.cache_shared_key }}
-          cache-targets: ${{ !matrix.target.cache_workspace_crates }}
-          cache-workspace-crates: ${{ matrix.target.cache_workspace_crates }}
+          cache-targets: true
+          cache-workspace-crates: false
           save-if: true
           cache-on-failure: true
+      - name: Cache Cargo registry & git deps
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src/*/*-sys-*
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ hashFiles('target/Cargo.lock') }}
       - name: Cache release target artifacts
         if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
         uses: actions/cache@v6
