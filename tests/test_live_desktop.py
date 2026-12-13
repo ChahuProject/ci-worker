@@ -1,5 +1,7 @@
 """Unit tests and static security guardrails for cross-platform Warm DevBox Pool & live-desktop sessions."""
 import base64
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -139,13 +141,16 @@ class TestResolveLiveDesktop(unittest.TestCase):
         self.assertEqual(plan["max_duration_minutes"], 10)
 
     def test_idle_timeout_enforces_warm_pool_floor(self) -> None:
-        plan = resolve_live_desktop.resolve_live_desktop_plan(
-            None,
-            repo_hash="abc123",
-            idle_timeout_minutes=5,
-            max_duration_minutes=330,
-        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            plan = resolve_live_desktop.resolve_live_desktop_plan(
+                None,
+                repo_hash="abc123",
+                idle_timeout_minutes=5,
+                max_duration_minutes=330,
+            )
         self.assertEqual(plan["idle_timeout_minutes"], resolve_live_desktop.MIN_IDLE_TIMEOUT_MINUTES)
+        self.assertIn("::warning::idle_timeout_minutes=5 is below warm-pool floor", buf.getvalue())
 
     def test_startup_cmd_rejects_any_non_empty_command(self) -> None:
         for bad_cmd in (

@@ -6,6 +6,7 @@ and publish_release.py (dual-track isolation and hard leak gate before publishin
 to public_release_repo).
 """
 import base64
+import json
 import re
 
 DEFAULT_NOTES_CURATED_DIR = "docs/release-notes"
@@ -116,6 +117,28 @@ def decode_release_notes(raw_plain: str = "", raw_b64: str = "") -> str:
     if encoded:
         return base64.b64decode(encoded.encode("ascii")).decode("utf-8")
     return raw_plain or ""
+
+
+def encode_notes_config(cfg: dict) -> str:
+    """Base64-encode normalized notes_config JSON for safe GHA job output transport.
+
+    GitHub Actions drops any job output whose plaintext value contains a
+    registered secret as a substring (for example TARGET_REPO inside
+    forbidden_patterns). Base64 encoding prevents false-positive secret masking
+    across job boundaries.
+    """
+    payload = json.dumps(resolve_notes_config(cfg), separators=(",", ":"))
+    return base64.b64encode(payload.encode("utf-8")).decode("ascii")
+
+
+def decode_notes_config(raw_plain: str = "", raw_b64: str = "") -> dict:
+    """Decode notes_config from Base64 (preferred) or JSON plaintext fallback."""
+    encoded = (raw_b64 or "").strip()
+    if encoded:
+        decoded = base64.b64decode(encoded.encode("ascii")).decode("utf-8").strip()
+        return resolve_notes_config(json.loads(decoded) if decoded else {})
+    plain = (raw_plain or "").strip()
+    return resolve_notes_config(json.loads(plain) if plain else {})
 
 
 def resolve_notes_config(raw_notes: object) -> dict:

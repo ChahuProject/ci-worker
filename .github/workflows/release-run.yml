@@ -78,7 +78,7 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
       release_notes_b64: ${{ steps.meta.outputs.release_notes_b64 }}
       release_notes_source: ${{ steps.meta.outputs.release_notes_source }}
-      notes_config: ${{ steps.meta.outputs.notes_config }}
+      notes_config_b64: ${{ steps.meta.outputs.notes_config_b64 }}
       stamp_cargo_version: ${{ steps.meta.outputs.stamp_cargo_version }}
       public_release_repo_b64: ${{ steps.meta.outputs.public_release_repo_b64 }}
       delta_enabled: ${{ steps.meta.outputs.delta_enabled }}
@@ -145,7 +145,7 @@ jobs:
       - name: Mint GitHub App installation token (isolated 5,000+/h quota)
         id: app_token
         if: steps.app_check.outputs.enabled == 'true'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
@@ -293,7 +293,7 @@ jobs:
         if: always() && matrix.target.sccache == true
         run: sccache --show-stats || true
       - name: Upload built release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-assets-${{ matrix.target.id }}
           path: release-out/${{ matrix.target.id }}/*
@@ -343,7 +343,7 @@ jobs:
       - name: Mint GitHub App installation token (isolated 5,000+/h quota)
         id: app_token
         if: steps.app_check.outputs.enabled == 'true'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
@@ -486,7 +486,7 @@ jobs:
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
       - name: Upload built release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-assets-${{ matrix.target.id }}
           path: release-out/${{ matrix.target.id }}/*
@@ -515,7 +515,7 @@ jobs:
       - name: Mint GitHub App installation token (isolated 5,000+/h quota)
         id: app_token
         if: steps.app_check.outputs.enabled == 'true'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
@@ -525,7 +525,7 @@ jobs:
         with:
           sparse-checkout: scripts
       - name: Download all built release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-assets-*
           path: release-assets
@@ -544,7 +544,7 @@ jobs:
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
           RELEASE_NOTES_B64: ${{ needs.resolve.outputs.release_notes_b64 }}
           RELEASE_NOTES_SOURCE: ${{ needs.resolve.outputs.release_notes_source }}
-          NOTES_CONFIG_JSON: ${{ needs.resolve.outputs.notes_config }}
+          NOTES_CONFIG_B64: ${{ needs.resolve.outputs.notes_config_b64 }}
           RUN_URL: ${{ needs.resolve.outputs.run_url }}
           ASSETS_DIR: release-assets
         run: python3 scripts/publish_release.py

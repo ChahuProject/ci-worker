@@ -160,7 +160,7 @@ class TestRateLimitAndAppAuth(unittest.TestCase):
     def test_live_desktop_workflow_defaults_to_auto_and_supports_app_token(self):
         wf = (ROOT / ".github" / "workflows" / "live-desktop.yml").read_text(encoding="utf-8")
         self.assertIn("default: 'auto'", wf)
-        self.assertIn("actions/create-github-app-token@v2", wf)
+        self.assertIn("actions/create-github-app-token@v3", wf)
         self.assertIn("secrets.TARGET_APP_ID", wf)
         self.assertIn("secrets.TARGET_APP_PRIVATE_KEY", wf)
 

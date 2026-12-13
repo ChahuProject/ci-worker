@@ -20,6 +20,7 @@ from resolve_worker import (
 )
 from sanitize_release_notes import (
     assert_public_notes_clean,
+    encode_notes_config,
     encode_release_notes,
     is_safe_relative_path,
     render_curated_path,
@@ -635,7 +636,7 @@ def main():
             "dry_run": "true" if plan["dry_run"] else "false",
             "release_notes_b64": encode_release_notes(resolved_notes),
             "release_notes_source": notes_source,
-            "notes_config": json.dumps(notes_cfg, separators=(",", ":")),
+            "notes_config_b64": encode_notes_config(notes_cfg),
             "stamp_cargo_version": "true" if plan["stamp_cargo_version"] else "false",
             "public_release_repo_b64": encode_public_release_repo(plan["public_release_repo"]),
             "delta_enabled": "true" if plan["delta_enabled"] else "false",

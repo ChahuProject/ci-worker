@@ -274,13 +274,23 @@ class TestResolveAndPublishIntegration(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 1)
                 self.assertEqual(calls, [("POST", "https://api.github.com/repos/Org/priv/releases")])
 
+    def test_notes_config_b64_roundtrip_and_fallback(self):
+        cfg = srn.resolve_notes_config({"forbidden_patterns": ["Org/secret-repo"], "public_mode": "curated_only"})
+        encoded = srn.encode_notes_config(cfg)
+        self.assertNotIn("Org/secret-repo", encoded)
+        self.assertEqual(srn.decode_notes_config(raw_b64=encoded), cfg)
+        self.assertEqual(srn.decode_notes_config(raw_plain=json.dumps(cfg)), cfg)
+        self.assertEqual(srn.decode_notes_config(), srn.resolve_notes_config({}))
+
     def test_release_run_workflow_uses_b64_notes_and_notes_path_input(self):
         wf_text = (REPO_ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
         self.assertIn("release_notes_path:", wf_text)
         self.assertIn("release_notes_b64: ${{ steps.meta.outputs.release_notes_b64 }}", wf_text)
         self.assertIn("RELEASE_NOTES_B64: ${{ needs.resolve.outputs.release_notes_b64 }}", wf_text)
-        self.assertIn("NOTES_CONFIG_JSON: ${{ needs.resolve.outputs.notes_config }}", wf_text)
+        self.assertIn("notes_config_b64: ${{ steps.meta.outputs.notes_config_b64 }}", wf_text)
+        self.assertIn("NOTES_CONFIG_B64: ${{ needs.resolve.outputs.notes_config_b64 }}", wf_text)
         self.assertNotIn("release_notes: ${{ steps.meta.outputs.release_notes }}", wf_text)
+        self.assertNotIn("notes_config: ${{ steps.meta.outputs.notes_config }}", wf_text)
 
 
 if __name__ == "__main__":

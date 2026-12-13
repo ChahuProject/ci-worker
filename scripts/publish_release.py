@@ -20,6 +20,7 @@ from resolve_worker import gh
 from sanitize_release_notes import (
     PublicNotesLeakError,
     assert_public_notes_clean,
+    decode_notes_config,
     decode_release_notes,
     resolve_notes_config,
     sanitize_public_notes,
@@ -434,8 +435,10 @@ def main():
     notes_source = os.environ.get("RELEASE_NOTES_SOURCE", "").strip() or (
         "explicit_input" if release_notes.strip() else "auto_fallback"
     )
-    raw_notes_cfg = os.environ.get("NOTES_CONFIG_JSON", "").strip()
-    notes_cfg = resolve_notes_config(json.loads(raw_notes_cfg) if raw_notes_cfg else {})
+    notes_cfg = decode_notes_config(
+        os.environ.get("NOTES_CONFIG_JSON", ""),
+        os.environ.get("NOTES_CONFIG_B64", ""),
+    )
     assets_dir = os.environ.get("ASSETS_DIR", "release-assets").strip()
     public_release_repo = decode_public_release_repo(
         os.environ.get("PUBLIC_RELEASE_REPO", ""),
