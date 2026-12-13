@@ -57,7 +57,7 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
-  CARGO_TERM_QUIET: "false"
+  CARGO_TERM_QUIET: "true"
   CARGO_TERM_PROGRESS_WHEN: never
   RUST_BACKTRACE: 1
 

@@ -1221,8 +1221,8 @@ class TestWorkflowYamlValidity(unittest.TestCase):
             release_wf.count("PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}"),
             3,
         )
-        self.assertIn('CARGO_TERM_QUIET: "false"', release_wf)
-        self.assertNotIn('CARGO_TERM_QUIET: "true"', release_wf)
+        self.assertIn('CARGO_TERM_QUIET: "true"', release_wf)
+        self.assertNotIn('CARGO_TERM_QUIET: "false"', release_wf)
         self.assertEqual(
             release_wf.count("RELEASE_AUTO_CHECKSUM_FRESHNESS: ${{ matrix.target.cargo_checksum_freshness && 'true' || 'false' }}"),
             2,

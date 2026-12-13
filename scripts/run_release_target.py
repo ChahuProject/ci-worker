@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import sys
 import tomllib
 
@@ -77,12 +78,16 @@ def collect_assets(base_dir: str, patterns: list[str], out_dir: str) -> list[str
 
 def run_shell_cmd(cmd: str, env: dict[str, str]):
     print(f"\n==> {cmd}", flush=True)
+    t0 = time.monotonic()
     if os.name == "nt" and shutil.which("pwsh"):
         res = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], env=env)
     else:
         res = subprocess.run(cmd, shell=True, env=env)
+    elapsed = time.monotonic() - t0
     if res.returncode != 0:
+        print(f"==> [failed] exit={res.returncode} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
         sys.exit(res.returncode)
+    print(f"==> [ok] ({elapsed:.1f}s)", flush=True)
 
 
 def main():
@@ -112,6 +117,8 @@ def main():
         sys.exit(1)
 
     env = os.environ.copy()
+    env.setdefault("CARGO_TERM_QUIET", "true")
+    env.setdefault("CARGO_TERM_PROGRESS_WHEN", "never")
     for k, v in (release_cfg.get("env") or {}).items():
         env[str(k)] = str(v)
     for k, v in (target.get("env") or {}).items():

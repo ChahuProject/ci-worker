@@ -700,7 +700,7 @@ def ensure_updater_cli(updater_repo: str, updater_rev: str, install_root: str) -
         subprocess.run(["git", "init", "-q", src_dir], check=True)
         subprocess.run(["git", "-C", src_dir, "remote", "add", "origin", updater_repo], check=True)
         subprocess.run(
-            ["git", "-C", src_dir, "fetch", "--depth", "1", "origin", updater_rev],
+            ["git", "-C", src_dir, "fetch", "-q", "--depth", "1", "origin", updater_rev],
             check=True,
         )
         subprocess.run(["git", "-C", src_dir, "checkout", "-q", "FETCH_HEAD"], check=True)
@@ -708,6 +708,7 @@ def ensure_updater_cli(updater_repo: str, updater_rev: str, install_root: str) -
             [
                 "cargo",
                 "install",
+                "--quiet",
                 "--path",
                 src_dir,
                 "--locked",
