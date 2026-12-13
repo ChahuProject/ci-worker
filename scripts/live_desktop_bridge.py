@@ -321,6 +321,8 @@ def publish_handshake_asset(
     enriched = dict(handshake)
     if release.get("id") is not None:
         enriched.setdefault("release_id", release["id"])
+    if release.get("node_id"):
+        enriched.setdefault("release_node_id", release["node_id"])
     if upload_base:
         enriched.setdefault("upload_base", upload_base)
     upload_url = f"{upload_base}?name={urllib.parse.quote(asset_name)}"
@@ -3794,6 +3796,36 @@ def run_github_relay_loop(
                         relay_state["cached_etag"] = None
                         relay_state["last_activity"] = time.monotonic()
                     executor.submit(_dispatch_command, req_id, cmd_obj)
+
+                # Periodically reap stale resp-<run_id>-* assets using the bridge's App token
+                # so the shared draft release stays small (<= 30 assets) and clients never spend PAT REST quota on DELETE.
+                if status != 304 and assets:
+                    resp_prefix = f"resp-{run_id}-"
+                    now_epoch = time.time()
+                    own_resps = [
+                        a for a in assets
+                        if str(a.get("name") or "").startswith(resp_prefix) and a.get("id") is not None
+                    ]
+                    own_resps.sort(key=lambda a: a.get("created_at") or "")
+                    reap_ids: list[int] = []
+                    for idx, a in enumerate(own_resps):
+                        excess = len(own_resps) - idx > 15
+                        created_raw = str(a.get("created_at") or "").strip()
+                        too_old = False
+                        if created_raw:
+                            try:
+                                ts_str = created_raw[:-1] + "+00:00" if created_raw.endswith("Z") else created_raw
+                                from datetime import datetime as _dt
+                                too_old = (now_epoch - _dt.fromisoformat(ts_str).timestamp()) >= 180.0
+                            except Exception:
+                                too_old = False
+                        if excess or too_old:
+                            reap_ids.append(int(a["id"]))
+                    if reap_ids:
+                        for rid in reap_ids[:10]:
+                            delete_handshake_asset(repo, cur_token, rid)
+                        with relay_lock:
+                            relay_state["cached_etag"] = None
             except urllib.error.HTTPError as err:
                 rl = _parse_rate_limit_headers(err.headers)
                 if err.code == 401 and token_getter is not None:

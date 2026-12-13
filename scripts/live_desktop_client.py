@@ -35,17 +35,22 @@ DEFAULT_FEDERATED_WORKER_REPOS = (
     "pengjiaxusz/ci-worker",
 )
 DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC = 360
-DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC = 6.0
+DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC = 10.0
 DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 20
 MIN_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 15
 ACQUIRE_PROBE_TIMEOUT_SEC = 15
 ZOMBIE_PROBE_COOLDOWN_SEC = 60.0
 BLACKHOLE_RECENT_RUN_COUNT = 2
 BLACKHOLE_FAST_FAIL_SEC = 60.0
-HANDSHAKE_CACHE_TTL_SEC = 600
+HANDSHAKE_CACHE_TTL_SEC = 3600
+RELEASE_NODE_CACHE_TTL_SEC = 43200
 MAX_LOCAL_DELTA_RAW_BYTES = 8 * 1024 * 1024
-RELAY_CLIENT_POLL_SCHEDULE = (0.5, 0.8, 1.2, 1.5)
+RELAY_CLIENT_POLL_SCHEDULE = (0.6, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
 UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+_REST_RATE_LIMIT: dict[str, int | None] = {"remaining": None, "reset": None}
+_GRAPHQL_RATE_LIMIT: dict[str, int | None] = {"remaining": None, "reset": None}
+_REST_ETAG_CACHE: dict[str, tuple[str, object]] = {}
 
 
 class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
@@ -152,6 +157,197 @@ def _decode_resp_bytes(resp) -> bytes:
     return raw
 
 
+def _update_rate_limit_from_headers(headers, bucket: dict[str, int | None]) -> None:
+    if headers is None:
+        return
+    for hdr, key in (("X-RateLimit-Remaining", "remaining"), ("X-RateLimit-Reset", "reset")):
+        raw = headers.get(hdr)
+        if raw is not None:
+            try:
+                bucket[key] = int(str(raw).strip())
+            except ValueError:
+                pass
+
+
+def _update_graphql_rate_limit_from_body(resp: dict | list | None) -> None:
+    if not isinstance(resp, dict):
+        return
+    rl = ((resp.get("data") or {}).get("rateLimit")) if isinstance(resp.get("data"), dict) else None
+    if isinstance(rl, dict):
+        if rl.get("remaining") is not None:
+            try:
+                _GRAPHQL_RATE_LIMIT["remaining"] = int(rl["remaining"])
+            except (TypeError, ValueError):
+                pass
+        reset_at = rl.get("resetAt")
+        if reset_at:
+            ts = _parse_github_iso_ts(str(reset_at))
+            if ts is not None:
+                _GRAPHQL_RATE_LIMIT["reset"] = int(ts)
+    errors = resp.get("errors")
+    if isinstance(errors, list):
+        for err in errors:
+            if isinstance(err, dict) and (
+                str(err.get("type") or "").upper() == "RATE_LIMITED"
+                or "rate limit" in str(err.get("message") or "").lower()
+            ):
+                _GRAPHQL_RATE_LIMIT["remaining"] = 0
+                if not _GRAPHQL_RATE_LIMIT.get("reset") or _GRAPHQL_RATE_LIMIT["reset"] <= int(time.time()):
+                    _GRAPHQL_RATE_LIMIT["reset"] = int(time.time()) + 120
+
+
+def _is_graphql_rate_limited() -> bool:
+    rem = _GRAPHQL_RATE_LIMIT.get("remaining")
+    reset = _GRAPHQL_RATE_LIMIT.get("reset")
+    if rem is not None and rem <= 0:
+        if reset is None or time.time() < float(reset):
+            return True
+        _GRAPHQL_RATE_LIMIT["remaining"] = None
+    return False
+
+
+def _compute_relay_client_sleep(poll_idx: int, rem_relay: float, *, using_rest: bool = False) -> float:
+    base = RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)]
+    if using_rest:
+        rest_rem = _REST_RATE_LIMIT.get("remaining")
+        if rest_rem is not None and rest_rem < 300:
+            base = max(base, 10.0)
+        elif rest_rem is not None and rest_rem < 1000:
+            base = max(base, 6.0)
+        else:
+            base = max(base, 3.0)
+    else:
+        gql_rem = _GRAPHQL_RATE_LIMIT.get("remaining")
+        if gql_rem is not None and gql_rem < 300:
+            base = max(base, 8.0)
+        elif gql_rem is not None and gql_rem < 1000:
+            base = max(base, 4.0)
+    return min(base, max(0.0, rem_relay))
+
+
+def _release_node_cache_path() -> str:
+    return os.path.join(_handshake_cache_dir(), "registry-releases.json")
+
+
+def _load_cached_release_nodes(repo: str, *, ttl_sec: int = RELEASE_NODE_CACHE_TTL_SEC) -> list[dict]:
+    path = _release_node_cache_path()
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            store = json.load(fh)
+        if not isinstance(store, dict):
+            return []
+        entry = store.get(repo.strip().lower())
+        if not isinstance(entry, dict):
+            return []
+        if (time.time() - float(entry.get("_cached_at") or 0)) > ttl_sec:
+            return []
+        nodes = entry.get("nodes")
+        if isinstance(nodes, list):
+            return [n for n in nodes if isinstance(n, dict) and n.get("node_id")]
+    except Exception:
+        return []
+    return []
+
+
+def _save_cached_release_nodes(repo: str, nodes: list[dict]) -> None:
+    cleaned = [
+        {"node_id": str(n["node_id"]), "id": n.get("id")}
+        for n in nodes
+        if isinstance(n, dict) and n.get("node_id")
+    ]
+    if not cleaned:
+        return
+    try:
+        cdir = _handshake_cache_dir()
+        os.makedirs(cdir, mode=0o700, exist_ok=True)
+        path = _release_node_cache_path()
+        store: dict = {}
+        if os.path.isfile(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    store = loaded
+            except Exception:
+                store = {}
+        store[repo.strip().lower()] = {"_cached_at": time.time(), "nodes": cleaned}
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _invalidate_cached_release_nodes(repo: str) -> None:
+    try:
+        path = _release_node_cache_path()
+        if not os.path.isfile(path):
+            return
+        with open(path, encoding="utf-8") as fh:
+            store = json.load(fh)
+        if isinstance(store, dict) and repo.strip().lower() in store:
+            store.pop(repo.strip().lower(), None)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(store, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _asset_cache_path(repo: str, asset_name: str) -> str:
+    safe_repo = re.sub(r"[^A-Za-z0-9._-]", "_", repo.strip().lower())
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", asset_name.strip())
+    return os.path.join(_handshake_cache_dir(), "assets", f"{safe_repo}__{safe_name}")
+
+
+def _load_cached_asset_json(repo: str, asset_name: str, asset_id: str, updated_at: str) -> dict | None:
+    if not updated_at:
+        return None
+    path = _asset_cache_path(repo, asset_name)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        if not isinstance(obj, dict):
+            return None
+        if str(obj.get("updated_at") or "") == str(updated_at) and (
+            not asset_id or str(obj.get("asset_id") or "") == str(asset_id)
+        ):
+            data = obj.get("data")
+            if isinstance(data, dict):
+                return dict(data)
+    except Exception:
+        return None
+    return None
+
+
+def _save_cached_asset_json(repo: str, asset_name: str, asset_id: str, updated_at: str, data: dict) -> None:
+    if not updated_at or not isinstance(data, dict):
+        return
+    try:
+        path = _asset_cache_path(repo, asset_name)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"asset_id": str(asset_id or ""), "updated_at": str(updated_at), "data": data}, fh, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def _gh_json_conditional(
     method: str,
     url: str,
@@ -176,11 +372,13 @@ def _gh_json_conditional(
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
+            _update_rate_limit_from_headers(resp.headers, _REST_RATE_LIMIT)
             raw = _decode_resp_bytes(resp)
             new_etag = resp.headers.get("ETag") or etag
             data = json.loads(raw.decode("utf-8")) if raw else None
             return resp.status, data, new_etag
     except urllib.error.HTTPError as err:
+        _update_rate_limit_from_headers(err.headers, _REST_RATE_LIMIT)
         if err.code == 304:
             new_etag = (err.headers.get("ETag") if err.headers else None) or etag
             return 304, None, new_etag
@@ -205,9 +403,18 @@ def _gh_json(
     if body is not None:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = _decode_resp_bytes(resp)
-        return json.loads(raw.decode("utf-8")) if raw else None
+    is_gql = url.rstrip("/").endswith("/graphql")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            _update_rate_limit_from_headers(resp.headers, _GRAPHQL_RATE_LIMIT if is_gql else _REST_RATE_LIMIT)
+            raw = _decode_resp_bytes(resp)
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+            if is_gql:
+                _update_graphql_rate_limit_from_body(parsed)
+            return parsed
+    except urllib.error.HTTPError as err:
+        _update_rate_limit_from_headers(err.headers, _GRAPHQL_RATE_LIMIT if is_gql else _REST_RATE_LIMIT)
+        raise
 
 
 def _download_asset_json(asset_url: str, token: str) -> dict:
@@ -225,21 +432,105 @@ def _download_asset_json(asset_url: str, token: str) -> dict:
         return json.loads(_decode_resp_bytes(dl_resp).decode("utf-8"))
 
 
+def _convert_graphql_release_node(repo: str, node: dict) -> dict | None:
+    if not isinstance(node, dict):
+        return None
+    rel_id = node.get("databaseId")
+    if not rel_id:
+        return None
+    assets_nodes = ((node.get("releaseAssets") or {}).get("nodes")) or []
+    return {
+        "id": rel_id,
+        "node_id": node.get("id") or "",
+        "draft": bool(node.get("isDraft")),
+        "tag_name": node.get("tagName"),
+        "upload_url": f"https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets{{?name,label}}",
+        "assets": [
+            {
+                "id": a.get("id"),
+                "databaseId": a.get("databaseId"),
+                "name": a.get("name"),
+                "url": a.get("url"),
+                "updatedAt": a.get("updatedAt") or "",
+            }
+            for a in assets_nodes
+            if isinstance(a, dict) and a.get("name") and a.get("url")
+        ],
+    }
+
+
 def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = None) -> list[dict]:
-    """Discover ci-live-sessions draft releases via GraphQL (0 REST cost), falling back to REST."""
-    if "/" in repo:
+    """Discover ci-live-sessions draft releases via 1-point GraphQL (0 REST cost), falling back to REST.
+
+    GitHub GraphQL bills statically by `ceil(sum_of_connection_limits / 100)`:
+    - Cached node(id) + releaseAssets(last: 50) -> 1 point.
+    - Uncached releases(first: 3) * releaseAssets(last: 30) = 93 nodes -> 1 point.
+    - Asset-filtered releases(first: 10) * releaseAssets(first: 1, name: ...) = 20 nodes -> 1 point.
+    """
+    if "/" in repo and not _is_graphql_rate_limited():
         owner, name = repo.split("/", 1)
-        asset_filter = f"(first: 100, name: {json.dumps(asset_name)})" if asset_name else "(last: 100)"
+        cached_nodes = _load_cached_release_nodes(repo)
+        if cached_nodes:
+            node_ids = [n["node_id"] for n in cached_nodes[:3]]
+            asset_sel = (
+                f"(first: 1, name: {json.dumps(asset_name)})"
+                if asset_name
+                else f"(last: {max(10, min(50, 95 // max(len(node_ids), 1)))})"
+            )
+            gql_nodes = (
+                "query($ids: [ID!]!) {"
+                "  rateLimit { remaining resetAt }"
+                "  nodes(ids: $ids) {"
+                "    ... on Release {"
+                "      id"
+                "      databaseId"
+                "      isDraft"
+                "      tagName"
+                f"      releaseAssets{asset_sel} {{"
+                "        nodes { id name url updatedAt }"
+                "      }"
+                "    }"
+                "  }"
+                "}"
+            )
+            payload_nodes = json.dumps({"query": gql_nodes, "variables": {"ids": node_ids}}).encode("utf-8")
+            try:
+                resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload_nodes)
+                _update_graphql_rate_limit_from_body(resp)
+                if isinstance(resp, list):
+                    return resp
+                if isinstance(resp, dict) and not resp.get("errors"):
+                    raw_nodes = (resp.get("data") or {}).get("nodes")
+                    if isinstance(raw_nodes, list):
+                        converted = [
+                            c for c in (_convert_graphql_release_node(repo, n) for n in raw_nodes)
+                            if c is not None
+                        ]
+                        if converted:
+                            return converted
+                        _invalidate_cached_release_nodes(repo)
+            except Exception:
+                pass
+
+        if asset_name:
+            rel_limit = 10
+            asset_filter = f"(first: 1, name: {json.dumps(asset_name)})"
+        else:
+            rel_limit = 3
+            asset_filter = "(last: 30)"
+
         gql = (
             "query($owner: String!, $name: String!) {"
+            "  rateLimit { remaining resetAt }"
             "  repository(owner: $owner, name: $name) {"
-            "    releases(first: 20, orderBy: {field: CREATED_AT, direction: DESC}) {"
+            f"    releases(first: {rel_limit}, orderBy: {{field: CREATED_AT, direction: DESC}}) {{"
             "      nodes {"
+            "        id"
             "        databaseId"
             "        isDraft"
             "        tagName"
             f"        releaseAssets{asset_filter} {{"
-            "          nodes { id name url }"
+            "          nodes { id name url updatedAt }"
             "        }"
             "      }"
             "    }"
@@ -249,30 +540,56 @@ def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = N
         payload = json.dumps({"query": gql, "variables": {"owner": owner, "name": name}}).encode("utf-8")
         try:
             resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload)
+            _update_graphql_rate_limit_from_body(resp)
             if isinstance(resp, list):
                 return resp
             if isinstance(resp, dict) and not resp.get("errors"):
                 nodes = (((resp.get("data") or {}).get("repository") or {}).get("releases") or {}).get("nodes")
                 if isinstance(nodes, list):
-                    converted: list[dict] = []
-                    for node in nodes:
-                        if not isinstance(node, dict):
-                            continue
-                        rel_id = node.get("databaseId")
-                        if not rel_id:
-                            continue
-                        assets_nodes = ((node.get("releaseAssets") or {}).get("nodes")) or []
-                        converted.append({
-                            "id": rel_id,
-                            "draft": bool(node.get("isDraft")),
-                            "tag_name": node.get("tagName"),
-                            "upload_url": f"https://uploads.github.com/repos/{repo}/releases/{rel_id}/assets{{?name,label}}",
-                            "assets": [
-                                {"id": a.get("id"), "name": a.get("name"), "url": a.get("url")}
-                                for a in assets_nodes
-                                if isinstance(a, dict) and a.get("name") and a.get("url")
-                            ],
-                        })
+                    converted = [
+                        c for c in (_convert_graphql_release_node(repo, n) for n in nodes)
+                        if c is not None
+                    ]
+                    matched_drafts = _iter_session_draft_releases(converted)
+                    if matched_drafts:
+                        _save_cached_release_nodes(
+                            repo,
+                            [{"node_id": r["node_id"], "id": r["id"]} for r in matched_drafts if r.get("node_id")],
+                        )
+                        return converted
+                    # If the repo has >3 newer published releases pushing ci-live-sessions down,
+                    # do a 1-point header-only scan (20 nodes, no nested assets) to locate it.
+                    if not asset_name and len(nodes) >= rel_limit:
+                        scan_gql = (
+                            "query($owner: String!, $name: String!) {"
+                            "  rateLimit { remaining resetAt }"
+                            "  repository(owner: $owner, name: $name) {"
+                            "    releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {"
+                            "      nodes { id databaseId isDraft tagName }"
+                            "    }"
+                            "  }"
+                            "}"
+                        )
+                        scan_payload = json.dumps(
+                            {"query": scan_gql, "variables": {"owner": owner, "name": name}}
+                        ).encode("utf-8")
+                        scan_resp = _gh_json("POST", "https://api.github.com/graphql", token, body=scan_payload)
+                        _update_graphql_rate_limit_from_body(scan_resp)
+                        scan_nodes = (
+                            (((scan_resp or {}).get("data") or {}).get("repository") or {}).get("releases") or {}
+                        ).get("nodes") if isinstance(scan_resp, dict) else None
+                        if isinstance(scan_nodes, list):
+                            found_ids = [
+                                {"node_id": str(n["id"]), "id": n.get("databaseId")}
+                                for n in scan_nodes
+                                if isinstance(n, dict)
+                                and n.get("isDraft")
+                                and n.get("tagName") == SESSION_RELEASE_TAG
+                                and n.get("id")
+                            ]
+                            if found_ids:
+                                _save_cached_release_nodes(repo, found_ids)
+                                return _fetch_session_releases(repo, token, asset_name=asset_name)
                     return converted
         except Exception:
             pass
@@ -284,21 +601,74 @@ def _fetch_relay_assets_graphql(
     token: str,
     *,
     release_id: int | str | None = None,
+    release_node_id: str | None = None,
 ) -> list[dict] | None:
-    """Poll draft release assets via GraphQL (0 REST cost). Returns None on fallback."""
-    if "/" not in repo:
+    """Poll draft release assets via 1-point GraphQL (0 REST cost). Returns None on fallback."""
+    if "/" not in repo or _is_graphql_rate_limited():
         return None
+    node_id = (release_node_id or "").strip()
+    if not node_id:
+        cached = _load_cached_release_nodes(repo)
+        if release_id is not None:
+            for item in cached:
+                if str(item.get("id") or "") == str(release_id):
+                    node_id = str(item.get("node_id") or "")
+                    break
+        if not node_id and cached:
+            node_id = str(cached[0].get("node_id") or "")
+
+    # Fast 1-point path: direct node(id) lookup (50 assets = 1 GraphQL point).
+    if node_id:
+        gql_node = (
+            "query($id: ID!) {"
+            "  rateLimit { remaining resetAt }"
+            "  node(id: $id) {"
+            "    ... on Release {"
+            "      id"
+            "      databaseId"
+            "      isDraft"
+            "      tagName"
+            "      releaseAssets(last: 50) {"
+            "        nodes { id name url updatedAt }"
+            "      }"
+            "    }"
+            "  }"
+            "}"
+        )
+        payload = json.dumps({"query": gql_node, "variables": {"id": node_id}}).encode("utf-8")
+        try:
+            resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload)
+            _update_graphql_rate_limit_from_body(resp)
+        except Exception:
+            return None
+        if isinstance(resp, dict) and not resp.get("errors") and isinstance(resp.get("data"), dict):
+            node = resp["data"].get("node")
+            if isinstance(node, dict) and node.get("databaseId"):
+                assets_nodes = ((node.get("releaseAssets") or {}).get("nodes")) or []
+                return [
+                    {"id": a.get("id"), "databaseId": a.get("databaseId"), "name": a.get("name"), "url": a.get("url")}
+                    for a in assets_nodes
+                    if isinstance(a, dict) and a.get("name") and a.get("url")
+                ]
+            if node is None:
+                _invalidate_cached_release_nodes(repo)
+        elif isinstance(resp, dict) and resp.get("errors"):
+            return None
+
+    # Fallback 1-point path: releases(first: 3) * releaseAssets(last: 30) = 93 nodes = 1 GraphQL point.
     owner, name = repo.split("/", 1)
     gql = (
         "query($owner: String!, $name: String!) {"
+        "  rateLimit { remaining resetAt }"
         "  repository(owner: $owner, name: $name) {"
-        "    releases(first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {"
+        "    releases(first: 3, orderBy: {field: CREATED_AT, direction: DESC}) {"
         "      nodes {"
+        "        id"
         "        databaseId"
         "        isDraft"
         "        tagName"
-        "        releaseAssets(last: 100) {"
-        "          nodes { id name url }"
+        "        releaseAssets(last: 30) {"
+        "          nodes { id name url updatedAt }"
         "        }"
         "      }"
         "    }"
@@ -308,6 +678,7 @@ def _fetch_relay_assets_graphql(
     payload = json.dumps({"query": gql, "variables": {"owner": owner, "name": name}}).encode("utf-8")
     try:
         resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload)
+        _update_graphql_rate_limit_from_body(resp)
     except Exception:
         return None
     if not isinstance(resp, dict) or resp.get("errors") or not isinstance(resp.get("data"), dict):
@@ -317,14 +688,17 @@ def _fetch_relay_assets_graphql(
         return None
     matched_assets: list[dict] = []
     fallback_assets: list[dict] = []
+    discovered_nodes: list[dict] = []
     for node in nodes:
         if not isinstance(node, dict):
             continue
         if not (node.get("isDraft") and node.get("tagName") == SESSION_RELEASE_TAG):
             continue
+        if node.get("id"):
+            discovered_nodes.append({"node_id": str(node["id"]), "id": node.get("databaseId")})
         assets_nodes = ((node.get("releaseAssets") or {}).get("nodes")) or []
         parsed_assets = [
-            {"id": a.get("id"), "name": a.get("name"), "url": a.get("url")}
+            {"id": a.get("id"), "databaseId": a.get("databaseId"), "name": a.get("name"), "url": a.get("url")}
             for a in assets_nodes
             if isinstance(a, dict) and a.get("name") and a.get("url")
         ]
@@ -332,6 +706,8 @@ def _fetch_relay_assets_graphql(
             matched_assets.extend(parsed_assets)
         else:
             fallback_assets.extend(parsed_assets)
+    if discovered_nodes:
+        _save_cached_release_nodes(repo, discovered_nodes)
     return matched_assets if matched_assets else fallback_assets
 
 
@@ -344,24 +720,31 @@ def _iter_session_draft_releases(releases: list[dict] | None) -> list[dict]:
     return matched
 
 
-def list_pool_sessions(repo: str, token: str) -> list[dict]:
-    """List all active session-*.json handshakes across all ci-live-sessions draft releases."""
-    releases = _fetch_session_releases(repo, token)
+def _extract_sessions_from_releases(repo: str, releases: list[dict], token: str) -> list[dict]:
     matched_rels = _iter_session_draft_releases(releases)
     if not matched_rels:
         return []
     by_run_id: dict[str, dict] = {}
     for rel in matched_rels:
+        rel_node_id = str(rel.get("node_id") or "")
         for asset in rel.get("assets") or []:
             name = str(asset.get("name") or "")
             if name.startswith("session-") and name.endswith(".json"):
-                try:
-                    hs = _download_asset_json(asset["url"], token)
-                except Exception:
-                    continue
+                asset_id = str(asset.get("id") or "")
+                updated_at = str(asset.get("updatedAt") or asset.get("updated_at") or "")
+                hs = _load_cached_asset_json(repo, name, asset_id, updated_at)
+                if hs is None:
+                    try:
+                        hs = _download_asset_json(asset["url"], token)
+                    except Exception:
+                        continue
+                    if isinstance(hs, dict) and updated_at:
+                        _save_cached_asset_json(repo, name, asset_id, updated_at, hs)
                 if not isinstance(hs, dict):
                     continue
                 hs.setdefault("registry_repo", repo)
+                if rel_node_id and not hs.get("release_node_id"):
+                    hs["release_node_id"] = rel_node_id
                 rid = str(hs.get("run_id") or name[len("session-"):-len(".json")])
                 prev = by_run_id.get(rid)
                 if prev is None or int(hs.get("updated_at") or hs.get("created_at") or 0) >= int(
@@ -373,10 +756,89 @@ def list_pool_sessions(repo: str, token: str) -> list[dict]:
     return sessions
 
 
+def list_pool_sessions(repo: str, token: str) -> list[dict]:
+    """List all active session-*.json handshakes across all ci-live-sessions draft releases."""
+    releases = _fetch_session_releases(repo, token)
+    return _extract_sessions_from_releases(repo, releases, token)
+
+
 def list_federated_pool_sessions(registry_repos: list[str], token: str) -> list[dict]:
-    """Aggregate active warm workers across multiple organization registry repositories."""
+    """Aggregate active warm workers across multiple organization registry repositories.
+
+    When all registry repos have cached release node IDs, batches them into a single
+    1-point GraphQL `nodes(ids: [...])` request instead of N separate queries.
+    """
     unique_repos = list(dict.fromkeys([r.strip() for r in registry_repos if r and r.strip()]))
     by_key: dict[tuple[str, str], dict] = {}
+
+    # Fast 1-point batch path across all federated registry repos.
+    if len(unique_repos) > 1 and not _is_graphql_rate_limited():
+        id_to_repo: dict[str, str] = {}
+        ordered_ids: list[str] = []
+        all_cached = True
+        for reg_repo in unique_repos:
+            cached = _load_cached_release_nodes(reg_repo)
+            if not cached:
+                all_cached = False
+                break
+            for item in cached[:2]:
+                nid = str(item["node_id"])
+                if nid not in id_to_repo:
+                    id_to_repo[nid] = reg_repo
+                    ordered_ids.append(nid)
+        if all_cached and ordered_ids and len(ordered_ids) <= 6:
+            per_rel = max(10, min(30, 95 // len(ordered_ids)))
+            gql = (
+                "query($ids: [ID!]!) {"
+                "  rateLimit { remaining resetAt }"
+                "  nodes(ids: $ids) {"
+                "    ... on Release {"
+                "      id"
+                "      databaseId"
+                "      isDraft"
+                "      tagName"
+                f"      releaseAssets(last: {per_rel}) {{"
+                "        nodes { id name url updatedAt }"
+                "      }"
+                "    }"
+                "  }"
+                "}"
+            )
+            payload = json.dumps({"query": gql, "variables": {"ids": ordered_ids}}).encode("utf-8")
+            try:
+                resp = _gh_json("POST", "https://api.github.com/graphql", token, body=payload)
+                _update_graphql_rate_limit_from_body(resp)
+                raw_nodes = (resp.get("data") or {}).get("nodes") if isinstance(resp, dict) and not resp.get("errors") else None
+                if isinstance(raw_nodes, list) and len(raw_nodes) == len(ordered_ids) and all(isinstance(n, dict) and n.get("databaseId") for n in raw_nodes):
+                    by_repo_rels: dict[str, list[dict]] = {r: [] for r in unique_repos}
+                    for nid, node in zip(ordered_ids, raw_nodes):
+                        reg_repo = id_to_repo[nid]
+                        conv = _convert_graphql_release_node(reg_repo, node)
+                        if conv is not None:
+                            by_repo_rels[reg_repo].append(conv)
+                    for reg_repo, rels in by_repo_rels.items():
+                        for hs in _extract_sessions_from_releases(reg_repo, rels, token):
+                            hs_copy = dict(hs)
+                            hs_copy["registry_repo"] = str(hs_copy.get("registry_repo") or reg_repo)
+                            caps = hs_copy.get("capabilities") or {}
+                            worker_repo = str(caps.get("worker_repo") or reg_repo)
+                            rid = str(hs_copy.get("run_id") or "")
+                            key = (worker_repo.lower(), rid)
+                            prev = by_key.get(key)
+                            if prev is None or int(hs_copy.get("updated_at") or hs_copy.get("created_at") or 0) >= int(
+                                prev.get("updated_at") or prev.get("created_at") or 0
+                            ):
+                                by_key[key] = hs_copy
+                    sessions = list(by_key.values())
+                    sessions.sort(key=lambda s: int(s.get("created_at") or 0), reverse=True)
+                    return sessions
+                elif isinstance(raw_nodes, list):
+                    for nid, node in zip(ordered_ids, raw_nodes):
+                        if node is None:
+                            _invalidate_cached_release_nodes(id_to_repo[nid])
+            except Exception:
+                pass
+
     for reg_repo in unique_repos:
         try:
             items = list_pool_sessions(reg_repo, token)
@@ -471,36 +933,23 @@ def _is_fast_failure_run(run: dict, threshold_sec: float = BLACKHOLE_FAST_FAIL_S
 
 
 def query_worker_loads(worker_repos: list[str], token: str) -> list[dict]:
-    """Query active (in_progress + queued) live-desktop.yml run counts and recent blackhole failures."""
+    """Query active (in_progress + queued) live-desktop.yml run counts and recent blackhole failures in 1 REST call per repo."""
     loads: list[dict] = []
     for w_repo in list(dict.fromkeys([w.strip() for w in worker_repos if w and w.strip()])):
         try:
-            in_prog = _gh_json(
+            data = _gh_json(
                 "GET",
-                f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?status=in_progress&per_page=1",
+                f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?per_page=30",
                 token,
             ) or {}
-            queued = _gh_json(
-                "GET",
-                f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?status=queued&per_page=1",
-                token,
-            ) or {}
-            ip_count = int(in_prog.get("total_count") or 0)
-            q_count = int(queued.get("total_count") or 0)
-            blackhole_suspected = False
-            try:
-                completed = _gh_json(
-                    "GET",
-                    f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?status=completed&per_page={BLACKHOLE_RECENT_RUN_COUNT}",
-                    token,
-                ) or {}
-                recent_completed = completed.get("workflow_runs") or []
-                blackhole_suspected = (
-                    len(recent_completed) >= BLACKHOLE_RECENT_RUN_COUNT
-                    and all(_is_fast_failure_run(r) for r in recent_completed[:BLACKHOLE_RECENT_RUN_COUNT])
-                )
-            except Exception:
-                blackhole_suspected = False
+            runs = [r for r in (data.get("workflow_runs") or []) if isinstance(r, dict)]
+            ip_count = sum(1 for r in runs if str(r.get("status") or "").strip().lower() == "in_progress")
+            q_count = sum(1 for r in runs if str(r.get("status") or "").strip().lower() == "queued")
+            completed_runs = [r for r in runs if str(r.get("status") or "").strip().lower() == "completed"]
+            blackhole_suspected = (
+                len(completed_runs) >= BLACKHOLE_RECENT_RUN_COUNT
+                and all(_is_fast_failure_run(r) for r in completed_runs[:BLACKHOLE_RECENT_RUN_COUNT])
+            )
             loads.append(
                 {
                     "worker_repo": w_repo,
@@ -603,13 +1052,18 @@ def check_dispatched_run_status(
     dispatched_after_epoch: float,
     skew_sec: float = 10.0,
 ) -> dict | None:
-    """Inspect the latest workflow_dispatch live-desktop.yml run created around/after dispatch time."""
+    """Inspect the latest workflow_dispatch live-desktop.yml run using ETag conditional GET (304 = 0 REST cost)."""
+    url = f"https://api.github.com/repos/{worker_repo}/actions/workflows/live-desktop.yml/runs?event=workflow_dispatch&per_page=5"
+    cached = _REST_ETAG_CACHE.get(url)
+    etag_in = cached[0] if cached else None
     try:
-        data = _gh_json(
-            "GET",
-            f"https://api.github.com/repos/{worker_repo}/actions/workflows/live-desktop.yml/runs?event=workflow_dispatch&per_page=5",
-            token,
-        ) or {}
+        status, resp_data, etag_out = _gh_json_conditional("GET", url, token, etag=etag_in)
+        if status == 304 and cached is not None:
+            data = cached[1] if isinstance(cached[1], dict) else {}
+        else:
+            data = resp_data if isinstance(resp_data, dict) else {}
+            if etag_out:
+                _REST_ETAG_CACHE[url] = (etag_out, data)
     except Exception:
         return None
     runs = data.get("workflow_runs") or []
@@ -812,11 +1266,20 @@ def auto_dispatch_and_acquire(
             "fallback_attempts": fallback_attempts,
         }
 
+    auto_poll_iter = 0
+    auto_started_mono = time.monotonic()
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(poll_interval, remaining))
+        elapsed_auto = time.monotonic() - auto_started_mono
+        cur_interval = poll_interval
+        if elapsed_auto >= 90.0:
+            cur_interval = max(poll_interval, 15.0)
+        elif elapsed_auto >= 30.0:
+            cur_interval = max(poll_interval, 12.0)
+        time.sleep(min(cur_interval, remaining))
+        auto_poll_iter += 1
         sessions = _discover_pool_sessions(registry_repos, gh_token)
         ranked = rank_acquire_candidates(
             sessions,
@@ -845,6 +1308,7 @@ def auto_dispatch_and_acquire(
 
         if deadline - time.monotonic() <= 0:
             break
+
 
         run_info = check_dispatched_run_status(
             dispatched_worker,
@@ -942,7 +1406,10 @@ def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 18
                     if isinstance(hs, dict):
                         hs.setdefault("registry_repo", repo)
                     return hs
-        time.sleep(4)
+        _wfh_idx = locals().get("_wfh_idx", 0)
+        _wfh_sched = (5.0, 6.0, 8.0, 10.0, 12.0)
+        time.sleep(_wfh_sched[min(_wfh_idx, len(_wfh_sched) - 1)])
+        _wfh_idx += 1
     raise TimeoutError(f"Timed out waiting for session-{run_id}.json on {repo}")
 
 
@@ -1212,21 +1679,22 @@ def call_bridge(
     run_id = str(handshake["run_id"])
     req_id = f"{int(time.time() * 1000)}-{secrets.token_hex(3)}"
     rel_id = handshake.get("release_id")
+    rel_node_id = str(handshake.get("release_node_id") or "").strip()
     upload_base = str(handshake.get("upload_base") or "").strip()
 
-    def _resolve_relay_release() -> tuple[int, str]:
+    def _resolve_relay_release() -> tuple[int, str, str]:
         releases = _fetch_session_releases(relay_repo, gh_token, asset_name=f"session-{run_id}.json")
         matched = _iter_session_draft_releases(releases)
         for rel in matched:
             for asset in rel.get("assets") or []:
                 if asset.get("name") == f"session-{run_id}.json":
-                    return rel["id"], str(rel["upload_url"]).split("{", 1)[0]
+                    return rel["id"], str(rel["upload_url"]).split("{", 1)[0], str(rel.get("node_id") or "")
         if matched:
-            return matched[0]["id"], str(matched[0]["upload_url"]).split("{", 1)[0]
+            return matched[0]["id"], str(matched[0]["upload_url"]).split("{", 1)[0], str(matched[0].get("node_id") or "")
         raise RuntimeError(f"Draft release '{SESSION_RELEASE_TAG}' not found on {relay_repo}")
 
     if not rel_id or not upload_base:
-        rel_id, upload_base = _resolve_relay_release()
+        rel_id, upload_base, rel_node_id = _resolve_relay_release()
     cmd_asset_name = f"cmd-{run_id}-{req_id}.json"
     cmd_body = json.dumps(
         {"method": method, "path": path, "payload": payload, "timeout": timeout},
@@ -1242,7 +1710,8 @@ def call_bridge(
         )
     except urllib.error.HTTPError as post_err:
         if post_err.code == 404:
-            rel_id, upload_base = _resolve_relay_release()
+            _invalidate_cached_release_nodes(relay_repo)
+            rel_id, upload_base, rel_node_id = _resolve_relay_release()
             _gh_json(
                 "POST",
                 f"{upload_base}?name={urllib.parse.quote(cmd_asset_name)}",
@@ -1257,15 +1726,19 @@ def call_bridge(
     assets_url = f"https://api.github.com/repos/{relay_repo}/releases/{rel_id}/assets?per_page=100"
     etag: str | None = None
     poll_idx = 0
+    using_rest_fallback = _is_graphql_rate_limited()
     while time.monotonic() < overall_deadline:
         rem_relay = overall_deadline - time.monotonic()
         if rem_relay <= 0:
             break
-        sleep_s = min(RELAY_CLIENT_POLL_SCHEDULE[min(poll_idx, len(RELAY_CLIENT_POLL_SCHEDULE) - 1)], rem_relay)
+        sleep_s = _compute_relay_client_sleep(poll_idx, rem_relay, using_rest=using_rest_fallback)
         poll_idx += 1
         time.sleep(sleep_s)
-        assets = _fetch_relay_assets_graphql(relay_repo, gh_token, release_id=rel_id)
+        assets = _fetch_relay_assets_graphql(
+            relay_repo, gh_token, release_id=rel_id, release_node_id=rel_node_id
+        )
         if assets is None:
+            using_rest_fallback = True
             try:
                 status, data, etag = _gh_json_conditional("GET", assets_url, gh_token, etag=etag)
             except urllib.error.HTTPError as poll_err:

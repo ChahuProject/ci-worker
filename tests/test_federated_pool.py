@@ -1366,47 +1366,55 @@ class TestAcquireAutoDispatch(unittest.TestCase):
 
 
     def test_query_worker_loads_detects_blackhole_and_select_demotes_it(self) -> None:
+        calls: list[str] = []
+
         def fake_gh(method: str, url: str, token: str, **kwargs):
+            calls.append(url)
             if "OrgBlackhole/ci-worker" in url:
-                if "status=completed" in url:
-                    return {
-                        "workflow_runs": [
-                            {
-                                "conclusion": "failure",
-                                "created_at": "2026-12-12T10:00:00Z",
-                                "updated_at": "2026-12-12T10:00:12Z",
-                            },
-                            {
-                                "conclusion": "failure",
-                                "created_at": "2026-12-12T09:50:00Z",
-                                "updated_at": "2026-12-12T09:50:18Z",
-                            },
-                        ]
-                    }
-                return {"total_count": 0}
+                return {
+                    "workflow_runs": [
+                        {
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": "2026-12-12T10:00:00Z",
+                            "updated_at": "2026-12-12T10:00:12Z",
+                        },
+                        {
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": "2026-12-12T09:50:00Z",
+                            "updated_at": "2026-12-12T09:50:18Z",
+                        },
+                    ]
+                }
             if "OrgHealthy/ci-worker" in url:
-                if "status=completed" in url:
-                    return {
-                        "workflow_runs": [
-                            {
-                                "conclusion": "failure",
-                                "created_at": "2026-12-12T10:00:00Z",
-                                "updated_at": "2026-12-12T10:05:00Z",  # 300s -> not fast fail
-                            },
-                            {
-                                "conclusion": "success",
-                                "created_at": "2026-12-12T09:00:00Z",
-                                "updated_at": "2026-12-12T09:20:00Z",
-                            },
-                        ]
-                    }
-                if "status=in_progress" in url:
-                    return {"total_count": 4}
-                return {"total_count": 1}
-            return {"total_count": 0, "workflow_runs": []}
+                return {
+                    "workflow_runs": [
+                        {"status": "in_progress"},
+                        {"status": "in_progress"},
+                        {"status": "in_progress"},
+                        {"status": "in_progress"},
+                        {"status": "queued"},
+                        {
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": "2026-12-12T10:00:00Z",
+                            "updated_at": "2026-12-12T10:05:00Z",  # 300s -> not fast fail
+                        },
+                        {
+                            "status": "completed",
+                            "conclusion": "success",
+                            "created_at": "2026-12-12T09:00:00Z",
+                            "updated_at": "2026-12-12T09:20:00Z",
+                        },
+                    ]
+                }
+            return {"workflow_runs": []}
 
         with mock.patch.object(client, "_gh_json", side_effect=fake_gh):
             loads = client.query_worker_loads(["OrgBlackhole/ci-worker", "OrgHealthy/ci-worker"], "ghp_test")
+        # 1 REST call per worker repo instead of 3
+        self.assertEqual(len(calls), 2)
 
         by_repo = {item["worker_repo"]: item for item in loads}
         self.assertTrue(by_repo["OrgBlackhole/ci-worker"]["blackhole_suspected"])

@@ -4,6 +4,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import tempfile
+import os
 import sys
 import unittest
 import urllib.error
@@ -161,6 +163,186 @@ class TestRateLimitAndAppAuth(unittest.TestCase):
         self.assertIn("actions/create-github-app-token@v2", wf)
         self.assertIn("secrets.TARGET_APP_ID", wf)
         self.assertIn("secrets.TARGET_APP_PRIVATE_KEY", wf)
+
+
+
+
+class TestApiQuotaOptimizations(unittest.TestCase):
+    """Verify 1-point GraphQL queries, federated batching, asset caching, and adaptive backoff."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env_patch = mock.patch.dict(os.environ, {"PENGJ_DEVBOX_CACHE_DIR": self._tmp.name})
+        self._env_patch.start()
+        client._GRAPHQL_RATE_LIMIT["remaining"] = None
+        client._GRAPHQL_RATE_LIMIT["reset"] = None
+        client._REST_RATE_LIMIT["remaining"] = None
+        client._REST_RATE_LIMIT["reset"] = None
+        client._REST_ETAG_CACHE.clear()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _estimate_graphql_points(query: str) -> int:
+        import re
+        # Conservative upper bound: product of nested (first/last: N) or sum <= 100 => 1 pt
+        rel_m = re.search(r"releases\((?:first|last):\s*(\d+)", query)
+        asset_m = re.search(r"releaseAssets\((?:first|last):\s*(\d+)", query)
+        if rel_m and asset_m:
+            nodes = int(rel_m.group(1)) + int(rel_m.group(1)) * int(asset_m.group(1))
+        elif asset_m:
+            nodes = int(asset_m.group(1))
+        elif rel_m:
+            nodes = int(rel_m.group(1))
+        else:
+            nodes = 1
+        return max(1, (nodes + 99) // 100)
+
+    def test_graphql_queries_strictly_cost_1_point(self) -> None:
+        captured_queries: list[str] = []
+
+        def fake_gh(method, url, token, *, body=None, content_type="application/json"):
+            payload = json.loads(body.decode("utf-8"))
+            captured_queries.append(payload["query"])
+            if "node(id:" in payload["query"]:
+                return {
+                    "data": {
+                        "rateLimit": {"remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"},
+                        "node": {
+                            "id": "RE_1",
+                            "databaseId": 101,
+                            "isDraft": True,
+                            "tagName": "ci-live-sessions",
+                            "releaseAssets": {"nodes": [{"id": "RA_1", "name": "resp-1-a.json", "url": "https://example.com/a"}]},
+                        },
+                    }
+                }
+            return {
+                "data": {
+                    "rateLimit": {"remaining": 4998, "resetAt": "2099-01-01T00:00:00Z"},
+                    "repository": {
+                        "releases": {
+                            "nodes": [
+                                {
+                                    "id": "RE_1",
+                                    "databaseId": 101,
+                                    "isDraft": True,
+                                    "tagName": "ci-live-sessions",
+                                    "releaseAssets": {"nodes": [{"id": "RA_1", "name": "session-1.json", "url": "https://example.com/s1", "updatedAt": "2026-12-13T00:00:00Z"}]},
+                                }
+                            ]
+                        }
+                    },
+                }
+            }
+
+        with mock.patch.object(client, "_gh_json", side_effect=fake_gh):
+            client._fetch_session_releases("OrgA/repo", "tok")
+            client._fetch_session_releases("OrgA/repo", "tok", asset_name="session-1.json")
+            client._fetch_relay_assets_graphql("OrgA/repo", "tok", release_id=101, release_node_id="RE_1")
+            client._invalidate_cached_release_nodes("OrgA/repo")
+            client._fetch_relay_assets_graphql("OrgA/repo", "tok", release_id=101)
+
+        self.assertGreaterEqual(len(captured_queries), 4)
+        for q in captured_queries:
+            self.assertEqual(self._estimate_graphql_points(q), 1, f"Query exceeded 1 GraphQL point: {q}")
+
+    def test_federated_pool_batches_all_cached_repos_in_one_1pt_query_and_caches_assets(self) -> None:
+        client._save_cached_release_nodes("OrgA/r1", [{"node_id": "RE_A", "id": 1}])
+        client._save_cached_release_nodes("OrgB/r2", [{"node_id": "RE_B", "id": 2}])
+        client._save_cached_release_nodes("OrgC/r3", [{"node_id": "RE_C", "id": 3}])
+
+        gql_calls: list[dict] = []
+        dl_calls: list[str] = []
+
+        def fake_gh(method, url, token, *, body=None, content_type="application/json"):
+            payload = json.loads(body.decode("utf-8"))
+            gql_calls.append(payload)
+            return {
+                "data": {
+                    "rateLimit": {"remaining": 4950, "resetAt": "2099-01-01T00:00:00Z"},
+                    "nodes": [
+                        {
+                            "id": "RE_A",
+                            "databaseId": 1,
+                            "isDraft": True,
+                            "tagName": "ci-live-sessions",
+                            "releaseAssets": {"nodes": [{"id": "RA_A", "name": "session-100.json", "url": "https://example.com/100", "updatedAt": "2026-12-13T01:00:00Z"}]},
+                        },
+                        {
+                            "id": "RE_B",
+                            "databaseId": 2,
+                            "isDraft": True,
+                            "tagName": "ci-live-sessions",
+                            "releaseAssets": {"nodes": [{"id": "RA_B", "name": "session-200.json", "url": "https://example.com/200", "updatedAt": "2026-12-13T01:00:00Z"}]},
+                        },
+                        {
+                            "id": "RE_C",
+                            "databaseId": 3,
+                            "isDraft": True,
+                            "tagName": "ci-live-sessions",
+                            "releaseAssets": {"nodes": []},
+                        },
+                    ],
+                }
+            }
+
+        def fake_dl(url, token):
+            dl_calls.append(url)
+            rid = "100" if url.endswith("/100") else "200"
+            return {"run_id": rid, "created_at": int(rid), "capabilities": {"os": "linux"}}
+
+        with mock.patch.object(client, "_gh_json", side_effect=fake_gh),              mock.patch.object(client, "_download_asset_json", side_effect=fake_dl):
+            s1 = client.list_federated_pool_sessions(["OrgA/r1", "OrgB/r2", "OrgC/r3"], "tok")
+            # Second call should reuse cached session-*.json assets (0 downloads!)
+            s2 = client.list_federated_pool_sessions(["OrgA/r1", "OrgB/r2", "OrgC/r3"], "tok")
+
+        self.assertEqual(len(s1), 2)
+        self.assertEqual(len(s2), 2)
+        # 1 batched GraphQL call per federated scan (2 total across 2 scans, not 6)
+        self.assertEqual(len(gql_calls), 2)
+        # Only 2 downloads on first scan, 0 downloads on second scan!
+        self.assertEqual(len(dl_calls), 2)
+
+    def test_graphql_rate_limit_circuit_breaker_and_adaptive_sleep(self) -> None:
+        client._update_graphql_rate_limit_from_body({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]})
+        self.assertTrue(client._is_graphql_rate_limited())
+        # When circuit breaker is open, _fetch_relay_assets_graphql immediately returns None without calling _gh_json
+        with mock.patch.object(client, "_gh_json", side_effect=AssertionError("Should not call GraphQL while rate limited")):
+            self.assertIsNone(client._fetch_relay_assets_graphql("OrgA/r1", "tok", release_id=1))
+
+        # Throttled when GraphQL remaining == 0
+        self.assertGreaterEqual(client._compute_relay_client_sleep(0, 100.0, using_rest=False), 8.0)
+        # Adaptive sleep ramps up cleanly when quota is healthy
+        client._GRAPHQL_RATE_LIMIT["remaining"] = 4500
+        self.assertAlmostEqual(client._compute_relay_client_sleep(0, 100.0, using_rest=False), 0.6)
+        self.assertAlmostEqual(client._compute_relay_client_sleep(9, 100.0, using_rest=False), 10.0)
+        self.assertGreaterEqual(client._compute_relay_client_sleep(0, 100.0, using_rest=True), 3.0)
+        client._REST_RATE_LIMIT["remaining"] = 200
+        self.assertGreaterEqual(client._compute_relay_client_sleep(0, 100.0, using_rest=True), 10.0)
+
+    def test_bridge_publish_handshake_embeds_release_node_id(self) -> None:
+        uploaded_payloads: list[dict] = []
+
+        def fake_gh_api(method, url, token, *, body=None, content_type="application/json", timeout=30):
+            if method == "POST" and "uploads.github.com" in url:
+                uploaded_payloads.append(json.loads(body.decode("utf-8")))
+                return {"id": 999}
+            return None
+
+        fake_release = {
+            "id": 77,
+            "node_id": "RE_kwDO_test_node",
+            "upload_url": "https://uploads.github.com/repos/OrgA/r1/releases/77/assets{?name,label}",
+            "assets": [],
+        }
+        with mock.patch.object(bridge, "ensure_session_draft_release", return_value=fake_release),              mock.patch.object(bridge, "_gh_api", side_effect=fake_gh_api):
+            aid = bridge.publish_handshake_asset("OrgA/r1", "tok", "session-42.json", {"run_id": "42"})
+        self.assertEqual(aid, 999)
+        self.assertEqual(uploaded_payloads[0]["release_id"], 77)
+        self.assertEqual(uploaded_payloads[0]["release_node_id"], "RE_kwDO_test_node")
 
 
 if __name__ == "__main__":
