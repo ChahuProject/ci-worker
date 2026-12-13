@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""Generate unified SHA256SUMS.txt and publish GitHub Release + assets to TARGET_REPO."""
+"""Generate unified SHA256SUMS.txt and publish GitHub Release + assets to TARGET_REPO.
+
+Supports four execution modes via `--mode`:
+  - `open`:     Idempotently create (or reuse) private + public mirror releases up front.
+  - `upload`:   Immediately upload newly produced assets for a build target and record SHA-256 metadata.
+  - `finalize`: Merge per-target SHA-256 metadata, upload unified SHA256SUMS.txt, and write summary.
+  - `full`:     Legacy single-shot mode (create releases, compute SHA256SUMS.txt, upload all assets).
+"""
+import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import email.utils
@@ -45,7 +54,7 @@ def generate_sha256sums(assets_dir: str) -> tuple[str, list[tuple[str, int, str]
         full = os.path.join(assets_dir, name)
         if not os.path.isfile(full):
             continue
-        if name == "SHA256SUMS.txt" or name.endswith(".sha256"):
+        if name == "SHA256SUMS.txt" or name.endswith(".sha256") or name.startswith("."):
             continue
         digest = compute_sha256(full)
         size = os.path.getsize(full)
@@ -55,10 +64,18 @@ def generate_sha256sums(assets_dir: str) -> tuple[str, list[tuple[str, int, str]
         raise ValueError(f"No release deliverable files found in '{assets_dir}'")
 
     sums_path = os.path.join(assets_dir, "SHA256SUMS.txt")
+    write_sha256sums_file(sums_path, entries)
+    return sums_path, entries
+
+
+def write_sha256sums_file(sums_path: str, entries: list[tuple[str, int, str]]) -> str:
+    parent = os.path.dirname(os.path.abspath(sums_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(sums_path, "w", encoding="utf-8", newline="\n") as f:
         for name, _, digest in entries:
             f.write(f"{digest}  {name}\n")
-    return sums_path, entries
+    return sums_path
 
 
 def guess_content_type(filename: str) -> str:
@@ -80,6 +97,10 @@ def guess_content_type(filename: str) -> str:
 UPLOAD_MAX_WORKERS = 6
 DEFAULT_UPLOAD_RETRIES = 4
 _UPLOAD_URL_RE = re.compile(r"/repos/([^/]+/[^/]+)/releases/(\d+)/assets(?:/|$)")
+
+
+def build_upload_base_url(repo: str, release_id: str | int) -> str:
+    return f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets"
 
 
 def _parse_repo_and_release_id(upload_base_url: str) -> tuple[str, str]:
@@ -334,6 +355,42 @@ def build_release_payload(
     return payload
 
 
+def find_existing_release(token: str, repo: str, tag: str, *, include_drafts: bool = True) -> dict | None:
+    """Locate an existing GitHub Release for `tag` (published or draft)."""
+    quoted_tag = urllib.parse.quote(tag, safe="")
+    try:
+        rel = gh(token, "GET", f"https://api.github.com/repos/{repo}/releases/tags/{quoted_tag}")
+        if isinstance(rel, dict) and rel.get("id") is not None:
+            return rel
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    except Exception:
+        pass
+
+    if include_drafts:
+        try:
+            releases = gh(token, "GET", f"https://api.github.com/repos/{repo}/releases?per_page=30")
+            if isinstance(releases, list):
+                for rel in releases:
+                    if isinstance(rel, dict) and str(rel.get("tag_name") or "").strip() == tag:
+                        return rel
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    return None
+
+
+def ensure_release(token: str, repo: str, payload: dict) -> tuple[dict, bool]:
+    """Ensure a GitHub Release exists for `payload['tag_name']`; return (release_obj, created)."""
+    tag = str(payload["tag_name"]).strip()
+    existing = find_existing_release(token, repo, tag, include_drafts=True)
+    if existing is not None:
+        return existing, False
+    created = gh(token, "POST", f"https://api.github.com/repos/{repo}/releases", payload)
+    return created, True
+
+
 def resolve_public_mirror_notes(
     *,
     curated_notes: str,
@@ -368,6 +425,29 @@ def resolve_public_mirror_notes(
     return final_notes
 
 
+def _write_github_outputs(outputs: dict[str, str]) -> None:
+    out_path = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not out_path:
+        return
+    with open(out_path, "a", encoding="utf-8", newline="\n") as f:
+        for key, value in outputs.items():
+            clean = str(value).replace("\r", "").replace("\n", "")
+            f.write(f"{key}={clean}\n")
+
+
+def _encode_b64_utf8(text: str) -> str:
+    if not text:
+        return ""
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _decode_b64_utf8(encoded: str) -> str:
+    raw = (encoded or "").strip()
+    if not raw:
+        return ""
+    return base64.b64decode(raw.encode("ascii")).decode("utf-8")
+
+
 def write_summary(
     *,
     repo: str,
@@ -381,6 +461,7 @@ def write_summary(
     mirror_release_url: str | None = None,
     notes_source: str | None = None,
     public_notes_preview: str | None = None,
+    partial_failure: bool = False,
 ):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     lines = [
@@ -391,6 +472,8 @@ def write_summary(
         f"- **Mode**: `{'DRY RUN (no tag/release created)' if dry_run else ('Draft Release' if draft else 'Published Release')}`",
         f"- **Prerelease**: `{prerelease}`",
     ]
+    if partial_failure:
+        lines.append("- **Status**: `⚠️ Partial release (one or more build targets failed; succeeded assets are already live)`")
     if release_url:
         lines.append(f"- **Release URL**: {release_url}")
     if mirror_release_url:
@@ -419,7 +502,345 @@ def write_summary(
             f.write(text)
 
 
-def main():
+def _load_target_meta(meta_file: str) -> dict[str, dict]:
+    if not os.path.isfile(meta_file):
+        return {}
+    with open(meta_file, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and isinstance(data.get("assets"), dict):
+        return dict(data["assets"])
+    return {}
+
+
+def _save_target_meta(meta_file: str, target_id: str, assets_map: dict[str, dict]) -> None:
+    parent = os.path.dirname(os.path.abspath(meta_file))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{meta_file}.tmp"
+    payload = {
+        "target_id": target_id,
+        "assets": assets_map,
+    }
+    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(payload, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp_path, meta_file)
+
+
+def collect_merged_meta_entries(meta_dir: str) -> list[tuple[str, int, str]]:
+    """Collect and merge per-target asset metadata JSON files into sorted (name, size, sha256) tuples."""
+    merged: dict[str, tuple[int, str]] = {}
+    if not os.path.isdir(meta_dir):
+        return []
+    for root, _, filenames in os.walk(meta_dir):
+        for fname in sorted(filenames):
+            if not (fname.startswith("assets-") and fname.endswith(".json")):
+                continue
+            fpath = os.path.join(root, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+            assets = doc.get("assets") if isinstance(doc, dict) else None
+            if not isinstance(assets, dict):
+                continue
+            for name, info in assets.items():
+                if not isinstance(info, dict):
+                    continue
+                size = int(info.get("size", 0))
+                sha256 = str(info.get("sha256") or "").strip()
+                if name and sha256:
+                    merged[name] = (size, sha256)
+    return [(name, merged[name][0], merged[name][1]) for name in sorted(merged.keys())]
+
+
+def run_open() -> None:
+    """Create (or reuse) private + public mirror GitHub Releases before target builds start."""
+    repo = os.environ["TARGET_REPO"].strip()
+    token = os.environ["TARGET_TOKEN"].strip()
+    tag = os.environ["RELEASE_TAG"].strip()
+    release_name = os.environ.get("RELEASE_NAME", tag).strip() or tag
+    sha = os.environ["RELEASE_SHA"].strip()
+    is_prerelease = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+    is_draft = os.environ.get("IS_DRAFT", "false").strip().lower() == "true"
+    dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    release_notes = decode_release_notes(
+        os.environ.get("RELEASE_NOTES", ""),
+        os.environ.get("RELEASE_NOTES_B64", ""),
+    )
+    notes_source = os.environ.get("RELEASE_NOTES_SOURCE", "").strip() or (
+        "explicit_input" if release_notes.strip() else "auto_fallback"
+    )
+    notes_cfg = decode_notes_config(
+        os.environ.get("NOTES_CONFIG_JSON", ""),
+        os.environ.get("NOTES_CONFIG_B64", ""),
+    )
+    public_release_repo = decode_public_release_repo(
+        os.environ.get("PUBLIC_RELEASE_REPO", ""),
+        os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
+    )
+    has_public_mirror = bool(public_release_repo and public_release_repo.lower() != repo.lower())
+
+    if dry_run:
+        public_notes_preview = ""
+        if has_public_mirror:
+            try:
+                public_notes_preview = resolve_public_mirror_notes(
+                    curated_notes=release_notes,
+                    notes_source=notes_source,
+                    private_release_body="",
+                    private_repo=repo,
+                    notes_cfg=notes_cfg,
+                )
+            except (PublicNotesLeakError, ValueError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
+        _write_github_outputs({
+            "release_id": "",
+            "mirror_release_id": "",
+            "public_notes_preview_b64": _encode_b64_utf8(public_notes_preview),
+        })
+        print("Dry-run: skipped opening GitHub Release (notes sanitization verified).")
+        return
+
+    payload = build_release_payload(
+        tag=tag,
+        sha=sha,
+        name=release_name,
+        draft=is_draft,
+        prerelease=is_prerelease,
+        release_notes=release_notes,
+    )
+    print(f"Ensuring GitHub Release {tag} on {repo} (draft={is_draft}, prerelease={is_prerelease})...")
+    release, created = ensure_release(token, repo, payload)
+    release_id = str(release.get("id") or "").strip()
+    if not release_id:
+        raise RuntimeError(f"GitHub Release response for {tag} missing numeric id")
+    action_label = "Created" if created else "Reusing existing"
+    print(f"{action_label} Release (id={release_id}): {release.get('html_url', '')}")
+
+    mirror_release_id = ""
+    public_notes_preview = ""
+    if has_public_mirror:
+        try:
+            mirror_notes = resolve_public_mirror_notes(
+                curated_notes=release_notes,
+                notes_source=notes_source,
+                private_release_body=str(release.get("body") or ""),
+                private_repo=repo,
+                notes_cfg=notes_cfg,
+            )
+        except (PublicNotesLeakError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        public_notes_preview = mirror_notes
+        mirror_payload = build_release_payload(
+            tag=tag,
+            sha=None,
+            name=release_name,
+            draft=is_draft,
+            prerelease=is_prerelease,
+            release_notes=mirror_notes,
+            allow_auto_generate=False,
+        )
+        print(
+            f"Ensuring Public Mirror Release {tag} on {public_release_repo} "
+            f"(draft={is_draft}, prerelease={is_prerelease})..."
+        )
+        mirror_release, mirror_created = ensure_release(token, public_release_repo, mirror_payload)
+        mirror_release_id = str(mirror_release.get("id") or "").strip()
+        if not mirror_release_id:
+            raise RuntimeError(f"Public Mirror Release response for {tag} missing numeric id")
+        m_label = "Created" if mirror_created else "Reusing existing"
+        print(f"{m_label} Public Mirror Release (id={mirror_release_id}): {mirror_release.get('html_url', '')}")
+
+    # Only emit numeric IDs and sanitized base64 preview to GITHUB_OUTPUT (never leak private TARGET_REPO).
+    _write_github_outputs({
+        "release_id": release_id,
+        "mirror_release_id": mirror_release_id,
+        "public_notes_preview_b64": _encode_b64_utf8(public_notes_preview),
+    })
+
+
+def run_upload() -> None:
+    """Immediately upload any newly produced assets in ASSETS_DIR and persist target SHA-256 metadata."""
+    repo = os.environ["TARGET_REPO"].strip()
+    token = os.environ["TARGET_TOKEN"].strip()
+    dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    assets_dir = os.environ.get("ASSETS_DIR", "release-assets").strip()
+    target_id = os.environ.get("TARGET_ID", "default").strip() or "default"
+    meta_dir = os.environ.get("META_DIR", "release-meta").strip() or "release-meta"
+    stage_label = os.environ.get("UPLOAD_STAGE", "assets").strip() or "assets"
+    release_id = os.environ.get("RELEASE_ID", "").strip()
+    mirror_release_id = os.environ.get("MIRROR_RELEASE_ID", "").strip()
+    public_release_repo = decode_public_release_repo(
+        os.environ.get("PUBLIC_RELEASE_REPO", ""),
+        os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
+    )
+    has_public_mirror = bool(public_release_repo and public_release_repo.lower() != repo.lower())
+
+    if not os.path.isdir(assets_dir):
+        raise ValueError(f"Assets directory does not exist: '{assets_dir}'")
+
+    meta_file = os.path.join(meta_dir, f"assets-{target_id}.json")
+    recorded = _load_target_meta(meta_file)
+
+    new_files: list[tuple[str, str, int, str]] = []
+    for name in sorted(os.listdir(assets_dir)):
+        full = os.path.join(assets_dir, name)
+        if not os.path.isfile(full):
+            continue
+        if name == "SHA256SUMS.txt" or name.endswith(".sha256") or name.startswith("."):
+            continue
+        size = os.path.getsize(full)
+        digest = compute_sha256(full)
+        prev = recorded.get(name)
+        if prev and prev.get("sha256") == digest and int(prev.get("size", -1)) == size:
+            continue
+        new_files.append((name, full, size, digest))
+
+    if not new_files:
+        print(f"No new files to upload for target '{target_id}' stage '{stage_label}'.")
+        _save_target_meta(meta_file, target_id, recorded)
+        return
+
+    if not dry_run:
+        if not release_id:
+            raise ValueError("RELEASE_ID is required for immediate upload when DRY_RUN=false")
+        upload_base = build_upload_base_url(repo, release_id)
+        mirror_upload_base = (
+            build_upload_base_url(public_release_repo, mirror_release_id)
+            if (has_public_mirror and mirror_release_id)
+            else None
+        )
+        upload_tasks: list[dict] = []
+        for fname, fp, fsize, _ in new_files:
+            upload_tasks.append(
+                {
+                    "label": "private",
+                    "repo": repo,
+                    "release_id": release_id,
+                    "upload_base_url": upload_base,
+                    "file_path": fp,
+                    "name": fname,
+                    "size": fsize,
+                }
+            )
+            if mirror_upload_base:
+                upload_tasks.append(
+                    {
+                        "label": "mirror",
+                        "repo": public_release_repo,
+                        "release_id": mirror_release_id,
+                        "upload_base_url": mirror_upload_base,
+                        "file_path": fp,
+                        "name": fname,
+                        "size": fsize,
+                    }
+                )
+        upload_assets_concurrently(token, upload_tasks, max_workers=UPLOAD_MAX_WORKERS)
+        print(
+            f"Immediately uploaded {len(new_files)} {stage_label} file(s) for '{target_id}' "
+            f"(before post-job cache save)."
+        )
+    else:
+        print(f"Dry-run: recorded {len(new_files)} {stage_label} file(s) for '{target_id}' (upload skipped).")
+
+    for fname, _, fsize, digest in new_files:
+        recorded[fname] = {"name": fname, "size": fsize, "sha256": digest}
+    _save_target_meta(meta_file, target_id, recorded)
+
+
+def run_finalize() -> None:
+    """Merge per-target SHA-256 metadata, upload SHA256SUMS.txt, and render release summary."""
+    repo = os.environ["TARGET_REPO"].strip()
+    token = os.environ["TARGET_TOKEN"].strip()
+    tag = os.environ["RELEASE_TAG"].strip()
+    sha = os.environ["RELEASE_SHA"].strip()
+    is_prerelease = os.environ.get("IS_PRERELEASE", "false").strip().lower() == "true"
+    is_draft = os.environ.get("IS_DRAFT", "false").strip().lower() == "true"
+    dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    release_id = os.environ.get("RELEASE_ID", "").strip()
+    mirror_release_id = os.environ.get("MIRROR_RELEASE_ID", "").strip()
+    notes_source = os.environ.get("RELEASE_NOTES_SOURCE", "").strip() or "auto_fallback"
+    public_notes_preview = _decode_b64_utf8(os.environ.get("PUBLIC_NOTES_PREVIEW_B64", "")) or None
+    meta_dir = os.environ.get("META_DIR", "release-meta").strip() or "release-meta"
+    out_dir = os.environ.get("FINALIZE_OUT_DIR", "release-finalize").strip() or "release-finalize"
+    partial_failure = os.environ.get("BUILD_FAILED", "false").strip().lower() == "true"
+    public_release_repo = decode_public_release_repo(
+        os.environ.get("PUBLIC_RELEASE_REPO", ""),
+        os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
+    )
+    has_public_mirror = bool(public_release_repo and public_release_repo.lower() != repo.lower())
+
+    entries = collect_merged_meta_entries(meta_dir)
+    if not entries:
+        if partial_failure:
+            print("Error: no build targets succeeded and no release assets were produced.", file=sys.stderr)
+            sys.exit(1)
+        raise ValueError(f"No release asset metadata found in '{meta_dir}'")
+
+    sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+    write_sha256sums_file(sums_path, entries)
+    print(f"Generated {sums_path} covering {len(entries)} deliverable(s) from per-target metadata.")
+
+    release_url: str | None = None
+    mirror_release_url: str | None = None
+    if not dry_run:
+        if not release_id:
+            raise ValueError("RELEASE_ID is required to finalize release when DRY_RUN=false")
+        sums_size = os.path.getsize(sums_path)
+        upload_tasks: list[dict] = [
+            {
+                "label": "private",
+                "repo": repo,
+                "release_id": release_id,
+                "upload_base_url": build_upload_base_url(repo, release_id),
+                "file_path": sums_path,
+                "name": "SHA256SUMS.txt",
+                "size": sums_size,
+            }
+        ]
+        release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+        if has_public_mirror and mirror_release_id:
+            upload_tasks.append(
+                {
+                    "label": "mirror",
+                    "repo": public_release_repo,
+                    "release_id": mirror_release_id,
+                    "upload_base_url": build_upload_base_url(public_release_repo, mirror_release_id),
+                    "file_path": sums_path,
+                    "name": "SHA256SUMS.txt",
+                    "size": sums_size,
+                }
+            )
+            mirror_release_url = f"https://github.com/{public_release_repo}/releases/tag/{tag}"
+        upload_assets_concurrently(token, upload_tasks, max_workers=UPLOAD_MAX_WORKERS)
+
+    write_summary(
+        repo=repo,
+        tag=tag,
+        sha=sha,
+        dry_run=dry_run,
+        draft=is_draft,
+        prerelease=is_prerelease,
+        release_url=release_url,
+        entries=entries,
+        mirror_release_url=mirror_release_url,
+        notes_source=notes_source,
+        public_notes_preview=public_notes_preview,
+        partial_failure=partial_failure,
+    )
+    if partial_failure:
+        print(
+            f"Release {tag} finalized with {len(entries)} succeeded asset(s), "
+            "but at least one build target failed.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(f"Release {tag} finalized successfully with {len(entries)} asset(s) + SHA256SUMS.txt.")
+
+
+def run_full() -> None:
+    """Legacy single-shot publish: create releases, compute SHA256SUMS.txt, and upload all assets."""
     repo = os.environ["TARGET_REPO"].strip()
     token = os.environ["TARGET_TOKEN"].strip()
     tag = os.environ["RELEASE_TAG"].strip()
@@ -585,5 +1006,24 @@ def main():
     print(f"Release {tag} published successfully with {len(upload_files)} asset(s).")
 
 
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description="Publish GitHub Release assets (progressive or single-shot).")
+    parser.add_argument(
+        "--mode",
+        choices=("full", "open", "upload", "finalize"),
+        default="full",
+        help="Execution phase: open release early, upload target assets immediately, finalize SHA256SUMS, or full.",
+    )
+    args = parser.parse_args(argv if argv is not None else [])
+    if args.mode == "open":
+        run_open()
+    elif args.mode == "upload":
+        run_upload()
+    elif args.mode == "finalize":
+        run_finalize()
+    else:
+        run_full()
+
+
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

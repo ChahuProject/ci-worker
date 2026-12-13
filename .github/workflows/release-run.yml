@@ -63,7 +63,7 @@ env:
 
 jobs:
   resolve:
-    name: Resolve Release Plan
+    name: Resolve Release Plan & Open Release
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -93,11 +93,34 @@ jobs:
       linux_matrix: ${{ steps.meta.outputs.linux_matrix }}
       windows_matrix: ${{ steps.meta.outputs.windows_matrix }}
       run_url: ${{ steps.meta.outputs.run_url }}
+      release_id: ${{ steps.open_release.outputs.release_id }}
+      mirror_release_id: ${{ steps.open_release.outputs.mirror_release_id }}
+      public_notes_preview_b64: ${{ steps.open_release.outputs.public_notes_preview_b64 }}
     steps:
       - name: Checkout worker scripts
         uses: actions/checkout@v7
         with:
           sparse-checkout: scripts
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint GitHub App installation token (isolated 5,000+/h quota)
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
       - name: Resolve release manifest & version
         id: meta
         env:
@@ -113,6 +136,22 @@ jobs:
           IN_TARGETS: ${{ inputs.targets || github.event.client_payload.targets || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_release.py
+      - name: Open GitHub Release (private & mirror)
+        id: open_release
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ steps.meta.outputs.public_release_repo_b64 }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_NAME: ${{ steps.meta.outputs.release_name }}
+          RELEASE_SHA: ${{ steps.meta.outputs.sha }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          IS_DRAFT: ${{ steps.meta.outputs.draft }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          RELEASE_NOTES_B64: ${{ steps.meta.outputs.release_notes_b64 }}
+          RELEASE_NOTES_SOURCE: ${{ steps.meta.outputs.release_notes_source }}
+          NOTES_CONFIG_B64: ${{ steps.meta.outputs.notes_config_b64 }}
+        run: python3 scripts/publish_release.py --mode open
 
   build-linux:
     name: ${{ matrix.target.name || 'build-linux' }}
@@ -275,6 +314,19 @@ jobs:
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
         run: python3 ../worker/scripts/run_release_target.py "${{ matrix.target.id }}"
+      - name: Upload primary release assets immediately (before delta & post-cache)
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          TARGET_ID: ${{ matrix.target.id }}
+          UPLOAD_STAGE: primary
+          ASSETS_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
+          META_DIR: ${{ github.workspace }}/release-meta
+        run: python3 worker/scripts/publish_release.py --mode upload
       - name: Generate delta manifest & patches
         if: matrix.target.delta_enabled == true
         working-directory: target
@@ -289,10 +341,32 @@ jobs:
           RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
         run: python3 ../worker/scripts/delta_release.py "${{ matrix.target.id }}"
+      - name: Upload delta release assets immediately (before post-cache)
+        if: matrix.target.delta_enabled == true
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          TARGET_ID: ${{ matrix.target.id }}
+          UPLOAD_STAGE: delta
+          ASSETS_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
+          META_DIR: ${{ github.workspace }}/release-meta
+        run: python3 worker/scripts/publish_release.py --mode upload
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         run: sccache --show-stats || true
-      - name: Upload built release assets
+      - name: Upload target checksum metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-meta-${{ matrix.target.id }}
+          path: release-meta/assets-${{ matrix.target.id }}.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload built release assets (dry-run only)
+        if: needs.resolve.outputs.dry_run == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: release-assets-${{ matrix.target.id }}
@@ -465,6 +539,20 @@ jobs:
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
         run: python ..\worker\scripts\run_release_target.py "${{ matrix.target.id }}"
+      - name: Upload primary release assets immediately (before delta & post-cache)
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          TARGET_ID: ${{ matrix.target.id }}
+          UPLOAD_STAGE: primary
+          ASSETS_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
+          META_DIR: ${{ github.workspace }}\release-meta
+        run: python worker\scripts\publish_release.py --mode upload
       - name: Generate delta manifest & patches
         if: matrix.target.delta_enabled == true
         working-directory: target
@@ -480,12 +568,35 @@ jobs:
           RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
         run: python ..\worker\scripts\delta_release.py "${{ matrix.target.id }}"
+      - name: Upload delta release assets immediately (before post-cache)
+        if: matrix.target.delta_enabled == true
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          TARGET_ID: ${{ matrix.target.id }}
+          UPLOAD_STAGE: delta
+          ASSETS_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
+          META_DIR: ${{ github.workspace }}\release-meta
+        run: python worker\scripts\publish_release.py --mode upload
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         shell: pwsh
         run: |
           if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
-      - name: Upload built release assets
+      - name: Upload target checksum metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-meta-${{ matrix.target.id }}
+          path: release-meta/assets-${{ matrix.target.id }}.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload built release assets (dry-run only)
+        if: needs.resolve.outputs.dry_run == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: release-assets-${{ matrix.target.id }}
@@ -494,11 +605,11 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Publish GitHub Release
+    name: Finalize GitHub Release (SHA256SUMS)
     needs: [resolve, build-linux, build-windows]
-    if: always() && needs.resolve.result == 'success' && (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+    if: always() && needs.resolve.result == 'success' && needs.build-linux.result != 'cancelled' && needs.build-windows.result != 'cancelled'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - name: Check GitHub App credentials
         id: app_check
@@ -524,13 +635,14 @@ jobs:
         uses: actions/checkout@v7
         with:
           sparse-checkout: scripts
-      - name: Download all built release assets
+      - name: Download per-target checksum metadata
         uses: actions/download-artifact@v8
+        continue-on-error: true
         with:
-          pattern: release-assets-*
-          path: release-assets
+          pattern: release-meta-*
+          path: release-meta
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt & publish release
+      - name: Merge SHA256SUMS.txt & finalize release
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
@@ -542,9 +654,13 @@ jobs:
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
           IS_DRAFT: ${{ needs.resolve.outputs.draft }}
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
           RELEASE_NOTES_B64: ${{ needs.resolve.outputs.release_notes_b64 }}
           RELEASE_NOTES_SOURCE: ${{ needs.resolve.outputs.release_notes_source }}
           NOTES_CONFIG_B64: ${{ needs.resolve.outputs.notes_config_b64 }}
+          PUBLIC_NOTES_PREVIEW_B64: ${{ needs.resolve.outputs.public_notes_preview_b64 }}
           RUN_URL: ${{ needs.resolve.outputs.run_url }}
-          ASSETS_DIR: release-assets
-        run: python3 scripts/publish_release.py
+          META_DIR: release-meta
+          BUILD_FAILED: ${{ (needs.build-linux.result == 'failure' || needs.build-windows.result == 'failure') && 'true' || 'false' }}
+        run: python3 scripts/publish_release.py --mode finalize

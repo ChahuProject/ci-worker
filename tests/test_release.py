@@ -1219,8 +1219,28 @@ class TestWorkflowYamlValidity(unittest.TestCase):
         self.assertNotIn("steps.meta.outputs.public_release_repo ", release_wf)
         self.assertEqual(
             release_wf.count("PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}"),
-            3,
+            7,
         )
+        # Progressive non-blocking release contract: open in resolve, upload primary before delta, upload delta before post-cache, finalize lightweight metadata
+        self.assertIn("publish_release.py --mode open", release_wf)
+        self.assertIn("publish_release.py --mode upload", release_wf)
+        self.assertIn("publish_release.py --mode finalize", release_wf)
+        self.assertIn("release_id: ${{ steps.open_release.outputs.release_id }}", release_wf)
+        self.assertIn("mirror_release_id: ${{ steps.open_release.outputs.mirror_release_id }}", release_wf)
+        for section_name in ("build-linux:", "build-windows:"):
+            sec = release_wf.split(section_name, 1)[1].split("\n  publish:", 1)[0]
+            self.assertLess(
+                sec.index("name: Build & package release target"),
+                sec.index("name: Upload primary release assets immediately (before delta & post-cache)"),
+            )
+            self.assertLess(
+                sec.index("name: Upload primary release assets immediately (before delta & post-cache)"),
+                sec.index("name: Generate delta manifest & patches"),
+            )
+            self.assertLess(
+                sec.index("name: Generate delta manifest & patches"),
+                sec.index("name: Upload delta release assets immediately (before post-cache)"),
+            )
         self.assertIn('CARGO_TERM_QUIET: "true"', release_wf)
         self.assertNotIn('CARGO_TERM_QUIET: "false"', release_wf)
         self.assertEqual(
@@ -1433,6 +1453,154 @@ class TestDeltaReleaseEd25519Signing(unittest.TestCase):
                 written = f.read()
             self.assertIn(f"UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX={expected_pub}", written)
 
+
+
+class TestProgressiveReleaseModes(unittest.TestCase):
+    def test_open_upload_two_stages_and_finalize(self):
+        import base64
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "gh_output.txt"
+            assets_dir = Path(tmp) / "release-out"
+            assets_dir.mkdir()
+            meta_dir = Path(tmp) / "release-meta"
+            finalize_dir = Path(tmp) / "release-finalize"
+            summary_file = Path(tmp) / "summary.md"
+
+            pub_b64 = base64.b64encode(b"Org/pub-releases").decode("ascii")
+            notes_b64 = base64.b64encode(b"### Highlights\n\n- Fast release").decode("ascii")
+
+            # 1. open mode
+            created_calls = []
+
+            def fake_gh(token, method, url, body=None):
+                created_calls.append((method, url, body))
+                if method == "GET":
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if "Org/priv/releases" in url:
+                    return {
+                        "id": 1001,
+                        "html_url": "https://github.com/Org/priv/releases/tag/v1.2.3",
+                        "upload_url": "https://uploads.github.com/repos/Org/priv/releases/1001/assets{?name,label}",
+                        "body": "### Highlights\n\n- Fast release",
+                    }
+                if "Org/pub-releases/releases" in url:
+                    return {
+                        "id": 2002,
+                        "html_url": "https://github.com/Org/pub-releases/releases/tag/v1.2.3",
+                        "upload_url": "https://uploads.github.com/repos/Org/pub-releases/releases/2002/assets{?name,label}",
+                    }
+                raise AssertionError(f"unexpected gh call: {method} {url}")
+
+            env_open = {
+                "TARGET_REPO": "Org/priv",
+                "TARGET_TOKEN": "tok",
+                "PUBLIC_RELEASE_REPO_B64": pub_b64,
+                "RELEASE_TAG": "v1.2.3",
+                "RELEASE_NAME": "v1.2.3",
+                "RELEASE_SHA": "abcdef1234567890",
+                "IS_PRERELEASE": "false",
+                "IS_DRAFT": "false",
+                "DRY_RUN": "false",
+                "RELEASE_NOTES_B64": notes_b64,
+                "RELEASE_NOTES_SOURCE": "curated_file",
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            with mock.patch.dict(os.environ, env_open, clear=False), mock.patch.object(
+                publish_release, "gh", side_effect=fake_gh
+            ):
+                publish_release.main(["--mode", "open"])
+
+            out_lines = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(out_lines["release_id"], "1001")
+            self.assertEqual(out_lines["mirror_release_id"], "2002")
+            self.assertNotIn("Org/priv", gh_out.read_text(encoding="utf-8"))
+
+            # 2. upload stage 1 (primary)
+            (assets_dir / "app-linux.tar.gz").write_bytes(b"primary-linux-binary")
+            uploaded = []
+
+            def fake_upload(token, tasks, max_workers=6, uploader=None):
+                for t in tasks:
+                    uploaded.append((t["label"], t["repo"], str(t["release_id"]), t["name"]))
+                return []
+
+            env_up1 = {
+                "TARGET_REPO": "Org/priv",
+                "TARGET_TOKEN": "tok",
+                "PUBLIC_RELEASE_REPO_B64": pub_b64,
+                "RELEASE_ID": "1001",
+                "MIRROR_RELEASE_ID": "2002",
+                "DRY_RUN": "false",
+                "TARGET_ID": "linux-x64",
+                "UPLOAD_STAGE": "primary",
+                "ASSETS_DIR": str(assets_dir),
+                "META_DIR": str(meta_dir),
+            }
+            with mock.patch.dict(os.environ, env_up1, clear=False), mock.patch.object(
+                publish_release, "upload_assets_concurrently", side_effect=fake_upload
+            ):
+                publish_release.main(["--mode", "upload"])
+
+            self.assertEqual(len(uploaded), 2)
+            self.assertEqual({u[3] for u in uploaded}, {"app-linux.tar.gz"})
+
+            # 3. upload stage 2 (delta) — must NOT re-upload primary asset
+            (assets_dir / "update-manifest-linux-x64.json").write_text('{"version":"1.2.3"}', encoding="utf-8")
+            uploaded.clear()
+            env_up2 = dict(env_up1, UPLOAD_STAGE="delta")
+            with mock.patch.dict(os.environ, env_up2, clear=False), mock.patch.object(
+                publish_release, "upload_assets_concurrently", side_effect=fake_upload
+            ):
+                publish_release.main(["--mode", "upload"])
+
+            self.assertEqual(len(uploaded), 2)
+            self.assertEqual({u[3] for u in uploaded}, {"update-manifest-linux-x64.json"})
+
+            # 4. finalize — merges metadata & uploads SHA256SUMS.txt only
+            uploaded.clear()
+            env_fin = {
+                "TARGET_REPO": "Org/priv",
+                "TARGET_TOKEN": "tok",
+                "PUBLIC_RELEASE_REPO_B64": pub_b64,
+                "RELEASE_TAG": "v1.2.3",
+                "RELEASE_SHA": "abcdef1234567890",
+                "IS_PRERELEASE": "false",
+                "IS_DRAFT": "false",
+                "DRY_RUN": "false",
+                "RELEASE_ID": "1001",
+                "MIRROR_RELEASE_ID": "2002",
+                "RELEASE_NOTES_SOURCE": "curated_file",
+                "PUBLIC_NOTES_PREVIEW_B64": out_lines["public_notes_preview_b64"],
+                "META_DIR": str(meta_dir),
+                "FINALIZE_OUT_DIR": str(finalize_dir),
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+                "BUILD_FAILED": "false",
+            }
+            with mock.patch.dict(os.environ, env_fin, clear=False), mock.patch.object(
+                publish_release, "upload_assets_concurrently", side_effect=fake_upload
+            ):
+                publish_release.main(["--mode", "finalize"])
+
+            self.assertEqual(len(uploaded), 2)
+            self.assertEqual({u[3] for u in uploaded}, {"SHA256SUMS.txt"})
+            sums_txt = (finalize_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertIn("app-linux.tar.gz", sums_txt)
+            self.assertIn("update-manifest-linux-x64.json", sums_txt)
+
+            # 5. partial failure still uploads SHA256SUMS.txt then exits non-zero
+            uploaded.clear()
+            env_partial = dict(env_fin, BUILD_FAILED="true")
+            with mock.patch.dict(os.environ, env_partial, clear=False), mock.patch.object(
+                publish_release, "upload_assets_concurrently", side_effect=fake_upload
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    publish_release.main(["--mode", "finalize"])
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual({u[3] for u in uploaded}, {"SHA256SUMS.txt"})
 
 if __name__ == "__main__":
     unittest.main()
