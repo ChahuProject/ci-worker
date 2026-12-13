@@ -564,8 +564,9 @@ def main():
         f"public_mode={notes_cfg['public_mode']} bytes={len(resolved_notes.encode('utf-8'))}"
     )
 
+    is_app_token = token.startswith("ghs_")
     if not plan["dry_run"]:
-        if push_perm is False:
+        if push_perm is False and not is_app_token:
             print(
                 f"Error: TARGET_TOKEN lacks write (Contents: Read and write) permission on {repo}. "
                 "Update TARGET_TOKEN in this worker repository's Actions Secrets before publishing a release "
@@ -593,7 +594,7 @@ def main():
             pub_info = gh(token, "GET", f"https://api.github.com/repos/{pub_repo}")
             pub_perms = pub_info.get("permissions")
             pub_push = pub_perms.get("push") if isinstance(pub_perms, dict) else None
-            if pub_push is False:
+            if pub_push is False and not is_app_token:
                 print(
                     f"Error: TARGET_TOKEN lacks write (Contents: Read and write) permission on "
                     f"public_release_repo '{pub_repo}'.",
