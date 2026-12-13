@@ -345,5 +345,212 @@ class TestApiQuotaOptimizations(unittest.TestCase):
         self.assertEqual(uploaded_payloads[0]["release_node_id"], "RE_kwDO_test_node")
 
 
+
+
+class TestClientAppTokenIsolation(unittest.TestCase):
+    """Verify cross-process disk-cached GitHub App tokens and per-org client routing."""
+
+    FAKE_PEM = "-----BEGIN RSA PRIVATE KEY-----\nfakekeybody\n-----END RSA PRIVATE KEY-----"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"PENGJ_DEVBOX_CACHE_DIR": self._tmp.name},
+            clear=False,
+        )
+        self._env_patch.start()
+        client._CLIENT_TOKEN_PROVIDER = None
+        client._GRAPHQL_RATE_LIMIT["remaining"] = None
+        client._GRAPHQL_RATE_LIMIT["reset"] = None
+        client._REST_RATE_LIMIT["remaining"] = None
+        client._REST_RATE_LIMIT["reset"] = None
+
+    def tearDown(self) -> None:
+        client._CLIENT_TOKEN_PROVIDER = None
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_token_provider_disk_cache_reuses_across_instances_and_reuses_install_id(self) -> None:
+        cache_file = os.path.join(self._tmp.name, "gh-app-tokens.json")
+        calls: list[tuple[str, int | None]] = []
+
+        def fake_mint(app_id, pem, repo, *, api_base="https://api.github.com", installation_id=None):
+            calls.append((repo, installation_id))
+            owner = repo.split("/", 1)[0].lower()
+            inst = 1001 if owner == "orga" else 2002
+            return f"ghs_{owner}_{len(calls)}", inst
+
+        with mock.patch.object(gh_app_token, "mint_installation_token_with_meta", side_effect=fake_mint):
+            tp1 = gh_app_token.TokenProvider(
+                static_token="ghp_pat",
+                app_id="6123985",
+                private_key_pem=self.FAKE_PEM,
+                cache_path=cache_file,
+                refresh_interval_sec=2700,
+            )
+            tok_a1 = tp1.get_token_for_repo("OrgA/ci-worker")
+            tok_b1 = tp1.get_token_for_repo("OrgB/ci-worker")
+            self.assertEqual(tok_a1, "ghs_orga_1")
+            self.assertEqual(tok_b1, "ghs_orgb_2")
+            self.assertEqual(len(calls), 2)
+
+            # Second fresh process instance should hit 0600 disk cache with 0 network calls.
+            tp2 = gh_app_token.TokenProvider(
+                static_token="ghp_pat",
+                app_id="6123985",
+                private_key_pem=self.FAKE_PEM,
+                cache_path=cache_file,
+                refresh_interval_sec=2700,
+            )
+            self.assertEqual(tp2.get_token_for_repo("OrgA/ci-worker"), "ghs_orga_1")
+            self.assertEqual(tp2.get_token_for_repo("OrgB/ci-worker"), "ghs_orgb_2")
+            self.assertEqual(len(calls), 2)
+
+            # Force refresh should reuse cached installation_id (1001) without rediscovery.
+            tok_a2 = tp2.get_token_for_repo("OrgA/ci-worker", force_refresh=True)
+            self.assertEqual(tok_a2, "ghs_orga_3")
+            self.assertEqual(calls[-1], ("OrgA/ci-worker", 1001))
+
+        if os.name != "nt":
+            mode = os.stat(cache_file).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+    def test_client_credential_loading_supports_pem_file_base64_and_kill_switch(self) -> None:
+        pem_file = os.path.join(self._tmp.name, "app.pem")
+        Path(pem_file).write_text(self.FAKE_PEM, encoding="utf-8")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PENGJ_GH_APP_ID": "6123985",
+                "PENGJ_GH_APP_PRIVATE_KEY_FILE": pem_file,
+                "PENGJ_GH_APP_PRIVATE_KEY": "",
+                "DEVBOX_GH_APP_PRIVATE_KEY": "",
+                "TARGET_APP_PRIVATE_KEY": "",
+            },
+            clear=False,
+        ):
+            aid, pem = client._load_client_app_credentials()
+            self.assertEqual(aid, "6123985")
+            self.assertIn("BEGIN RSA PRIVATE KEY", pem)
+
+        import base64
+        b64_pem = base64.b64encode(self.FAKE_PEM.encode("utf-8")).decode("ascii")
+        with mock.patch.dict(
+            os.environ,
+            {"PENGJ_GH_APP_ID": "6123985", "PENGJ_GH_APP_PRIVATE_KEY": b64_pem},
+            clear=False,
+        ):
+            aid, pem = client._load_client_app_credentials()
+            self.assertEqual(aid, "6123985")
+            self.assertIn("BEGIN RSA PRIVATE KEY", pem)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PENGJ_GH_APP_ID": "6123985",
+                "PENGJ_GH_APP_PRIVATE_KEY": self.FAKE_PEM,
+                "PENGJ_DEVBOX_DISABLE_APP_TOKEN": "1",
+            },
+            clear=False,
+        ):
+            self.assertEqual(client._load_client_app_credentials(), ("", ""))
+
+    def test_federated_pool_and_relay_isolate_per_org_app_tokens(self) -> None:
+        client._save_cached_release_nodes("OrgA/ci-worker", [{"node_id": "RE_A", "id": 1}])
+        client._save_cached_release_nodes("OrgB/ci-worker", [{"node_id": "RE_B", "id": 2}])
+
+        def fake_mint(app_id, pem, repo, *, api_base="https://api.github.com", installation_id=None):
+            owner = repo.split("/", 1)[0].lower()
+            return f"ghs_{owner}", 101 if owner == "orga" else 202
+
+        seen_gql_tokens: list[tuple[str, list[str]]] = []
+        seen_dl_tokens: list[tuple[str, str]] = []
+
+        def fake_gh(method, url, token, *, body=None, content_type="application/json"):
+            payload = json.loads(body.decode("utf-8"))
+            ids = payload.get("variables", {}).get("ids") or []
+            seen_gql_tokens.append((token, ids))
+            nodes = []
+            for nid in ids:
+                if nid == "RE_A":
+                    nodes.append(
+                        {
+                            "id": "RE_A",
+                            "databaseId": 1,
+                            "isDraft": True,
+                            "tagName": "ci-live-sessions",
+                            "releaseAssets": {"nodes": [{"id": "RA_A", "name": "session-10.json", "url": "https://api.github.com/a/10", "updatedAt": "2026-12-13T01:00:00Z"}]},
+                        }
+                    )
+                elif nid == "RE_B":
+                    nodes.append(
+                        {
+                            "id": "RE_B",
+                            "databaseId": 2,
+                            "isDraft": True,
+                            "tagName": "ci-live-sessions",
+                            "releaseAssets": {"nodes": [{"id": "RA_B", "name": "session-20.json", "url": "https://api.github.com/b/20", "updatedAt": "2026-12-13T01:00:00Z"}]},
+                        }
+                    )
+            return {"data": {"rateLimit": {"remaining": 4999, "resetAt": "2099-01-01T00:00:00Z"}, "nodes": nodes}}
+
+        def fake_dl(url, token):
+            seen_dl_tokens.append((url, token))
+            rid = "10" if url.endswith("/10") else "20"
+            return {"run_id": rid, "created_at": int(rid), "capabilities": {"os": "linux"}}
+
+        with (
+            mock.patch.object(gh_app_token, "mint_installation_token_with_meta", side_effect=fake_mint),
+            mock.patch.dict(
+                os.environ,
+                {"PENGJ_GH_APP_ID": "6123985", "PENGJ_GH_APP_PRIVATE_KEY": self.FAKE_PEM},
+                clear=False,
+            ),
+            mock.patch.object(client, "_gh_json", side_effect=fake_gh),
+            mock.patch.object(client, "_download_asset_json", side_effect=fake_dl),
+        ):
+            client._init_client_token_provider("ghp_should_not_be_used")
+            sessions = client.list_federated_pool_sessions(["OrgA/ci-worker", "OrgB/ci-worker"], "ghp_should_not_be_used")
+
+        self.assertEqual(len(sessions), 2)
+        # Must NOT batch OrgA and OrgB into a single GraphQL request when per-org App tokens are active.
+        self.assertEqual(seen_gql_tokens, [("ghs_orga", ["RE_A"]), ("ghs_orgb", ["RE_B"])])
+        self.assertEqual(
+            seen_dl_tokens,
+            [("https://api.github.com/a/10", "ghs_orga"), ("https://api.github.com/b/20", "ghs_orgb")],
+        )
+
+    def test_query_worker_loads_and_dispatch_use_per_org_app_tokens(self) -> None:
+        def fake_mint(app_id, pem, repo, *, api_base="https://api.github.com", installation_id=None):
+            owner = repo.split("/", 1)[0].lower()
+            return f"ghs_{owner}", 101 if owner == "orga" else 202
+
+        captured: list[tuple[str, str, str]] = []
+
+        def fake_gh(method, url, token, *, body=None, content_type="application/json"):
+            captured.append((method, url, token))
+            return {"workflow_runs": []}
+
+        with (
+            mock.patch.object(gh_app_token, "mint_installation_token_with_meta", side_effect=fake_mint),
+            mock.patch.dict(
+                os.environ,
+                {"PENGJ_GH_APP_ID": "6123985", "PENGJ_GH_APP_PRIVATE_KEY": self.FAKE_PEM},
+                clear=False,
+            ),
+            mock.patch.object(client, "_gh_json", side_effect=fake_gh),
+        ):
+            client._init_client_token_provider("ghp_pat")
+            client.query_worker_loads(["OrgA/ci-worker", "OrgB/ci-worker"], "ghp_pat")
+            client.dispatch_live_desktop("OrgB/ci-worker", "ghp_pat", os_mode="linux")
+
+        self.assertEqual(captured[0][2], "ghs_orga")
+        self.assertEqual(captured[1][2], "ghs_orgb")
+        self.assertEqual(captured[2][0], "POST")
+        self.assertEqual(captured[2][2], "ghs_orgb")
+
+
 if __name__ == "__main__":
     unittest.main()

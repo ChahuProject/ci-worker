@@ -58,6 +58,9 @@ class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
         return urllib.request.Request(newurl, headers={"User-Agent": UA})
 
 
+_CLIENT_TOKEN_PROVIDER: object | None = None
+
+
 def load_gh_token() -> str:
     tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     if tok.strip():
@@ -66,6 +69,143 @@ def load_gh_token() -> str:
     if os.path.exists(path):
         return open(path, encoding="utf-8").read().strip()
     raise RuntimeError("No GitHub token found in GH_TOKEN, GITHUB_TOKEN, or ~/.config/gh_token")
+
+
+def _load_gh_token_optional() -> str:
+    try:
+        return load_gh_token()
+    except RuntimeError:
+        return ""
+
+
+def _decode_private_key_value(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if "BEGIN " in val and "PRIVATE KEY" in val:
+        return val.replace("\\n", "\n")
+    expanded = os.path.expanduser(val)
+    if os.path.isfile(expanded):
+        try:
+            content = open(expanded, encoding="utf-8").read().strip()
+            if "BEGIN " in content and "PRIVATE KEY" in content:
+                return content
+        except OSError:
+            pass
+    try:
+        decoded = base64.b64decode(val).decode("utf-8", errors="strict").strip()
+        if "BEGIN " in decoded and "PRIVATE KEY" in decoded:
+            return decoded
+    except Exception:
+        pass
+    return ""
+
+
+def _load_client_app_credentials() -> tuple[str, str]:
+    """Load optional client-side GitHub App credentials (App ID + PEM private key)."""
+    if os.environ.get("PENGJ_DEVBOX_DISABLE_APP_TOKEN", "").strip().lower() in ("1", "true", "yes"):
+        return "", ""
+
+    app_id = ""
+    for env_key in ("PENGJ_GH_APP_ID", "DEVBOX_GH_APP_ID", "TARGET_APP_ID"):
+        v = os.environ.get(env_key, "").strip()
+        if v:
+            app_id = v
+            break
+    if not app_id:
+        id_path = os.path.expanduser("~/.config/gh_app_id")
+        if os.path.isfile(id_path):
+            try:
+                app_id = open(id_path, encoding="utf-8").read().strip()
+            except OSError:
+                app_id = ""
+
+    pem = ""
+    for env_key in ("PENGJ_GH_APP_PRIVATE_KEY", "DEVBOX_GH_APP_PRIVATE_KEY", "TARGET_APP_PRIVATE_KEY"):
+        v = os.environ.get(env_key, "").strip()
+        if v:
+            pem = _decode_private_key_value(v)
+            if pem:
+                break
+    if not pem:
+        key_candidates = [
+            os.environ.get("PENGJ_GH_APP_PRIVATE_KEY_FILE", "").strip(),
+            os.environ.get("DEVBOX_GH_APP_PRIVATE_KEY_FILE", "").strip(),
+            "~/.config/gh_app_private_key.pem",
+        ]
+        for candidate in key_candidates:
+            if not candidate:
+                continue
+            p = os.path.expanduser(candidate)
+            if os.path.isfile(p):
+                try:
+                    pem = _decode_private_key_value(open(p, encoding="utf-8").read())
+                    if pem:
+                        break
+                except OSError:
+                    pass
+
+    if app_id and pem:
+        return app_id, pem
+    return "", ""
+
+
+def _init_client_token_provider(static_token: str = "") -> object | None:
+    """Initialize module-level cross-org GitHub App TokenProvider with 0600 disk caching."""
+    global _CLIENT_TOKEN_PROVIDER
+    app_id, pem = _load_client_app_credentials()
+    if not (app_id and pem):
+        _CLIENT_TOKEN_PROVIDER = None
+        return None
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from gh_app_token import TokenProvider
+
+    cache_path = os.path.join(_handshake_cache_dir(), "gh-app-tokens.json")
+    _CLIENT_TOKEN_PROVIDER = TokenProvider(
+        static_token=static_token,
+        app_id=app_id,
+        private_key_pem=pem,
+        cache_path=cache_path,
+    )
+    return _CLIENT_TOKEN_PROVIDER
+
+
+def _client_uses_app_tokens() -> bool:
+    return bool(_CLIENT_TOKEN_PROVIDER is not None and getattr(_CLIENT_TOKEN_PROVIDER, "has_app_credentials", False))
+
+
+def _token_for_repo(repo: str, fallback_token: str = "", *, force_refresh: bool = False) -> str:
+    """Resolve an isolated per-org GitHub App installation token when configured, else fallback_token."""
+    if _client_uses_app_tokens() and repo and "/" in repo:
+        try:
+            tok = _CLIENT_TOKEN_PROVIDER.get_token_for_repo(repo, force_refresh=force_refresh)  # type: ignore[union-attr]
+            if tok:
+                return tok
+        except Exception as exc:
+            if fallback_token:
+                print(
+                    f"Warn: GitHub App token unavailable for {repo} ({exc}); falling back to PAT.",
+                    file=sys.stderr,
+                )
+                return fallback_token
+            raise
+    return fallback_token
+
+
+def _classify_token_kind(token: str) -> str:
+    if not token:
+        return "none"
+    if token.startswith("ghs_"):
+        return "github_app_installation"
+    if token.startswith("ghp_") or token.startswith("github_pat_"):
+        return "personal_access_token"
+    if token.startswith("gho_"):
+        return "oauth"
+    if token.startswith("ghu_"):
+        return "github_app_user"
+    return "unknown"
 
 
 def _strip_yaml_scalar(val: str) -> str:
@@ -467,6 +607,7 @@ def _fetch_session_releases(repo: str, token: str, *, asset_name: str | None = N
     - Uncached releases(first: 3) * releaseAssets(last: 30) = 93 nodes -> 1 point.
     - Asset-filtered releases(first: 10) * releaseAssets(first: 1, name: ...) = 20 nodes -> 1 point.
     """
+    token = _token_for_repo(repo, token)
     if "/" in repo and not _is_graphql_rate_limited():
         owner, name = repo.split("/", 1)
         cached_nodes = _load_cached_release_nodes(repo)
@@ -604,6 +745,7 @@ def _fetch_relay_assets_graphql(
     release_node_id: str | None = None,
 ) -> list[dict] | None:
     """Poll draft release assets via 1-point GraphQL (0 REST cost). Returns None on fallback."""
+    token = _token_for_repo(repo, token)
     if "/" not in repo or _is_graphql_rate_limited():
         return None
     node_id = (release_node_id or "").strip()
@@ -721,6 +863,7 @@ def _iter_session_draft_releases(releases: list[dict] | None) -> list[dict]:
 
 
 def _extract_sessions_from_releases(repo: str, releases: list[dict], token: str) -> list[dict]:
+    token = _token_for_repo(repo, token)
     matched_rels = _iter_session_draft_releases(releases)
     if not matched_rels:
         return []
@@ -771,8 +914,10 @@ def list_federated_pool_sessions(registry_repos: list[str], token: str) -> list[
     unique_repos = list(dict.fromkeys([r.strip() for r in registry_repos if r and r.strip()]))
     by_key: dict[tuple[str, str], dict] = {}
 
-    # Fast 1-point batch path across all federated registry repos.
-    if len(unique_repos) > 1 and not _is_graphql_rate_limited():
+    # Fast 1-point batch path across all federated registry repos (when sharing a single PAT token).
+    # When per-org GitHub App installation tokens are active, each org has its own isolated 5,000/h bucket
+    # and cannot read other orgs' private repos in a single GraphQL call, so we query each org separately.
+    if len(unique_repos) > 1 and not _client_uses_app_tokens() and not _is_graphql_rate_limited():
         id_to_repo: dict[str, str] = {}
         ordered_ids: list[str] = []
         all_cached = True
@@ -937,10 +1082,11 @@ def query_worker_loads(worker_repos: list[str], token: str) -> list[dict]:
     loads: list[dict] = []
     for w_repo in list(dict.fromkeys([w.strip() for w in worker_repos if w and w.strip()])):
         try:
+            w_token = _token_for_repo(w_repo, token)
             data = _gh_json(
                 "GET",
                 f"https://api.github.com/repos/{w_repo}/actions/workflows/live-desktop.yml/runs?per_page=30",
-                token,
+                w_token,
             ) or {}
             runs = [r for r in (data.get("workflow_runs") or []) if isinstance(r, dict)]
             ip_count = sum(1 for r in runs if str(r.get("status") or "").strip().lower() == "in_progress")
@@ -1034,11 +1180,12 @@ def dispatch_live_desktop(
     if max_duration_minutes is not None:
         inputs["max_duration_minutes"] = str(max_duration_minutes)
 
+    w_token = _token_for_repo(worker_repo, token)
     body = json.dumps({"ref": "main", "inputs": inputs}, ensure_ascii=False).encode("utf-8")
     _gh_json(
         "POST",
         f"https://api.github.com/repos/{worker_repo}/actions/workflows/live-desktop.yml/dispatches",
-        token,
+        w_token,
         body=body,
         content_type="application/json",
     )
@@ -1053,6 +1200,7 @@ def check_dispatched_run_status(
     skew_sec: float = 10.0,
 ) -> dict | None:
     """Inspect the latest workflow_dispatch live-desktop.yml run using ETag conditional GET (304 = 0 REST cost)."""
+    token = _token_for_repo(worker_repo, token)
     url = f"https://api.github.com/repos/{worker_repo}/actions/workflows/live-desktop.yml/runs?event=workflow_dispatch&per_page=5"
     cached = _REST_ETAG_CACHE.get(url)
     etag_in = cached[0] if cached else None
@@ -1366,6 +1514,7 @@ def auto_dispatch_and_acquire(
 
 
 def fetch_handshake(repo: str, run_id: str, token: str) -> dict | None:
+    token = _token_for_repo(repo, token)
     target_name = f"session-{run_id}.json"
     releases = _fetch_session_releases(repo, token, asset_name=target_name)
     best: dict | None = None
@@ -1395,6 +1544,7 @@ def fetch_handshake_federated(registry_repos: list[str], run_id: str, token: str
 
 
 def wait_for_handshake(repo: str, run_id: str, token: str, timeout_sec: int = 180) -> dict:
+    token = _token_for_repo(repo, token)
     deadline = time.time() + timeout_sec
     target_name = f"session-{run_id}.json"
     while time.time() < deadline:
@@ -1606,6 +1756,7 @@ def call_bridge(
     timeout: int = 120,
 ) -> tuple[bytes, str]:
     relay_repo = str(handshake.get("registry_repo") or repo).strip()
+    gh_token = _token_for_repo(relay_repo, gh_token) if relay_repo else gh_token
     transport = (handshake.get("transport") or ("cloudflared" if handshake.get("url") else "github-relay")).lower()
     grace_sec = 30 if timeout > 20 else 0
     overall_deadline = time.monotonic() + max(1, int(timeout)) + grace_sec
@@ -2040,6 +2191,7 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--cwd", default="")
 
     sub.add_parser("shutdown", help="Cleanly terminate the live-devbox session")
+    sub.add_parser("auth-status", help="Inspect GitHub App Token isolation mode and per-org API rate limits")
 
     args = parser.parse_args(argv)
     if args.repo:
@@ -2061,7 +2213,50 @@ def main(argv: list[str] | None = None) -> int:
         registry_repos.append(args.repo.strip())
     registry_repos = list(dict.fromkeys(registry_repos))
 
-    gh_token = load_gh_token()
+    gh_token = _load_gh_token_optional()
+    token_provider = _init_client_token_provider(gh_token)
+    if not gh_token and not token_provider:
+        gh_token = load_gh_token()
+
+    if args.cmd == "auth-status":
+        target_repos = registry_repos or list(DEFAULT_FEDERATED_WORKER_REPOS)
+        seen_owners: dict[str, str] = {}
+        for r in target_repos:
+            if "/" in r:
+                owner = r.split("/", 1)[0].strip()
+                seen_owners.setdefault(owner.lower(), r)
+        orgs_report: list[dict] = []
+        for owner_lc, sample_repo in seen_owners.items():
+            owner_name = sample_repo.split("/", 1)[0].strip()
+            entry: dict[str, object] = {"owner": owner_name, "sample_repo": sample_repo}
+            try:
+                tok = _token_for_repo(sample_repo, gh_token)
+                entry["token_kind"] = _classify_token_kind(tok)
+                rl = _gh_json("GET", "https://api.github.com/rate_limit", tok) or {}
+                res = rl.get("resources") if isinstance(rl, dict) else {}
+                core = (res or {}).get("core") or {}
+                gql = (res or {}).get("graphql") or {}
+                entry["rest_core"] = {"remaining": core.get("remaining"), "limit": core.get("limit"), "reset": core.get("reset")}
+                entry["graphql"] = {"remaining": gql.get("remaining"), "limit": gql.get("limit"), "reset": gql.get("reset")}
+                entry["ok"] = True
+            except Exception as exc:
+                entry["ok"] = False
+                entry["error"] = str(exc)
+            orgs_report.append(entry)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "app_token_enabled": _client_uses_app_tokens(),
+                    "app_id": getattr(token_provider, "app_id", "") if token_provider else "",
+                    "cache_path": os.path.join(_handshake_cache_dir(), "gh-app-tokens.json") if token_provider else "",
+                    "pat_configured": bool(gh_token),
+                    "orgs": orgs_report,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     if args.cmd == "dispatch":
         workers: list[str] = []
