@@ -51,6 +51,229 @@ def _build_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(NoAuthRedirectHandler())
 
 
+
+ENV_RELEASE_ED25519_PRIVATE_KEY_HEX = "RELEASE_ED25519_PRIVATE_KEY_HEX"
+ENV_RELEASE_ED25519_PUBLIC_KEY_HEX = "UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"
+
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+
+
+def _ed25519_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED25519_D * y * y + 1, _ED25519_P - 2, _ED25519_P) % _ED25519_P
+    x = pow(xx, (_ED25519_P + 3) // 8, _ED25519_P)
+    if (x * x - xx) % _ED25519_P != 0:
+        x = (x * _ED25519_I) % _ED25519_P
+    if x % 2 != 0:
+        x = _ED25519_P - x
+    return x
+
+
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BX = _ed25519_xrecover(_ED25519_BY)
+_ED25519_B = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+_ED25519_ZERO = (0, 1, 1, 0)
+
+
+def _ed25519_point_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    p = _ED25519_P
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (2 * _ED25519_D * t1 * t2) % p
+    d = (2 * z1 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed25519_scalarmult(pt: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+    acc = _ED25519_ZERO
+    addend = pt
+    k = scalar
+    while k > 0:
+        if k & 1:
+            acc = _ed25519_point_add(acc, addend)
+        addend = _ed25519_point_add(addend, addend)
+        k >>= 1
+    return acc
+
+
+def _ed25519_encodepoint(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    zinv = pow(z, _ED25519_P - 2, _ED25519_P)
+    rx = (x * zinv) % _ED25519_P
+    ry = (y * zinv) % _ED25519_P
+    out = bytearray(ry.to_bytes(32, "little"))
+    if rx & 1:
+        out[31] |= 0x80
+    return bytes(out)
+
+
+def _ed25519_decodepoint(data: bytes) -> tuple[int, int, int, int] | None:
+    if len(data) != 32:
+        return None
+    y = int.from_bytes(data, "little") & ((1 << 255) - 1)
+    if y >= _ED25519_P:
+        return None
+    x_sign = (data[31] >> 7) & 1
+    x = _ed25519_xrecover(y)
+    if (x * x * (_ED25519_D * y * y + 1) - (y * y - 1)) % _ED25519_P != 0:
+        return None
+    if x == 0 and x_sign == 1:
+        return None
+    if (x & 1) != x_sign:
+        x = _ED25519_P - x
+    return (x, y, 1, (x * y) % _ED25519_P)
+
+
+def parse_ed25519_private_key_hex(raw_hex: str) -> bytes:
+    """Validate and decode a 64-char hex Ed25519 private seed (rejecting all-zero test seeds)."""
+    cleaned = str(raw_hex or "").strip()
+    if len(cleaned) != 64:
+        raise ValueError("RELEASE_ED25519_PRIVATE_KEY_HEX must be a 64-character hex string (32 bytes)")
+    try:
+        seed = bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise ValueError("RELEASE_ED25519_PRIVATE_KEY_HEX contains invalid hex characters") from exc
+    if len(seed) != 32:
+        raise ValueError("RELEASE_ED25519_PRIVATE_KEY_HEX must decode to exactly 32 bytes")
+    if seed == b"\x00" * 32:
+        raise ValueError("RELEASE_ED25519_PRIVATE_KEY_HEX must not be the RFC 8032 all-zero test seed")
+    return seed
+
+
+def _ed25519_clamp_scalar(digest_prefix: bytes) -> int:
+    a = int.from_bytes(digest_prefix, "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a
+
+
+def ed25519_public_key_from_seed(seed: bytes) -> bytes:
+    """Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte seed."""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = _ed25519_clamp_scalar(h[:32])
+    return _ed25519_encodepoint(_ed25519_scalarmult(_ED25519_B, a))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    """Produce a deterministic 64-byte RFC 8032 Ed25519 signature."""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    h = hashlib.sha512(seed).digest()
+    a = _ed25519_clamp_scalar(h[:32])
+    prefix = h[32:]
+    pub = _ed25519_encodepoint(_ed25519_scalarmult(_ED25519_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _ED25519_L
+    r_bytes = _ed25519_encodepoint(_ed25519_scalarmult(_ED25519_B, r))
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub + message).digest(), "little") % _ED25519_L
+    s = (r + k * a) % _ED25519_L
+    return r_bytes + s.to_bytes(32, "little")
+
+
+def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
+    """Verify a 64-byte RFC 8032 Ed25519 signature against a 32-byte public key."""
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    a_pt = _ed25519_decodepoint(public_key)
+    r_pt = _ed25519_decodepoint(signature[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED25519_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(signature[:32] + public_key + message).digest(), "little") % _ED25519_L
+    lhs = _ed25519_scalarmult(_ED25519_B, s)
+    rhs = _ed25519_point_add(r_pt, _ed25519_scalarmult(a_pt, k))
+    return _ed25519_encodepoint(lhs) == _ed25519_encodepoint(rhs)
+
+
+def derive_ed25519_public_key_hex(private_key_hex: str) -> str:
+    """Validate private key hex and return its 64-character lowercase hex public key."""
+    seed = parse_ed25519_private_key_hex(private_key_hex)
+    return ed25519_public_key_from_seed(seed).hex()
+
+
+def canonical_manifest_signing_bytes(doc: dict) -> bytes:
+    """Build deterministic compact JSON bytes matching `pengj_updater::UpdateManifest::canonical_signing_bytes`."""
+    ordered: dict = {
+        "schema_version": int(doc["schema_version"]),
+        "version": str(doc["version"]),
+        "channel": str(doc["channel"]),
+        "platform": str(doc["platform"]),
+        "published_at": str(doc["published_at"]),
+    }
+    full_pkg = doc.get("full_package")
+    if full_pkg is not None:
+        ordered["full_package"] = {
+            "url": str(full_pkg["url"]),
+            "sha256": str(full_pkg["sha256"]).lower(),
+            "size": int(full_pkg["size"]),
+            "compression": str(full_pkg["compression"]),
+        }
+    components = doc.get("components") or []
+    if components:
+        ordered["components"] = [
+            {"id": str(c["id"]), "immutable": bool(c["immutable"])}
+            for c in components
+        ]
+    ordered["files"] = [
+        {
+            "path": str(f["path"]),
+            "sha256": str(f["sha256"]).lower(),
+            "size": int(f["size"]),
+            "executable": bool(f["executable"]),
+            "component": str(f["component"]),
+            "archive_url": str(f["archive_url"]),
+            "archive_sha256": str(f["archive_sha256"]).lower(),
+            "archive_size": int(f["archive_size"]),
+            "compression": str(f["compression"]),
+        }
+        for f in (doc.get("files") or [])
+    ]
+    ordered["deltas"] = [
+        {
+            "target_path": str(d["target_path"]),
+            "from_version": str(d["from_version"]),
+            "from_sha256": str(d["from_sha256"]).lower(),
+            "target_sha256": str(d["target_sha256"]).lower(),
+            "algorithm": str(d["algorithm"]),
+            "patch_url": str(d["patch_url"]),
+            "patch_sha256": str(d["patch_sha256"]).lower(),
+            "patch_size": int(d["patch_size"]),
+        }
+        for d in (doc.get("deltas") or [])
+    ]
+    ordered["removed_files"] = [str(p) for p in (doc.get("removed_files") or [])]
+    return json.dumps(ordered, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def sign_manifest_file(manifest_path: str, private_key_hex: str) -> tuple[str, str]:
+    """Sign `manifest_path` in place with Ed25519 and return `(signature_hex, public_key_hex)`."""
+    seed = parse_ed25519_private_key_hex(private_key_hex)
+    pub_bytes = ed25519_public_key_from_seed(seed)
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    doc.pop("signature_ed25519_hex", None)
+    payload = canonical_manifest_signing_bytes(doc)
+    sig_bytes = ed25519_sign(seed, payload)
+    if not ed25519_verify(pub_bytes, payload, sig_bytes):
+        raise RuntimeError("Ed25519 manifest signature self-verification failed")
+    sig_hex = sig_bytes.hex()
+    doc["signature_ed25519_hex"] = sig_hex
+    with open(manifest_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    return sig_hex, pub_bytes.hex()
+
+
 def compute_sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -518,6 +741,7 @@ def run_delta_pack(
     token: str | None = None,
     updater_bin: str = "pengj-updater",
     explicit_full_package: str = "",
+    private_key_hex: str = "",
     releases_fetcher=fetch_releases_list,
     asset_downloader=_download_historical_asset,
     command_runner=None,
@@ -759,6 +983,19 @@ def run_delta_pack(
         print(f"==> Running: {' '.join(pack_cmd)}", flush=True)
         runner(pack_cmd)
 
+        signed_public_key_hex = ""
+        if str(private_key_hex or "").strip():
+            _, signed_public_key_hex = sign_manifest_file(out_manifest_staged, private_key_hex)
+            print(
+                f"==> Signed {manifest_filename} with Ed25519 (public_key={signed_public_key_hex})",
+                flush=True,
+            )
+        else:
+            print(
+                f"==> Info: {ENV_RELEASE_ED25519_PRIVATE_KEY_HEX} not configured; emitting unsigned {manifest_filename}.",
+                flush=True,
+            )
+
         verify_cmd = build_verify_manifest_cmd(
             updater_bin=updater_bin,
             manifest_path=out_manifest_staged,
@@ -789,10 +1026,28 @@ def run_delta_pack(
         "emitted_files": emitted,
         "prev_manifests_count": len(prev_manifest_paths),
         "prev_baselines_count": len(downloaded_baselines),
+        "signed": bool(signed_public_key_hex),
+        "public_key_hex": signed_public_key_hex,
     }
 
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--derive-public-key-env":
+        raw_priv = os.environ.get(ENV_RELEASE_ED25519_PRIVATE_KEY_HEX, "").strip()
+        if not raw_priv:
+            print(
+                f"Info: {ENV_RELEASE_ED25519_PRIVATE_KEY_HEX} not configured; skipping {ENV_RELEASE_ED25519_PUBLIC_KEY_HEX} injection.",
+                flush=True,
+            )
+            return
+        pub_hex = derive_ed25519_public_key_hex(raw_priv)
+        gh_env = os.environ.get("GITHUB_ENV", "").strip()
+        if gh_env:
+            with open(gh_env, "a", encoding="utf-8") as f:
+                f.write(f"{ENV_RELEASE_ED25519_PUBLIC_KEY_HEX}={pub_hex}\n")
+        print(f"Injected {ENV_RELEASE_ED25519_PUBLIC_KEY_HEX}={pub_hex}", flush=True)
+        return
+
     if len(sys.argv) >= 2 and sys.argv[1] == "--install-only":
         updater_repo = os.environ["DELTA_UPDATER_REPO"].strip()
         updater_rev = os.environ["DELTA_UPDATER_REV"].strip()
@@ -877,6 +1132,7 @@ def main():
         token=token,
         updater_bin=updater_bin,
         explicit_full_package=explicit_full_pkg,
+        private_key_hex=os.environ.get(ENV_RELEASE_ED25519_PRIVATE_KEY_HEX, "").strip(),
     )
 
 

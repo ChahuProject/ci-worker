@@ -258,6 +258,10 @@ jobs:
           DELTA_UPDATER_REV: ${{ needs.resolve.outputs.delta_updater_rev }}
           DELTA_UPDATER_INSTALL_ROOT: ${{ runner.temp }}/pengj-updater-bin
         run: python3 worker/scripts/delta_release.py --install-only
+      - name: Derive Ed25519 release public key (optional)
+        env:
+          RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
+        run: python3 worker/scripts/delta_release.py --derive-public-key-env
       - name: Build & package release target
         working-directory: target
         env:
@@ -282,6 +286,7 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
           DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
+          RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
         run: python3 ../worker/scripts/delta_release.py "${{ matrix.target.id }}"
       - name: Show sccache stats
@@ -441,6 +446,11 @@ jobs:
           DELTA_UPDATER_REV: ${{ needs.resolve.outputs.delta_updater_rev }}
           DELTA_UPDATER_INSTALL_ROOT: ${{ runner.temp }}\pengj-updater-bin
         run: python worker\scripts\delta_release.py --install-only
+      - name: Derive Ed25519 release public key (optional)
+        shell: pwsh
+        env:
+          RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
+        run: python worker\scripts\delta_release.py --derive-public-key-env
       - name: Build & package release target
         working-directory: target
         shell: pwsh
@@ -467,6 +477,7 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
           DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
+          RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
         run: python ..\worker\scripts\delta_release.py "${{ matrix.target.id }}"
       - name: Show sccache stats

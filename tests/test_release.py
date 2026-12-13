@@ -1337,5 +1337,102 @@ class TestWorkflowYamlValidity(unittest.TestCase):
                     )
 
 
+
+
+class TestDeltaReleaseEd25519Signing(unittest.TestCase):
+    def test_rfc8032_vectors_and_all_zero_seed_rejection(self):
+        # RFC 8032 Section 7.1 TEST 1 (empty message)
+        seed1 = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        pub1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        sig1 = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        self.assertEqual(delta_release.derive_ed25519_public_key_hex(seed1), pub1)
+        self.assertEqual(delta_release.ed25519_sign(bytes.fromhex(seed1), b"").hex(), sig1)
+        self.assertTrue(delta_release.ed25519_verify(bytes.fromhex(pub1), b"", bytes.fromhex(sig1)))
+
+        # RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72)
+        seed2 = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+        pub2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        sig2 = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        self.assertEqual(delta_release.derive_ed25519_public_key_hex(seed2), pub2)
+        self.assertEqual(delta_release.ed25519_sign(bytes.fromhex(seed2), b"\x72").hex(), sig2)
+        self.assertTrue(delta_release.ed25519_verify(bytes.fromhex(pub2), b"\x72", bytes.fromhex(sig2)))
+        self.assertFalse(delta_release.ed25519_verify(bytes.fromhex(pub2), b"\x73", bytes.fromhex(sig2)))
+
+        # Reject all-zero seed & malformed keys
+        with self.assertRaises(ValueError):
+            delta_release.derive_ed25519_public_key_hex("00" * 32)
+        with self.assertRaises(ValueError):
+            delta_release.derive_ed25519_public_key_hex("abcd")
+        with self.assertRaises(ValueError):
+            delta_release.derive_ed25519_public_key_hex("z" * 64)
+
+    def test_sign_manifest_file_and_tamper_detection(self):
+        seed_hex = "42" * 32
+        manifest = {
+            "schema_version": 1,
+            "version": "0.2.0",
+            "channel": "stable",
+            "platform": "windows-x64",
+            "published_at": "2026-12-13T00:00:00Z",
+            "files": [
+                {
+                    "path": "app.exe",
+                    "sha256": "a" * 64,
+                    "size": 100,
+                    "executable": True,
+                    "component": "app",
+                    "archive_url": "https://example.invalid/app.pjlz",
+                    "archive_sha256": "b" * 64,
+                    "archive_size": 50,
+                    "compression": "lz",
+                }
+            ],
+            "deltas": [],
+            "removed_files": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            mpath = os.path.join(tmp, "update-manifest-windows-x64.json")
+            with open(mpath, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+            sig_hex, pub_hex = delta_release.sign_manifest_file(mpath, seed_hex)
+            self.assertEqual(len(sig_hex), 128)
+            self.assertEqual(len(pub_hex), 64)
+            with open(mpath, "r", encoding="utf-8") as f:
+                signed_doc = json.load(f)
+            self.assertEqual(signed_doc["signature_ed25519_hex"], sig_hex)
+            payload = delta_release.canonical_manifest_signing_bytes(signed_doc)
+            self.assertTrue(delta_release.ed25519_verify(bytes.fromhex(pub_hex), payload, bytes.fromhex(sig_hex)))
+
+            # Tampered manifest must fail verification
+            signed_doc["version"] = "0.2.1"
+            tampered_payload = delta_release.canonical_manifest_signing_bytes(signed_doc)
+            self.assertFalse(delta_release.ed25519_verify(bytes.fromhex(pub_hex), tampered_payload, bytes.fromhex(sig_hex)))
+
+    def test_derive_public_key_env_cli_injects_or_skips_gracefully(self):
+        import subprocess
+        script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "scripts", "delta_release.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_env = os.path.join(tmp, "github.env")
+            # Unset -> smooth degradation, nothing written
+            env_unset = os.environ.copy()
+            env_unset.pop("RELEASE_ED25519_PRIVATE_KEY_HEX", None)
+            env_unset["GITHUB_ENV"] = gh_env
+            res = subprocess.run([sys.executable, script, "--derive-public-key-env"], env=env_unset, capture_output=True, text=True, check=True)
+            self.assertFalse(os.path.exists(gh_env))
+            self.assertIn("not configured", res.stdout)
+
+            # Set -> writes UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX
+            seed_hex = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+            expected_pub = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+            env_set = os.environ.copy()
+            env_set["RELEASE_ED25519_PRIVATE_KEY_HEX"] = seed_hex
+            env_set["GITHUB_ENV"] = gh_env
+            res2 = subprocess.run([sys.executable, script, "--derive-public-key-env"], env=env_set, capture_output=True, text=True, check=True)
+            self.assertNotIn(seed_hex, res2.stdout)
+            with open(gh_env, "r", encoding="utf-8") as f:
+                written = f.read()
+            self.assertIn(f"UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX={expected_pub}", written)
+
+
 if __name__ == "__main__":
     unittest.main()
