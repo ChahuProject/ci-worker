@@ -1414,6 +1414,11 @@ class BridgeState:
         ttl_sec = min(max(int(payload.get("lease_ttl_sec") or DEFAULT_LEASE_TTL_SEC), 5), 21600)
         now = time.time()
         with self.lock:
+            if self.pool_state == "draining" or self.max_duration_reached:
+                raise PoolConflictError(
+                    "Worker is draining due to max_duration_reached.",
+                    {"pool_state": "draining", "max_duration_reached": True},
+                )
             if self.pool_state != "leased":
                 raise PoolConflictError("Worker is not currently leased.", {"pool_state": self.pool_state})
             if owner and self.lease_owner != owner:
@@ -1425,9 +1430,11 @@ class BridgeState:
             self.last_activity_at = now
             res = {
                 "ok": True,
+                "renewed": True,
                 "pool_state": self.pool_state,
                 "lease_owner": self.lease_owner,
                 "lease_id": self.lease_id,
+                "lease_ttl_sec": ttl_sec,
                 "lease_expires_at": self.lease_expires_at,
                 "max_duration_reached": self.max_duration_reached,
             }

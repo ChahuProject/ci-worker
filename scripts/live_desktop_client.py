@@ -1945,6 +1945,38 @@ def call_bridge(
     raise TimeoutError(f"Timed out waiting for relay response {resp_prefix}* on {relay_repo}")
 
 
+_TTL_PART_RE = re.compile(r"(\d+)\s*([hms])", re.IGNORECASE)
+
+
+def parse_ttl_seconds(raw: str | int) -> int:
+    """Parse a TTL duration given as integer seconds or human units (e.g. '10m', '300s', '1h30m')."""
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid TTL duration: {raw!r}")
+    if isinstance(raw, int):
+        if raw <= 0:
+            raise ValueError(f"TTL must be positive, got {raw}")
+        return raw
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("TTL duration cannot be empty.")
+    if text.isdigit():
+        sec = int(text)
+        if sec <= 0:
+            raise ValueError(f"TTL must be positive, got {sec}")
+        return sec
+    pos = 0
+    total = 0
+    units = {"h": 3600, "m": 60, "s": 1}
+    for m in _TTL_PART_RE.finditer(text):
+        if text[pos:m.start()].strip():
+            raise ValueError(f"Invalid TTL duration: {raw!r} (expected seconds like 600 or duration like 10m, 1h30m)")
+        total += int(m.group(1)) * units[m.group(2).lower()]
+        pos = m.end()
+    if pos == 0 or text[pos:].strip() or total <= 0:
+        raise ValueError(f"Invalid TTL duration: {raw!r} (expected seconds like 600 or duration like 10m, 1h30m)")
+    return total
+
+
 def _validate_target_repo_arg(repo: str) -> str | None:
     repo_name = repo.split("/", 1)[-1].strip().lower()
     if repo_name == "ci-worker" or repo_name.startswith("ci-worker-"):
@@ -1974,7 +2006,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_acq = sub.add_parser("acquire", help="Atomically acquire a lease on an idle worker (with cross-org affinity ranking & auto-dispatch)")
     p_acq.add_argument("--owner", required=True, help="Lease owner identifier (e.g. agent/task ID)")
-    p_acq.add_argument("--ttl", type=int, default=1800, help="Lease TTL in seconds (default 1800)")
+    p_acq.add_argument("--ttl", type=parse_ttl_seconds, default=1800, help="Lease TTL in seconds or duration like 30m (default 1800)")
     p_acq.add_argument("--os", dest="os_mode", default="", choices=["", "linux", "windows"])
     p_acq.add_argument("--desktop", default="", choices=["", "true", "false"])
     p_acq.add_argument("--target-repo", default="", help="Preferred target repo for affinity ranking (defaults to --repo)")
@@ -2034,6 +2066,29 @@ def main(argv: list[str] | None = None) -> int:
     p_disp.add_argument("--transport", default="auto", choices=["auto", "cloudflared", "github-relay"])
     p_disp.add_argument("--soft-limit", type=int, default=0, help="Per-org active run soft limit (default 18 or repos.yaml)")
     p_disp.add_argument("--dry-run", action="store_true", help="Print selected worker and org loads without dispatching")
+
+    p_renew = sub.add_parser(
+        "renew",
+        aliases=["heartbeat"],
+        help="Renew/extend an active lease TTL on a leased worker (e.g. --ttl 10m)",
+    )
+    p_renew.add_argument(
+        "--run-id",
+        dest="sub_run_id",
+        default="",
+        help="GitHub Actions run ID (also accepted before the subcommand)",
+    )
+    p_renew.add_argument(
+        "--ttl",
+        type=parse_ttl_seconds,
+        default=600,
+        help="New lease TTL from now in seconds or duration (e.g. 10m, 300s, 1h; default 600)",
+    )
+    p_renew.add_argument(
+        "--owner",
+        default="",
+        help="Optional lease owner assertion (must match current lease_owner if set)",
+    )
 
     p_rel = sub.add_parser("release", help="Release worker lease, clean source preserving target/, return to idle")
     p_rel.add_argument("--owner", default="")
@@ -2430,6 +2485,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(auto_res, ensure_ascii=False))
         return rc
 
+    if not args.run_id and getattr(args, "sub_run_id", ""):
+        args.run_id = args.sub_run_id
     if not args.run_id:
         raise ValueError("--run-id is required for this subcommand.")
 
@@ -2466,6 +2523,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "status":
         raw, _ = call_bridge(hs, "GET", "/status", repo=bridge_repo, gh_token=gh_token)
+        print(raw.decode("utf-8"))
+        return 0
+
+    if args.cmd in ("renew", "heartbeat"):
+        payload: dict = {"lease_ttl_sec": args.ttl}
+        if args.owner:
+            payload["owner"] = args.owner
+        raw, _ = call_bridge(
+            hs,
+            "POST",
+            "/pool/heartbeat",
+            repo=bridge_repo,
+            gh_token=gh_token,
+            payload=payload,
+        )
         print(raw.decode("utf-8"))
         return 0
 
