@@ -2090,6 +2090,12 @@ def main(argv: list[str] | None = None) -> int:
     p_se.add_argument("--max-bytes", type=int, default=32768)
     p_se.add_argument("--offset", type=int, default=None)
     p_se.add_argument("--no-clean-first", action="store_true")
+    p_se.add_argument(
+        "--tail",
+        type=int,
+        default=0,
+        help="Keep only the last N lines of stdout/stderr in output JSON (0 = full; e.g. --tail 80)",
+    )
 
     p_gsync = sub.add_parser("git-sync", help="Legacy alias: fetch and checkout a new ref/SHA")
     p_gsync.add_argument("--target-repo", default="", help="Optional repo slug to switch workspace to before syncing")
@@ -2573,6 +2579,24 @@ def main(argv: list[str] | None = None) -> int:
             payload={"sync": delta_payload, "exec": exec_payload},
             timeout=args.timeout + 60,
         )
+        tail_n = int(getattr(args, "tail", 0) or 0)
+        if tail_n > 0:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                for key in ("stdout", "stderr"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and val:
+                        lines = val.splitlines(keepends=True)
+                        if len(lines) > tail_n:
+                            dropped = len(lines) - tail_n
+                            parsed[key] = (
+                                f"[... truncated {dropped} earlier line(s); showing last {tail_n} ...]\n"
+                                + "".join(lines[-tail_n:])
+                            )
+                print(json.dumps(parsed, ensure_ascii=False))
+                return 0
+            except Exception:
+                pass
         print(raw.decode("utf-8"))
         return 0
 

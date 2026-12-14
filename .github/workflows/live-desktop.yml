@@ -325,9 +325,18 @@ jobs:
             done
             return 1
           }
+          NEED_PKGS=()
           if ! find_lvp_icd; then
+            NEED_PKGS+=(mesa-vulkan-drivers)
+          fi
+          for dep in libasound2-dev pkg-config; do
+            if ! dpkg -s "${dep}" >/dev/null 2>&1; then
+              NEED_PKGS+=("${dep}")
+            fi
+          done
+          if (( ${#NEED_PKGS[@]} > 0 )); then
             APT_LOG="$(mktemp)"
-            if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 mesa-vulkan-drivers) >"$APT_LOG" 2>&1; then
+            if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 "${NEED_PKGS[@]}") >"$APT_LOG" 2>&1; then
               cat "$APT_LOG" >&2
               rm -f "$APT_LOG"
               exit 1
@@ -367,7 +376,7 @@ jobs:
           toolchain: ${{ needs.resolve.outputs.toolchain }}
           components: clippy, rustfmt
       - name: Install cargo-nextest
-        if: needs.resolve.outputs.nextest == 'true'
+        if: needs.resolve.outputs.nextest == 'true' || needs.resolve.outputs.setup_rust == 'true' || needs.resolve.outputs.os_mode == 'linux' || needs.resolve.outputs.os_mode == 'windows'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest

@@ -192,6 +192,9 @@ class TestWorkspaceDeltaAndSyncExec(unittest.TestCase):
                 self.assertEqual(res["stage"], "exec")
                 self.assertEqual(res["exit_code"], 0)
                 self.assertIn("HELLO_FUSED_EXEC", res["stdout"])
+                self.assertNotIn("stdout", res["exec"])
+                self.assertNotIn("stderr", res["exec"])
+                self.assertEqual(res["exec"]["exit_code"], 0)
                 self.assertTrue(res["sync"]["ok"])
 
                 # Short-circuit when sync fails (invalid patch)
@@ -214,6 +217,24 @@ class TestWorkspaceDeltaAndSyncExec(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+
+    def test_extract_submodule_updates_from_patch(self) -> None:
+        patch = (
+            b"diff --git a/submodules/unbound-ui b/submodules/unbound-ui\n"
+            b"index 1111111..2222222 160000\n"
+            b"--- a/submodules/unbound-ui\n"
+            b"+++ b/submodules/unbound-ui\n"
+            b"@@ -1 +1 @@\n"
+            b"-Subproject commit 1111111111111111111111111111111111111111\n"
+            b"+Subproject commit 2222222222222222222222222222222222222222-dirty\n"
+        )
+        updates = bridge.BridgeState._extract_submodule_updates_from_patch(patch)
+        self.assertEqual(
+            updates,
+            [("submodules/unbound-ui", "2222222222222222222222222222222222222222")],
+        )
 
 
 class TestHandshakeCacheAndTransportStickiness(unittest.TestCase):

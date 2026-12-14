@@ -22,7 +22,7 @@ echo "==> Provisioning Linux interactive desktop (backend=${BACKEND}, display=${
 if [[ "${BACKEND}" == "wayland" ]]; then
   echo "==> Wayland display backend extension hook selected."
   echo "    Installing base Mesa Lavapipe & compositor prerequisites if available..."
-  PKGS=(weston xwayland)
+  PKGS=(weston xwayland libasound2-dev pkg-config)
   if [[ "${ENABLE_LAVAPIPE}" == "true" ]]; then
     PKGS+=(mesa-vulkan-drivers vulkan-tools)
   fi
@@ -51,7 +51,7 @@ if [[ "${BACKEND}" != "x11" ]]; then
 fi
 
 CACHED_FFMPEG="${LINUX_CACHE_DIR}/ffmpeg/ffmpeg"
-PKGS=(xvfb openbox xdotool wmctrl scrot x11-utils dbus-x11 x11vnc novnc python3-websockify python3-pil)
+PKGS=(xvfb openbox xdotool wmctrl scrot x11-utils dbus-x11 x11vnc novnc python3-websockify python3-pil libasound2-dev pkg-config)
 if [[ ! -x "${CACHED_FFMPEG}" ]] && ! command -v ffmpeg >/dev/null 2>&1; then
   PKGS+=(ffmpeg)
 fi

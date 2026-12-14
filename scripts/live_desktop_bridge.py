@@ -1865,6 +1865,7 @@ class BridgeState:
             )
             if co_proc.returncode != 0:
                 raise RuntimeError(co_proc.stderr)
+        submodules_updated = self._ensure_submodules_initialized(env=env, slug=slug)
         try:
             head = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
@@ -1875,12 +1876,169 @@ class BridgeState:
             "ok": True,
             "switched": switched,
             "warm_hit": warm_hit,
+            "submodules_updated": submodules_updated,
             "active_repo": self.active_repo,
             "workspace_dir": self.workspace_dir,
             "head": head,
             "warm_repos": sorted(self.repo_workspaces.keys()),
             "evicted": evicted,
         }
+
+    def _ensure_submodules_initialized(self, *, env: dict[str, str], slug: str) -> bool:
+        """Initialize/update git submodules when .gitmodules is present in the active workspace."""
+        gitmodules = os.path.join(self.workspace_dir, ".gitmodules")
+        if not os.path.isfile(gitmodules):
+            return False
+        tok = self._resolve_token_for_repo(slug)
+        argv = ["git"]
+        if tok:
+            basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+            argv.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+        argv.extend(["submodule", "update", "--init", "--recursive"])
+        proc = subprocess.run(
+            argv,
+            cwd=self.workspace_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=240,
+        )
+        if proc.returncode != 0 and tok:
+            # Fallback to unauthenticated submodule update for public submodules
+            proc2 = subprocess.run(
+                ["git", "submodule", "update", "--init", "--recursive"],
+                cwd=self.workspace_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=240,
+            )
+            if proc2.returncode == 0:
+                return True
+            return False
+        return proc.returncode == 0
+
+    @staticmethod
+    def _extract_submodule_updates_from_patch(patch_bytes: bytes) -> list[tuple[str, str]]:
+        """Extract (submodule_path, target_sha) pairs from git diff Subproject commit hunks."""
+        if b"Subproject commit " not in patch_bytes:
+            return []
+        text = patch_bytes.decode("utf-8", errors="replace")
+        updates: list[tuple[str, str]] = []
+        current_path = ""
+        for line in text.splitlines():
+            if line.startswith("diff --git a/"):
+                parts = line.split(" b/", 1)
+                current_path = parts[1].strip() if len(parts) == 2 else ""
+            elif line.startswith("+Subproject commit ") and current_path:
+                sha = line[len("+Subproject commit "):].strip()
+                if sha.endswith("-dirty"):
+                    sha = sha[:-len("-dirty")]
+                if re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                    updates.append((current_path, sha))
+        return updates
+
+    def _sync_submodules_after_delta(
+        self,
+        *,
+        env: dict[str, str],
+        patch_bytes: bytes,
+        head_changed: bool,
+    ) -> list[str]:
+        """Ensure submodule checkouts match HEAD and any Subproject commit updates in patch_bytes."""
+        slug = self.active_repo or self.target_repo
+        updated: list[str] = []
+        if head_changed and self._ensure_submodules_initialized(env=env, slug=slug):
+            updated.append("*")
+
+        sub_updates = self._extract_submodule_updates_from_patch(patch_bytes)
+        if not sub_updates:
+            return updated
+
+        tok = self._resolve_token_for_repo(slug) if slug else ""
+        for sub_rel, target_sha in sub_updates:
+            sub_dir = self._resolve_workspace_path(sub_rel)
+            if not os.path.isdir(os.path.join(sub_dir, ".git")) and not os.path.isfile(os.path.join(sub_dir, ".git")):
+                init_argv = ["git"]
+                if tok:
+                    basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+                    init_argv.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+                init_argv.extend(["submodule", "update", "--init", "--recursive", "--", sub_rel])
+                init_proc = subprocess.run(
+                    init_argv,
+                    cwd=self.workspace_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=240,
+                )
+                if init_proc.returncode != 0 and tok:
+                    subprocess.run(
+                        ["git", "submodule", "update", "--init", "--recursive", "--", sub_rel],
+                        cwd=self.workspace_dir,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=240,
+                    )
+            if not os.path.isdir(sub_dir):
+                continue
+            cat_proc = subprocess.run(
+                ["git", "cat-file", "-e", f"{target_sha}^{{commit}}"],
+                cwd=sub_dir,
+                env=env,
+                capture_output=True,
+                timeout=30,
+            )
+            if cat_proc.returncode != 0:
+                fetch_argv = ["git"]
+                if tok:
+                    basic = base64.b64encode(f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+                    fetch_argv.extend(["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"])
+                fetch_argv.extend(["fetch", "--depth=1", "origin", target_sha])
+                f_proc = subprocess.run(
+                    fetch_argv,
+                    cwd=sub_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=180,
+                )
+                if f_proc.returncode != 0:
+                    # Fallback: unauthenticated or full ref fetch
+                    subprocess.run(
+                        ["git", "fetch", "origin"],
+                        cwd=sub_dir,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=180,
+                    )
+            co_proc = subprocess.run(
+                ["git", "checkout", "--force", target_sha],
+                cwd=sub_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if co_proc.returncode == 0:
+                updated.append(f"{sub_rel}@{target_sha[:12]}")
+        return updated
 
     def _git_fetch_ref(self, ref: str, *, env: dict[str, str], remote: str = "") -> None:
         if not re.fullmatch(r"[A-Za-z0-9._/@-]+", ref):
@@ -2039,7 +2197,9 @@ class BridgeState:
                 ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
             ).strip()
             fetched_base = False
+            head_changed = False
             if base_sha and head != base_sha:
+                head_changed = True
                 if not re.fullmatch(r"[A-Za-z0-9._/@-]+", base_sha):
                     raise ValueError(f"Unsafe base_sha: {base_sha!r}")
                 cat_proc = subprocess.run(
@@ -2140,12 +2300,18 @@ class BridgeState:
             if payload.get("untracked_tar_gz_b64"):
                 untracked_files = self._extract_untracked_tar_gz(str(payload["untracked_tar_gz_b64"]))
 
+            submodules_synced = self._sync_submodules_after_delta(
+                env=env,
+                patch_bytes=patch_bytes,
+                head_changed=head_changed,
+            )
             porcelain = self._git_porcelain(env)
             return {
                 "ok": True,
                 "action": "workspace_delta",
                 "head": head,
                 "fetched_base": fetched_base,
+                "submodules_synced": submodules_synced,
                 "patch_bytes": len(patch_bytes),
                 "untracked_count": len(untracked_files),
                 "untracked_files": untracked_files[:50],
@@ -2305,11 +2471,12 @@ class BridgeState:
                 }
 
         exec_res = self.run_exec(exec_payload)
+        exec_meta = {k: v for k, v in exec_res.items() if k not in ("stdout", "stderr")}
         return {
             "ok": bool(exec_res.get("ok")),
             "stage": "exec",
             "sync": sync_res,
-            "exec": exec_res,
+            "exec": exec_meta,
             "exit_code": exec_res.get("exit_code"),
             "stdout": exec_res.get("stdout", ""),
             "stderr": exec_res.get("stderr", ""),
