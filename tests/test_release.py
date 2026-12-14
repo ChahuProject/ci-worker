@@ -83,15 +83,46 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(resolve_release.normalize_version("0.2.0-beta.1", "v"), ("0.2.0-beta.1", "v0.2.0-beta.1"))
         self.assertEqual(resolve_release.normalize_version("1.0.0", ""), ("1.0.0", "1.0.0"))
 
-    def test_normalize_version_auto_reads_cargo_toml(self):
+    def test_normalize_version_auto_computes_next_patch_from_tags(self):
+        tags = ["v0.1.5", "v0.1.9", "v0.1.33", "v0.1.34-rc.1", "ci-live-sessions", "nightly"]
+        cargo = '[package]\nname = "dunting"\nversion = "0.1.0"\n'
+        self.assertEqual(
+            resolve_release.normalize_version("auto", "v", cargo_toml_text=cargo, existing_tags=tags),
+            ("0.1.34", "v0.1.34"),
+        )
+        # Empty prefix
+        self.assertEqual(
+            resolve_release.normalize_version("auto", "", existing_tags=["0.2.9", "0.2.10", "v9.9.9"]),
+            ("0.2.11", "0.2.11"),
+        )
+
+    def test_normalize_version_auto_fallbacks_when_no_tags(self):
         cargo = '[package]\nname = "dunting"\nversion = "0.3.1"\n'
         self.assertEqual(resolve_release.normalize_version("auto", "v", cargo_toml_text=cargo), ("0.3.1", "v0.3.1"))
+        ws_cargo = '[workspace.package]\nversion = "0.2.0"\n'
+        self.assertEqual(resolve_release.normalize_version("auto", "v", cargo_toml_text=ws_cargo), ("0.2.0", "v0.2.0"))
+        self.assertEqual(resolve_release.normalize_version("auto", "v", cargo_toml_text=None), ("0.1.0", "v0.1.0"))
+
+    def test_fetch_existing_release_tags_combines_git_refs_and_published_releases(self):
+        def fake_gh(_token, _method, url):
+            if "/git/matching-refs/tags/v" in url:
+                return [{"ref": "refs/tags/v0.1.9"}, {"ref": "refs/tags/v0.1.10"}]
+            if "/releases?per_page=100" in url:
+                return [
+                    {"tag_name": "v0.1.11", "draft": False},
+                    {"tag_name": "v0.1.99", "draft": True},
+                    {"tag_name": "ci-live-sessions", "draft": True},
+                ]
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.object(resolve_release, "gh", side_effect=fake_gh):
+            tags = resolve_release.fetch_existing_release_tags("tok", "org/app", tag_prefix="v")
+        self.assertEqual(tags, ["v0.1.9", "v0.1.10", "v0.1.11"])
+        self.assertEqual(resolve_release.compute_next_patch_version(tags, "v"), "0.1.12")
 
     def test_normalize_version_rejects_invalid(self):
         with self.assertRaises(ValueError):
             resolve_release.normalize_version("0.2.0/bad", "v")
-        with self.assertRaises(ValueError):
-            resolve_release.normalize_version("auto", "v", cargo_toml_text=None)
 
     def test_resolve_prerelease_auto_and_explicit(self):
         self.assertFalse(resolve_release.resolve_prerelease("auto", "0.2.0"))

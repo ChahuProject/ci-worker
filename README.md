@@ -102,7 +102,7 @@ GH_TOKEN=<pat> WORKER_REPO=<org>/<worker> VERSION="0.2.0" ./scripts/trigger-rele
 
 | Parameter | Description | Default |
 | :--- | :--- | :--- |
-| `version` | Semver version (`0.2.0`, `v0.2.0`, `0.2.0-beta.1`) or `auto` (reads root `Cargo.toml`) | `auto` |
+| `version` | Semver version (`0.2.0`, `v0.2.0`, `0.2.0-beta.1`) or `auto` (computes next patch `X.Y.(Z+1)` from existing tags/releases, falling back to `Cargo.toml` / `0.1.0`) | `auto` |
 | `ref` | Branch, tag, or commit SHA to build | target repo `default_branch` HEAD |
 | `prerelease` | `auto` (true when `-` in version), `true`, or `false` | `auto` |
 | `draft` | Create as Draft Release for manual review | `false` |

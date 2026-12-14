@@ -28,7 +28,9 @@ from sanitize_release_notes import (
 )
 
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]*$")
+SEMVER_CORE_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 MANIFEST_PREFIX_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
+DEFAULT_INITIAL_VERSION = "0.1.0"
 
 DEFAULT_DELTA_WINDOW = 3
 DEFAULT_DELTA_PATCH_THRESHOLD = 0.70
@@ -64,17 +66,104 @@ def decode_public_release_repo(raw_plain: str = "", raw_b64: str = "") -> str:
     return base64.b64decode(encoded.encode("ascii")).decode("utf-8").strip()
 
 
-def normalize_version(raw_version: str, tag_prefix: str, cargo_toml_text: str | None = None) -> tuple[str, str]:
-    """Normalize input version (or 'auto' from Cargo.toml) into (semver_version, tag_name)."""
+def _extract_cargo_version(cargo_toml_text: str | None) -> str:
+    """Extract [package].version or [workspace.package].version from root Cargo.toml."""
+    if not cargo_toml_text:
+        return ""
+    cargo_doc = tomllib.loads(cargo_toml_text)
+    pkg_ver = str((cargo_doc.get("package") or {}).get("version") or "").strip()
+    if pkg_ver:
+        return pkg_ver
+    ws_pkg = (cargo_doc.get("workspace") or {}).get("package") or {}
+    return str(ws_pkg.get("version") or "").strip()
+
+
+def compute_next_patch_version(
+    existing_tags: list[str] | tuple[str, ...] | set[str] | None,
+    tag_prefix: str = "v",
+    cargo_toml_text: str | None = None,
+) -> str:
+    """Compute the next patch version X.Y.(Z+1) from existing stable SemVer tags.
+
+    Ignores prerelease tags (e.g. v0.1.0-rc.1) and non-SemVer tags (e.g. ci-live-sessions).
+    When no existing stable SemVer tags are found, falls back to Cargo.toml version or '0.1.0'.
+    """
+    parsed: list[tuple[int, int, int]] = []
+    for raw_tag in existing_tags or []:
+        tag = str(raw_tag or "").strip()
+        if not tag:
+            continue
+        if tag_prefix:
+            if not tag.startswith(tag_prefix):
+                continue
+            ver_part = tag[len(tag_prefix):]
+        else:
+            ver_part = tag
+        m = SEMVER_CORE_RE.match(ver_part)
+        if m:
+            parsed.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+    if parsed:
+        major, minor, patch = max(parsed)
+        return f"{major}.{minor}.{patch + 1}"
+
+    cargo_ver = _extract_cargo_version(cargo_toml_text)
+    if cargo_ver:
+        return cargo_ver
+    return DEFAULT_INITIAL_VERSION
+
+
+def fetch_existing_release_tags(token: str, repo: str, tag_prefix: str = "v") -> list[str]:
+    """Fetch existing Git tags (matching tag_prefix) and published GitHub Release tag names."""
+    tags: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tag_name: str):
+        cleaned = str(tag_name or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            tags.append(cleaned)
+
+    ref_suffix = f"tags/{tag_prefix}" if tag_prefix else "tags"
+    try:
+        refs = gh(token, "GET", f"https://api.github.com/repos/{repo}/git/matching-refs/{ref_suffix}")
+        if isinstance(refs, list):
+            for item in refs:
+                ref = str((item or {}).get("ref") or "")
+                if ref.startswith("refs/tags/"):
+                    _add(ref[len("refs/tags/"):])
+    except urllib.error.HTTPError as e:
+        if e.code not in (404, 409):
+            raise
+
+    try:
+        releases = gh(token, "GET", f"https://api.github.com/repos/{repo}/releases?per_page=100")
+        if isinstance(releases, list):
+            for rel in releases:
+                if not isinstance(rel, dict) or rel.get("draft", False):
+                    continue
+                _add(str(rel.get("tag_name") or ""))
+    except urllib.error.HTTPError as e:
+        if e.code not in (404, 409):
+            raise
+
+    return tags
+
+
+def normalize_version(
+    raw_version: str,
+    tag_prefix: str,
+    cargo_toml_text: str | None = None,
+    existing_tags: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> tuple[str, str]:
+    """Normalize input version (or 'auto' -> next patch X.Y.(Z+1)) into (semver_version, tag_name)."""
     raw = (raw_version or "").strip()
     if not raw or raw.lower() == "auto":
-        if not cargo_toml_text:
-            raise ValueError("version='auto' requires root Cargo.toml with [package].version")
-        cargo_doc = tomllib.loads(cargo_toml_text)
-        pkg_ver = str((cargo_doc.get("package") or {}).get("version") or "").strip()
-        if not pkg_ver:
-            raise ValueError("version='auto' could not find [package].version in Cargo.toml")
-        version = pkg_ver
+        version = compute_next_patch_version(
+            existing_tags,
+            tag_prefix=tag_prefix,
+            cargo_toml_text=cargo_toml_text,
+        )
     else:
         version = raw
         if tag_prefix and version.startswith(tag_prefix):
@@ -281,6 +370,7 @@ def resolve_release_plan(
     dry_run_raw: str | bool = False,
     targets_raw: str = "",
     cargo_toml_text: str | None = None,
+    existing_tags: list[str] | tuple[str, ...] | set[str] | None = None,
     toolchain: str = "",
 ) -> dict:
     """Resolve `[release]` manifest section and inputs into a deterministic execution plan."""
@@ -295,7 +385,12 @@ def resolve_release_plan(
     delta_cfg = resolve_delta_config(release_cfg.get("delta"))
     notes_cfg = resolve_notes_config(release_cfg.get("notes"))
 
-    version, tag = normalize_version(version_raw, tag_prefix, cargo_toml_text=cargo_toml_text)
+    version, tag = normalize_version(
+        version_raw,
+        tag_prefix,
+        cargo_toml_text=cargo_toml_text,
+        existing_tags=existing_tags,
+    )
     release_name = name_template.replace("{version}", version).replace("{tag}", tag)
     is_prerelease = resolve_prerelease(prerelease_raw, version)
     is_draft = bool(parse_optional_bool(draft_raw))
@@ -531,7 +626,15 @@ def main():
 
     cfg = tomllib.loads(manifest_raw)
     cargo_toml_text = None
-    if not in_version or in_version.lower() == "auto":
+    existing_tags: list[str] | None = None
+    is_auto_version = not in_version or in_version.lower() == "auto"
+    if is_auto_version:
+        release_cfg_raw = cfg.get("release") if isinstance(cfg.get("release"), dict) else {}
+        auto_tag_prefix = str(release_cfg_raw.get("tag_prefix", "v"))
+        auto_pub_repo = str(release_cfg_raw.get("public_release_repo") or "").strip()
+        existing_tags = fetch_existing_release_tags(token, repo, tag_prefix=auto_tag_prefix)
+        if auto_pub_repo and auto_pub_repo.lower() != repo.lower():
+            existing_tags.extend(fetch_existing_release_tags(token, auto_pub_repo, tag_prefix=auto_tag_prefix))
         cargo_toml_text = fetch_repo_text(token, repo, "Cargo.toml", sha)
 
     toolchain = detect_toolchain(token, repo, sha, cfg)
@@ -545,8 +648,14 @@ def main():
         dry_run_raw=in_dry_run,
         targets_raw=in_targets,
         cargo_toml_text=cargo_toml_text,
+        existing_tags=existing_tags,
         toolchain=toolchain,
     )
+    if is_auto_version:
+        print(
+            f"Auto-resolved next patch version: {plan['version']} "
+            f"(tag={plan['tag']}, scanned_tags={len(existing_tags or [])})"
+        )
 
     notes_cfg = plan["notes"]
     resolved_notes, notes_source, resolved_notes_path = resolve_curated_release_notes(

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.2.0, v0.2.0, 0.2.0-beta.1, or auto to read Cargo.toml)'
+        description: 'Release version (e.g. 0.2.0, v0.2.0, 0.2.0-beta.1, or auto to compute next patch X.Y.(Z+1))'
         required: true
         default: 'auto'
         type: string
