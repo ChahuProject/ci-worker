@@ -74,6 +74,16 @@ on:
         required: false
         default: '330'
         type: string
+      cache_base_repo:
+        description: 'Optional public repo (owner/repo) hosting Rolling Release sccache .tar.zst baseline'
+        required: false
+        default: ''
+        type: string
+      cache_base_tag:
+        description: 'Optional Rolling Release tag in cache_base_repo for sccache baseline hydration'
+        required: false
+        default: ''
+        type: string
   repository_dispatch:
     types: [run-live-desktop]
 
@@ -121,6 +131,8 @@ jobs:
       submodules: ${{ steps.meta.outputs.submodules }}
       rust_cache: ${{ steps.meta.outputs.rust_cache }}
       cache_shared_key: ${{ steps.meta.outputs.cache_shared_key }}
+      cache_base_repo: ${{ steps.meta.outputs.cache_base_repo }}
+      cache_base_tag: ${{ steps.meta.outputs.cache_base_tag }}
       sccache: ${{ steps.meta.outputs.sccache }}
       nextest: ${{ steps.meta.outputs.nextest }}
       run_url: ${{ steps.meta.outputs.run_url }}
@@ -175,6 +187,8 @@ jobs:
           IN_IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes || github.event.client_payload.idle_timeout_minutes || '45' }}
           IN_MAX_DURATION_MINUTES: ${{ inputs.max_duration_minutes || github.event.client_payload.max_duration_minutes || '330' }}
           IN_STARTUP_CMD: ${{ github.event.client_payload.startup_cmd || '' }}
+          IN_CACHE_BASE_REPO: ${{ inputs.cache_base_repo || github.event.client_payload.cache_base_repo || '' }}
+          IN_CACHE_BASE_TAG: ${{ inputs.cache_base_tag || github.event.client_payload.cache_base_tag || '' }}
           RUN_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/resolve_live_desktop.py
 
@@ -247,8 +261,10 @@ jobs:
               sudo fallocate -l 8G "$SWAP_FILE" && sudo chmod 600 "$SWAP_FILE" && sudo mkswap "$SWAP_FILE" >/dev/null && sudo swapon "$SWAP_FILE" || true
             fi
           fi
-          if [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -le 20971520 ]; then
+          if [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -lt 12582912 ]; then
             echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          elif [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -le 20971520 ]; then
+            echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
           fi
           free -h || true
 
@@ -399,6 +415,7 @@ jobs:
           workspaces: target
           shared-key: ${{ needs.resolve.outputs.cache_shared_key }}
           save-if: false
+          add-job-id-key: false
       - name: Extra cache 1 (read-only)
         if: needs.resolve.outputs.extra_cache_0_path != ''
         uses: actions/cache/restore@v6
@@ -423,6 +440,125 @@ jobs:
         with:
           path: ${{ needs.resolve.outputs.extra_cache_3_path }}
           key: ${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ needs.resolve.outputs.extra_cache_3_key }}
+      - name: Install sccache
+        if: needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Hydrate sccache local baseline from public Rolling Release (Linux)
+        if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true' && needs.resolve.outputs.cache_base_repo != '' && needs.resolve.outputs.cache_base_tag != ''
+        shell: bash
+        env:
+          CACHE_BASE_REPO: ${{ needs.resolve.outputs.cache_base_repo }}
+          CACHE_BASE_TAG: ${{ needs.resolve.outputs.cache_base_tag }}
+          SCCACHE_DIR: /tmp/sccache-local
+        run: |
+          mkdir -p "$SCCACHE_DIR" /tmp/sccache-base-dl
+          if gh release download "$CACHE_BASE_TAG" --repo "$CACHE_BASE_REPO" --pattern '*linux*.tar.zst' --dir /tmp/sccache-base-dl --clobber 2>/tmp/sccache-dl.err || \
+             gh release download "$CACHE_BASE_TAG" --repo "$CACHE_BASE_REPO" --pattern '*.tar.zst' --dir /tmp/sccache-base-dl --clobber 2>>/tmp/sccache-dl.err; then
+            ARCHIVE="$(find /tmp/sccache-base-dl -maxdepth 1 -type f -name '*.tar.zst' | head -n1)"
+            if [ -n "$ARCHIVE" ]; then
+              if command -v zstd >/dev/null 2>&1; then
+                tar --use-compress-program=zstd -xf "$ARCHIVE" -C "$SCCACHE_DIR" || echo "::warning::Failed to extract sccache baseline $ARCHIVE"
+              else
+                echo "::warning::zstd not found; skipping extraction of $ARCHIVE"
+              fi
+            else
+              echo "::warning::No .tar.zst baseline asset found in ${CACHE_BASE_REPO}@${CACHE_BASE_TAG}"
+            fi
+          else
+            echo "::warning::Failed to download public sccache baseline from ${CACHE_BASE_REPO}@${CACHE_BASE_TAG}: $(cat /tmp/sccache-dl.err || true)"
+          fi
+          rm -rf /tmp/sccache-base-dl /tmp/sccache-dl.err
+      - name: Hydrate sccache local baseline from public Rolling Release (Windows)
+        if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true' && needs.resolve.outputs.cache_base_repo != '' && needs.resolve.outputs.cache_base_tag != ''
+        shell: pwsh
+        env:
+          CACHE_BASE_REPO: ${{ needs.resolve.outputs.cache_base_repo }}
+          CACHE_BASE_TAG: ${{ needs.resolve.outputs.cache_base_tag }}
+          SCCACHE_DIR: C:\sccache-local
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path $env:SCCACHE_DIR | Out-Null
+          $dlDir = Join-Path $env:TEMP "sccache-base-dl"
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          try {
+            & gh release download $env:CACHE_BASE_TAG --repo $env:CACHE_BASE_REPO --pattern "*windows*.tar.zst" --dir $dlDir --clobber 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              & gh release download $env:CACHE_BASE_TAG --repo $env:CACHE_BASE_REPO --pattern "*.tar.zst" --dir $dlDir --clobber 2>$null
+            }
+            $archive = Get-ChildItem -Path $dlDir -Filter "*.tar.zst" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($archive) {
+              if (Get-Command zstd -ErrorAction SilentlyContinue) {
+                & tar --use-compress-program=zstd -xf $archive.FullName -C $env:SCCACHE_DIR
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Host "::warning::Failed to extract sccache baseline $($archive.FullName)"
+                }
+              } else {
+                Write-Host "::warning::zstd not found; skipping extraction of $($archive.FullName)"
+              }
+            } else {
+              Write-Host "::warning::No .tar.zst baseline asset found in $($env:CACHE_BASE_REPO)@$($env:CACHE_BASE_TAG)"
+            }
+          } catch {
+            Write-Host "::warning::Failed to download public sccache baseline from $($env:CACHE_BASE_REPO)@$($env:CACHE_BASE_TAG): $_"
+          } finally {
+            Remove-Item -Recurse -Force $dlDir -ErrorAction SilentlyContinue
+          }
+      - name: Start local sccache daemon & configure client env (Linux)
+        if: needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true'
+        shell: bash
+        run: |
+          mkdir -p /tmp/sccache-local
+          export SCCACHE_DIR="/tmp/sccache-local"
+          export SCCACHE_IDLE_TIMEOUT="0"
+          export SCCACHE_SERVER_PORT="4226"
+          if [ -z "${SCCACHE_BUCKET:-}" ]; then
+            export SCCACHE_GHA_ENABLED="true"
+          fi
+          if sccache --start-server; then
+            TARGET_DIR="${GITHUB_WORKSPACE}/target"
+            CARGO_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+            REMAP_FLAGS="--remap-path-prefix=${TARGET_DIR}=/workspace/target --remap-path-prefix=${CARGO_DIR}=/cargo"
+            {
+              echo "RUSTC_WRAPPER=sccache"
+              echo "SCCACHE_SERVER_PORT=4226"
+              echo "SCCACHE_DIR=/tmp/sccache-local"
+              if [ -n "${RUSTFLAGS:-}" ]; then
+                echo "RUSTFLAGS=${RUSTFLAGS} ${REMAP_FLAGS}"
+              else
+                echo "RUSTFLAGS=${REMAP_FLAGS}"
+              fi
+            } >> "$GITHUB_ENV"
+          else
+            echo "::warning::sccache --start-server failed on Linux; continuing warm DevBox without sccache."
+          fi
+      - name: Start local sccache daemon & configure client env (Windows)
+        if: needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path "C:\sccache-local" | Out-Null
+          $env:SCCACHE_DIR = "C:\sccache-local"
+          $env:SCCACHE_IDLE_TIMEOUT = "0"
+          $env:SCCACHE_SERVER_PORT = "4226"
+          if (-not $env:SCCACHE_BUCKET) {
+            $env:SCCACHE_GHA_ENABLED = "true"
+          }
+          & sccache --start-server
+          if ($LASTEXITCODE -eq 0) {
+            $targetDir = Join-Path $env:GITHUB_WORKSPACE "target"
+            $cargoDir = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+            $remapFlags = "--remap-path-prefix=$targetDir=/workspace/target --remap-path-prefix=$cargoDir=/cargo"
+            Add-Content -Path $env:GITHUB_ENV -Value "RUSTC_WRAPPER=sccache"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_SERVER_PORT=4226"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=C:\sccache-local"
+            if ($env:RUSTFLAGS) {
+              Add-Content -Path $env:GITHUB_ENV -Value "RUSTFLAGS=$($env:RUSTFLAGS) $remapFlags"
+            } else {
+              Add-Content -Path $env:GITHUB_ENV -Value "RUSTFLAGS=$remapFlags"
+            }
+          } else {
+            Write-Host "::warning::sccache --start-server failed on Windows; continuing warm DevBox without sccache."
+          }
       - name: Run live-devbox control bridge (Linux)
         if: needs.resolve.outputs.os_mode == 'linux'
         working-directory: target
@@ -446,7 +582,6 @@ jobs:
           LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'auto' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           CARGO_INCREMENTAL: 1
-          RUSTC_WRAPPER: ''
         run: python3 ../worker/scripts/live_desktop_bridge.py
       - name: Run live-devbox control bridge (Windows)
         if: needs.resolve.outputs.os_mode == 'windows'
@@ -471,8 +606,37 @@ jobs:
           LIVE_DESKTOP_TRANSPORT: ${{ inputs.transport || github.event.client_payload.transport || 'auto' }}
           RUSTUP_TOOLCHAIN: ${{ needs.resolve.outputs.toolchain }}
           CARGO_INCREMENTAL: 1
-          RUSTC_WRAPPER: ''
         run: python ..\worker\scripts\live_desktop_bridge.py
+      - name: Report sccache stats to step summary (Linux)
+        if: always() && needs.resolve.outputs.os_mode == 'linux' && needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true'
+        shell: bash
+        run: |
+          if command -v sccache >/dev/null 2>&1; then
+            STATS="$(sccache --show-stats 2>&1 || true)"
+            if [ -n "$STATS" ]; then
+              {
+                echo "### sccache Stats (Linux)"
+                echo '```text'
+                echo "$STATS"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - name: Report sccache stats to step summary (Windows)
+        if: always() && needs.resolve.outputs.os_mode == 'windows' && needs.resolve.outputs.setup_rust == 'true' && needs.resolve.outputs.sccache == 'true'
+        shell: pwsh
+        run: |
+          if (Get-Command sccache -ErrorAction SilentlyContinue) {
+            $stats = (& sccache --show-stats 2>&1 | Out-String).Trim()
+            if ($stats) {
+              @(
+                "### sccache Stats (Windows)",
+                '```text',
+                $stats,
+                '```'
+              ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+            }
+          }
       - name: Cleanup ephemeral session assets on exit (Linux)
         if: always() && needs.resolve.outputs.os_mode == 'linux'
         working-directory: target

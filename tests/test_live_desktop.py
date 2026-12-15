@@ -67,7 +67,7 @@ class TestResolveLiveDesktop(unittest.TestCase):
         self.assertTrue(plan["enable_desktop"])
         self.assertTrue(plan["setup_rust"])
         self.assertTrue(plan["cargo_incremental"])
-        self.assertFalse(plan["sccache"])  # sccache disabled when incremental is active
+        self.assertTrue(plan["sccache"])  # layered sccache coexists with CARGO_INCREMENTAL=1
         self.assertTrue(plan["enable_lavapipe"])
         self.assertTrue(plan["enable_vdd"])
         self.assertTrue(plan["nextest"])
@@ -243,11 +243,24 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
         self.assertTrue(body["cargo_incremental"])
 
     def test_exec_strips_sensitive_env_and_enforces_incremental(self) -> None:
-        old_tok = os.environ.get("TARGET_TOKEN")
-        old_wrap = os.environ.get("RUSTC_WRAPPER")
-        old_inc = os.environ.get("CARGO_INCREMENTAL")
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "TARGET_TOKEN",
+                "ACTIONS_RUNTIME_TOKEN",
+                "ACTIONS_CACHE_URL",
+                "SCCACHE_GHA_ENABLED",
+                "RUSTC_WRAPPER",
+                "SCCACHE_SERVER_PORT",
+                "CARGO_INCREMENTAL",
+            )
+        }
         os.environ["TARGET_TOKEN"] = "should_never_reach_child"
+        os.environ["ACTIONS_RUNTIME_TOKEN"] = "rt_secret"
+        os.environ["ACTIONS_CACHE_URL"] = "https://cache.example.invalid"
+        os.environ["SCCACHE_GHA_ENABLED"] = "true"
         os.environ["RUSTC_WRAPPER"] = "sccache"
+        os.environ["SCCACHE_SERVER_PORT"] = "4226"
         os.environ["CARGO_INCREMENTAL"] = "0"
         try:
             code, body = self._req(
@@ -257,16 +270,19 @@ class TestLiveDesktopBridgeServer(unittest.TestCase):
                     "cmd": (
                         "python3 -c \"import os; print("
                         "'TOK=' + os.environ.get('TARGET_TOKEN', '') + '|' + "
+                        "'RT=' + os.environ.get('ACTIONS_RUNTIME_TOKEN', '') + '|' + "
+                        "'GHA=' + os.environ.get('SCCACHE_GHA_ENABLED', '') + '|' + "
                         "'INC=' + os.environ.get('CARGO_INCREMENTAL', '') + '|' + "
-                        "'WRAP=' + os.environ.get('RUSTC_WRAPPER', ''))\""
+                        "'WRAP=' + os.environ.get('RUSTC_WRAPPER', '') + '|' + "
+                        "'PORT=' + os.environ.get('SCCACHE_SERVER_PORT', ''))\""
                     )
                 },
             )
             self.assertEqual(code, 200)
             self.assertEqual(body["exit_code"], 0)
-            self.assertEqual(body["stdout"].strip(), "TOK=|INC=1|WRAP=")
+            self.assertEqual(body["stdout"].strip(), "TOK=|RT=|GHA=|INC=1|WRAP=sccache|PORT=4226")
         finally:
-            for k, old in (("TARGET_TOKEN", old_tok), ("RUSTC_WRAPPER", old_wrap), ("CARGO_INCREMENTAL", old_inc)):
+            for k, old in old_env.items():
                 if old is None:
                     os.environ.pop(k, None)
                 else:

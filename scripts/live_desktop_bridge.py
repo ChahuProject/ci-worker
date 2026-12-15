@@ -3,7 +3,7 @@
 
 Architecture & Security Guardrails:
 - Supports both Linux (ubuntu-24.04, headless or Xvfb+openbox+Lavapipe desktop) and Windows (windows-2025).
-- Enforces CARGO_INCREMENTAL=1 and disables RUSTC_WRAPPER=sccache for persistent incremental builds.
+- Enforces CARGO_INCREMENTAL=1 while preserving allowlisted local sccache client env (RUSTC_WRAPPER, SCCACHE_SERVER_PORT, SCCACHE_DIR) and stripping all server/cloud secrets.
 - Listens strictly on 127.0.0.1:<port> with a cryptographically random Bearer token.
 - Communicates via github-relay (default, zero external deps) or ephemeral cloudflared HTTPS quick tunnel.
 - NEVER prints the tunnel URL or Bearer token to stdout/stderr (safe on public proxy workers).
@@ -89,10 +89,22 @@ SENSITIVE_ENV_EXACT = {
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_CACHE_URL",
+    "ACTIONS_RESULTS_URL",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "LIVE_DESKTOP_TOKEN",
+    "SCCACHE_BUCKET",
+    "SCCACHE_ENDPOINT",
+    "SCCACHE_GHA_ENABLED",
+    "SCCACHE_GHA_CACHE_URL",
+    "SCCACHE_GHA_RUNTIME_TOKEN",
 }
-SENSITIVE_ENV_PREFIXES = ("AWS_", "R2_", "SCCACHE_", "CLOUDFLARE_")
+SENSITIVE_ENV_PREFIXES = ("AWS_", "R2_", "SCCACHE_", "SCCACHE_S3_", "CLOUDFLARE_")
+SCCACHE_CLIENT_ENV_ALLOWLIST = {
+    "RUSTC_WRAPPER",
+    "SCCACHE_SERVER_PORT",
+    "SCCACHE_DIR",
+}
 UA = "ci-worker-live-desktop/2.0"
 
 DEFAULT_EXEC_MAX_BYTES = 32768
@@ -128,13 +140,14 @@ def build_sanitized_env(
     *,
     enforce_incremental: bool = True,
 ) -> dict[str, str]:
-    """Return a copy of os.environ with CI secrets stripped and incremental build env configured."""
+    """Return a copy of os.environ with CI/server secrets stripped while keeping local sccache client env."""
     clean: dict[str, str] = {}
     for k, v in os.environ.items():
         ku = k.upper()
-        if ku in SENSITIVE_ENV_EXACT or ku.startswith(SENSITIVE_ENV_PREFIXES):
+        if ku in SCCACHE_CLIENT_ENV_ALLOWLIST:
+            clean[k] = v
             continue
-        if enforce_incremental and ku == "RUSTC_WRAPPER":
+        if ku in SENSITIVE_ENV_EXACT or ku.startswith(SENSITIVE_ENV_PREFIXES):
             continue
         clean[k] = v
     clean["PYTHONUTF8"] = "1"
@@ -148,14 +161,15 @@ def build_sanitized_env(
     clean.setdefault("NEXTEST_NO_INPUT_HANDLER", "1")
     if enforce_incremental:
         clean["CARGO_INCREMENTAL"] = "1"
-        clean.pop("RUSTC_WRAPPER", None)
     if extra_env:
         for k, v in extra_env.items():
             key_str = str(k)
-            val_str = str(v)
-            if enforce_incremental and key_str.upper() == "RUSTC_WRAPPER" and "sccache" in val_str.lower():
+            ku = key_str.upper()
+            if ku not in SCCACHE_CLIENT_ENV_ALLOWLIST and (
+                ku in SENSITIVE_ENV_EXACT or ku.startswith(SENSITIVE_ENV_PREFIXES)
+            ):
                 continue
-            clean[key_str] = val_str
+            clean[key_str] = str(v)
     return clean
 
 

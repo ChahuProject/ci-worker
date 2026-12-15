@@ -4,7 +4,7 @@
 Guardrails:
 - NEVER writes GitHub Commit Statuses to TARGET_REPO.
 - Supports both Linux (ubuntu-24.04) and Windows (windows-2025) runners.
-- Enforces CARGO_INCREMENTAL=1 and disables sccache during persistent devbox builds.
+- Enforces CARGO_INCREMENTAL=1 with layered sccache coexistence (third-party crates hit sccache while workspace crates use local incremental builds).
 - Enforces bounded idle timeout (15..180 min, default 45; values <15 clamped to 15) and soft max duration (5..345 min, default 330).
 - Rejects any non-empty startup_cmd so warm DevBox stays a thin-entry fast boot (all builds/tests run inside the session via `acquire -> exec`).
 """
@@ -110,6 +110,8 @@ def resolve_live_desktop_plan(
     max_duration_minutes: str | int | None = DEFAULT_MAX_DURATION_MINUTES,
     startup_cmd: str = "",
     has_cargo_toml: bool = False,
+    cache_base_repo: str = "",
+    cache_base_tag: str = "",
 ) -> dict:
     """Resolve live-devbox / live-desktop workflow inputs and optional [[job]] preset into a run plan."""
     validate_startup_cmd(startup_cmd)
@@ -194,12 +196,27 @@ def resolve_live_desktop_plan(
             str(preset.get("cache_shared_key") or ""),
         )
     else:
-        cache_shared_key = f"{repo_hash}-live-devbox-{resolved_os}"
+        cache_shared_key = f"{repo_hash}-{resolved_os}"
 
     rust_cache = bool(setup_rust_bool and (preset.get("rust_cache", True) if preset else True))
-    # Persistent devbox sessions enforce CARGO_INCREMENTAL=1 and disable sccache during builds
-    sccache = False if incremental_bool else bool(
-        setup_rust_bool and (preset.get("sccache", False) if preset else False)
+    # Layered caching: third-party crates hit sccache while workspace crates keep CARGO_INCREMENTAL=1.
+    # Default sccache=True whenever setup_rust is enabled, unless the preset explicitly disables it.
+    if not setup_rust_bool:
+        sccache = False
+    elif preset and "sccache" in preset:
+        sccache = parse_bool_flag(preset.get("sccache"), default=True)
+    else:
+        sccache = True
+
+    resolved_cache_base_repo = (
+        (cache_base_repo or "").strip()
+        or (str(preset.get("cache_base_repo") or "").strip() if preset else "")
+        or str((cfg or {}).get("cache_base_repo") or "").strip()
+    )
+    resolved_cache_base_tag = (
+        (cache_base_tag or "").strip()
+        or (str(preset.get("cache_base_tag") or "").strip() if preset else "")
+        or str((cfg or {}).get("cache_base_tag") or "").strip()
     )
     nextest = bool(setup_rust_bool and (preset.get("nextest", False) if preset else False))
     extra_caches = resolve_extra_caches(preset.get("extra_cache") if preset else [])
@@ -228,6 +245,8 @@ def resolve_live_desktop_plan(
         "job_timeout_minutes": job_timeout_minutes,
         "rust_cache": rust_cache,
         "cache_shared_key": cache_shared_key,
+        "cache_base_repo": resolved_cache_base_repo,
+        "cache_base_tag": resolved_cache_base_tag,
         "sccache": sccache,
         "nextest": nextest,
         "submodules": submodules_checkout,
@@ -261,6 +280,8 @@ def main() -> int:
     in_idle_min = os.environ.get("IN_IDLE_TIMEOUT_MINUTES", "").strip()
     in_max_dur_min = os.environ.get("IN_MAX_DURATION_MINUTES", "").strip()
     in_startup_cmd = os.environ.get("IN_STARTUP_CMD", "").strip()
+    in_cache_base_repo = os.environ.get("IN_CACHE_BASE_REPO", "").strip()
+    in_cache_base_tag = os.environ.get("IN_CACHE_BASE_TAG", "").strip()
     run_url = os.environ.get("RUN_URL", "").strip()
 
     default_branch = fetch_default_branch(token, repo)
@@ -288,6 +309,8 @@ def main() -> int:
         max_duration_minutes=in_max_dur_min or DEFAULT_MAX_DURATION_MINUTES,
         startup_cmd=in_startup_cmd,
         has_cargo_toml=has_cargo_toml,
+        cache_base_repo=in_cache_base_repo,
+        cache_base_tag=in_cache_base_tag,
     )
 
     toolchain = detect_toolchain(token, repo, sha, cfg or {}) if plan["setup_rust"] else ""
@@ -311,6 +334,8 @@ def main() -> int:
         "submodules": plan["submodules"],
         "rust_cache": "true" if plan["rust_cache"] else "false",
         "cache_shared_key": plan["cache_shared_key"],
+        "cache_base_repo": plan["cache_base_repo"],
+        "cache_base_tag": plan["cache_base_tag"],
         "sccache": "true" if plan["sccache"] else "false",
         "nextest": "true" if plan["nextest"] else "false",
         "run_url": run_url,
