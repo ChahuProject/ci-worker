@@ -339,6 +339,21 @@ jobs:
           Invoke-WebRequest -Uri 'https://get.nexte.st/latest/windows' -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $binDir -Force
 
+      - name: Restore repo Windows setup cache
+        if: hashFiles('target/scripts/setup-win-*.ps1') != ''
+        uses: actions/cache@v4
+        with:
+          path: target/.ci-cache
+          key: ${{ needs.check-watermark.outputs.slug }}-sweep-win-env-${{ hashFiles('target/scripts/setup-win-*.ps1') }}
+          restore-keys: |
+            ${{ needs.check-watermark.outputs.slug }}-sweep-win-env-
+
+      - name: Run repo Windows setup commands
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python worker/scripts/run_sweep_win_setup.py --target-dir target
+
       - name: Run Windows full tests
         working-directory: target
         shell: pwsh
@@ -347,7 +362,7 @@ jobs:
           SCCACHE_GHA_ENABLED: "true"
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo nextest run --workspace --profile ci
+          cargo nextest run --workspace --profile ci --no-fail-fast
 
   finalize:
     name: finalize-watermark-and-issue
