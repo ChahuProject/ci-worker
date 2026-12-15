@@ -1,0 +1,422 @@
+name: Scheduled Full Sweep (Private Repo Proxy)
+
+# 私有仓库高频定时全量巡检代理工作流（由各组织公开 `<org>/ci-worker` 零差异 Fork 自动运行）：
+# - 每 30 分钟巡检 `secrets.TARGET_REPO` 默认分支；若无 `TARGET_REPO`（如上游模板仓自身）直接跳过。
+# - 5 秒轻量哨兵比对默认分支 HEAD 与本代理仓变量 `CI_FULL_GREEN_SHA`；无新提交零开销退出。
+# - 有新提交时按目标仓 `.pengj-templates/test-partitions.toml` 展开全部分区与分片，并行跑完 Linux + Windows 全量（含 slow/gui/e2e）。
+# - 全绿推进 `CI_FULL_GREEN_SHA` 并自动关闭目标仓 `ci:main-red` 追踪 Issue；失败则在目标仓创建或原地更新唯一 `ci:main-red` Issue。
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force full sweep even if default branch HEAD matches CI_FULL_GREEN_SHA"
+        required: false
+        type: boolean
+        default: false
+      run_windows:
+        description: "Also run full Windows sweep in parallel"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: scheduled-full-sweep-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+  CARGO_TERM_QUIET: "true"
+  CARGO_TERM_PROGRESS_WHEN: never
+  NEXTEST_STATUS_LEVEL: slow
+  NEXTEST_SHOW_PROGRESS: none
+  RUST_BACKTRACE: 1
+
+jobs:
+  check-watermark:
+    name: check-watermark
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      target_repo: ${{ steps.gate.outputs.target_repo }}
+      default_branch: ${{ steps.gate.outputs.default_branch }}
+      head_sha: ${{ steps.gate.outputs.head_sha }}
+      last_green_sha: ${{ steps.gate.outputs.last_green_sha }}
+      slug: ${{ steps.meta.outputs.slug }}
+      toolchain: ${{ steps.meta.outputs.toolchain }}
+      has_submodules: ${{ steps.meta.outputs.has_submodules }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_matrix: ${{ steps.plan.outputs.has_matrix }}
+    steps:
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Check Green Watermark (CI_FULL_GREEN_SHA)
+        id: gate
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          FORCE: ${{ inputs.force || false }}
+          VAR_SHA: ${{ vars.CI_FULL_GREEN_SHA }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_REPO" ] || [ -z "$GH_TOKEN" ]; then
+            echo "TARGET_REPO or target token not configured; skipping scheduled sweep."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          DEFAULT_BRANCH="$(gh api "repos/${TARGET_REPO}" --jq '.default_branch')"
+          HEAD_SHA="$(gh api "repos/${TARGET_REPO}/commits/${DEFAULT_BRANCH}" --jq '.sha')"
+          LAST_GREEN="${VAR_SHA:-}"
+          echo "target_repo=${TARGET_REPO}" >> "$GITHUB_OUTPUT"
+          echo "default_branch=${DEFAULT_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "last_green_sha=${LAST_GREEN}" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && [ -n "$LAST_GREEN" ] && [ "$HEAD_SHA" = "$LAST_GREEN" ]; then
+            echo "${TARGET_REPO}@${DEFAULT_BRANCH} (${HEAD_SHA}) matches CI_FULL_GREEN_SHA; skipping full sweep."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commits detected on ${TARGET_REPO}@${DEFAULT_BRANCH} (${LAST_GREEN:-<none>} -> ${HEAD_SHA}); scheduling full sweep."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout target repo metadata for partition planning
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          ref: ${{ steps.gate.outputs.head_sha }}
+          path: target
+          fetch-depth: 1
+
+      - name: Resolve slug, toolchain & submodules
+        id: meta
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+        run: |
+          set -euo pipefail
+          SLUG="${TARGET_REPO#*/}"
+          TOOLCHAIN=""
+          if [ -f target/rust-toolchain.toml ]; then
+            TOOLCHAIN="$(python3 -c 'import tomllib; print(tomllib.load(open("target/rust-toolchain.toml","rb")).get("toolchain",{}).get("channel",""))' 2>/dev/null || true)"
+          fi
+          TOOLCHAIN="${TOOLCHAIN:-stable}"
+          HAS_SUB="false"
+          if [ -f target/.gitmodules ]; then
+            HAS_SUB="true"
+          fi
+          echo "slug=${SLUG}" >> "$GITHUB_OUTPUT"
+          echo "toolchain=${TOOLCHAIN}" >> "$GITHUB_OUTPUT"
+          echo "has_submodules=${HAS_SUB}" >> "$GITHUB_OUTPUT"
+
+      - name: Build full test partition matrix
+        id: plan
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
+          export PATH="$HOME/.local/bin:$PATH"
+          MATRIX="$(pengj-templates-cli test-part plan --dir target --force-all --format gha-matrix)"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          COUNT="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1]).get("include",[])))' "$MATRIX")"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has_matrix=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_matrix=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sweep-linux:
+    name: sweep-linux-${{ matrix.name }}
+    needs: check-watermark
+    if: needs.check-watermark.outputs.should_run == 'true' && needs.check-watermark.outputs.has_matrix == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.check-watermark.outputs.matrix) }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          ref: ${{ needs.check-watermark.outputs.head_sha }}
+          submodules: ${{ needs.check-watermark.outputs.has_submodules == 'true' && 'recursive' || 'false' }}
+          path: target
+
+      - name: Scrub git credentials from target checkout
+        shell: bash
+        run: python3 -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+
+      - name: Install partition apt dependencies
+        if: matrix.apt_packages != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ${{ matrix.apt_packages }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.check-watermark.outputs.toolchain }}
+
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ needs.check-watermark.outputs.slug }}-sweep-linux-${{ matrix.partition }}
+          save-if: "true"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Install cargo-nextest & pengj-templates-cli
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+          curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run full partition tests
+        working-directory: target
+        shell: bash
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.shard_arg }}" ]; then
+            pengj-templates-cli test-part run --dir . --partition "${{ matrix.partition }}" --profile ci --with-doc -- ${{ matrix.shard_arg }}
+          else
+            pengj-templates-cli test-part run --dir . --partition "${{ matrix.partition }}" --profile ci --with-doc
+          fi
+
+  sweep-windows:
+    name: sweep-windows-full
+    needs: check-watermark
+    if: needs.check-watermark.outputs.should_run == 'true' && inputs.run_windows != false
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: pwsh
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if ($env:APP_ID -and $env:APP_KEY) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=true"
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "enabled=false"
+          }
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          ref: ${{ needs.check-watermark.outputs.head_sha }}
+          submodules: ${{ needs.check-watermark.outputs.has_submodules == 'true' && 'recursive' || 'false' }}
+          path: target
+
+      - name: Scrub git credentials from target checkout
+        shell: pwsh
+        run: python -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.check-watermark.outputs.toolchain }}
+
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ needs.check-watermark.outputs.slug }}-sweep-windows
+          save-if: "true"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Install cargo-nextest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = Join-Path ($env:CARGO_HOME ?? (Join-Path $env:USERPROFILE '.cargo')) 'bin'
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          $zip = Join-Path $env:TEMP 'cargo-nextest.zip'
+          Invoke-WebRequest -Uri 'https://get.nexte.st/latest/windows' -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $binDir -Force
+
+      - name: Run Windows full tests
+        working-directory: target
+        shell: pwsh
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo nextest run --workspace --profile ci
+
+  finalize:
+    name: finalize-watermark-and-issue
+    needs: [check-watermark, sweep-linux, sweep-windows]
+    if: always() && needs.check-watermark.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Update CI_FULL_GREEN_SHA and sync regression issue on TARGET_REPO
+        shell: bash
+        env:
+          PROXY_TOKEN: ${{ github.token }}
+          PROXY_REPO: ${{ github.repository }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          HEAD_SHA: ${{ needs.check-watermark.outputs.head_sha }}
+          LAST_GREEN: ${{ needs.check-watermark.outputs.last_green_sha }}
+          LINUX_RES: ${{ needs.sweep-linux.result }}
+          WIN_RES: ${{ needs.sweep-windows.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          OK="true"
+          if [ "$LINUX_RES" != "success" ] && [ "$LINUX_RES" != "skipped" ]; then OK="false"; fi
+          if [ "$WIN_RES" != "success" ] && [ "$WIN_RES" != "skipped" ]; then OK="false"; fi
+
+          EXISTING="$(GH_TOKEN="$TARGET_TOKEN" gh issue list --repo "$TARGET_REPO" --label "ci:main-red" --state open --json number --jq '.[0].number // empty' || true)"
+
+          if [ "$OK" = "true" ]; then
+            GH_TOKEN="$PROXY_TOKEN" gh variable set CI_FULL_GREEN_SHA --repo "$PROXY_REPO" --body "$HEAD_SHA" || echo "::warning::Unable to write CI_FULL_GREEN_SHA on ${PROXY_REPO}"
+            if [ -n "$EXISTING" ]; then
+              GH_TOKEN="$TARGET_TOKEN" gh issue close "$EXISTING" --repo "$TARGET_REPO" --comment "Scheduled Full Sweep passed at \`${HEAD_SHA:0:12}\` (${RUN_URL}). Watermark \`CI_FULL_GREEN_SHA\` updated."
+            fi
+            exit 0
+          fi
+
+          GH_TOKEN="$TARGET_TOKEN" gh label create "ci:main-red" --repo "$TARGET_REPO" --color "D93F0B" --description "Default branch failed scheduled full sweep" 2>/dev/null || true
+          RANGE_TEXT=""
+          if [ -n "$LAST_GREEN" ]; then
+            RANGE_TEXT="$(GH_TOKEN="$TARGET_TOKEN" gh api "repos/${TARGET_REPO}/compare/${LAST_GREEN}...${HEAD_SHA}" --jq '.commits[] | "- `" + .sha[0:8] + "` " + (.commit.message | split("\n")[0])' 2>/dev/null || true)"
+          fi
+          BODY=$(cat <<EOF
+          定时全量巡检（Scheduled Full Sweep）在默认分支 \`${HEAD_SHA:0:12}\` 失败。
+
+          - **运行链接**：${RUN_URL}
+          - **Linux 全量结果**：\`${LINUX_RES}\`
+          - **Windows 全量结果**：\`${WIN_RES}\`
+          - **上次绿灯水位线**：\`${LAST_GREEN:-<none>}\`
+
+          ### 嫌疑提交区间（\`${LAST_GREEN:-<init>}..${HEAD_SHA:0:12}\`）
+          ${RANGE_TEXT:-（无法自动获取对比区间，请查看 Run 日志）}
+          EOF
+          )
+          if [ -n "$EXISTING" ]; then
+            GH_TOKEN="$TARGET_TOKEN" gh issue edit "$EXISTING" --repo "$TARGET_REPO" --body "$BODY"
+          else
+            GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): 主分支定时全量巡检失败" --label "ci:main-red" --body "$BODY"
+          fi
+          exit 1

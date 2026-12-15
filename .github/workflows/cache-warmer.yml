@@ -1,0 +1,209 @@
+name: Cache Warmer (Private Repo Proxy)
+
+# 私有仓库公共依赖基线预热代理工作流（由各组织公开 `<org>/ci-worker` 自动运行）：
+# - 每 6 小时巡检 `secrets.TARGET_REPO` 默认分支的 `Cargo.lock` + `rust-toolchain.toml` 哈希。
+# - 未变化时 5 秒退出；变化时自动预热 Linux 与 Windows 的 `rust-cache` + `sccache` 缓存供热机复用。
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force warming even when Cargo.lock hash is unchanged"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: cache-warmer-${{ github.repository }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  SCCACHE_GHA_ENABLED: "true"
+  CARGO_TERM_COLOR: always
+  CARGO_TERM_QUIET: "true"
+  CARGO_TERM_PROGRESS_WHEN: never
+
+jobs:
+  check-lock:
+    name: check-cargo-lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      lock_hash: ${{ steps.gate.outputs.lock_hash }}
+      head_sha: ${{ steps.gate.outputs.head_sha }}
+      slug: ${{ steps.gate.outputs.slug }}
+      toolchain: ${{ steps.meta.outputs.toolchain }}
+      has_submodules: ${{ steps.meta.outputs.has_submodules }}
+    steps:
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Compare Cargo.lock & rust-toolchain.toml blob SHA
+        id: gate
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          FORCE: ${{ inputs.force || false }}
+          VAR_HASH: ${{ vars.CI_CACHE_WARMER_LOCK_SHA }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_REPO" ] || [ -z "$GH_TOKEN" ]; then
+            echo "TARGET_REPO or token not configured; skipping cache warmer."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          DEFAULT_BRANCH="$(gh api "repos/${TARGET_REPO}" --jq '.default_branch')"
+          HEAD_SHA="$(gh api "repos/${TARGET_REPO}/commits/${DEFAULT_BRANCH}" --jq '.sha')"
+          LOCK_SHA="$(gh api "repos/${TARGET_REPO}/contents/Cargo.lock?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || echo 'none')"
+          TC_SHA="$(gh api "repos/${TARGET_REPO}/contents/rust-toolchain.toml?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || echo 'none')"
+          COMBINED="${LOCK_SHA}:${TC_SHA}"
+          echo "slug=${TARGET_REPO#*/}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "lock_hash=${COMBINED}" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && [ -n "${VAR_HASH:-}" ] && [ "$COMBINED" = "$VAR_HASH" ]; then
+            echo "Cargo.lock & rust-toolchain.toml unchanged (${COMBINED}); skipping cache warm."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Lock/toolchain changed (${VAR_HASH:-<none>} -> ${COMBINED}); warming caches."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve toolchain & submodules
+        id: meta
+        if: steps.gate.outputs.should_run == 'true'
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          TC_RAW="$(gh api "repos/${TARGET_REPO}/contents/rust-toolchain.toml?ref=${HEAD_SHA}" --jq '.content' 2>/dev/null | base64 -d || true)"
+          TOOLCHAIN="$(python3 -c 'import sys, tomllib; raw=sys.stdin.read(); print(tomllib.loads(raw).get("toolchain",{}).get("channel","")) if raw.strip() else print("")' <<< "$TC_RAW" 2>/dev/null || true)"
+          HAS_SUB="$(gh api "repos/${TARGET_REPO}/contents/.gitmodules?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || true)"
+          echo "toolchain=${TOOLCHAIN:-stable}" >> "$GITHUB_OUTPUT"
+          echo "has_submodules=$([ -n "$HAS_SUB" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  warm:
+    name: warm-${{ matrix.os }}
+    needs: check-lock
+    if: needs.check-lock.outputs.should_run == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+          - os: windows
+            runner: windows-2025
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout target repo
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.TARGET_REPO }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          ref: ${{ needs.check-lock.outputs.head_sha }}
+          submodules: ${{ needs.check-lock.outputs.has_submodules == 'true' && 'recursive' || 'false' }}
+          path: target
+
+      - name: Scrub git credentials from target checkout
+        shell: bash
+        run: python3 -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.check-lock.outputs.toolchain }}
+
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target
+          shared-key: ${{ needs.check-lock.outputs.slug }}-warm-${{ matrix.os }}
+          save-if: "true"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Warm dependency compilation cache
+        working-directory: target
+        shell: bash
+        env:
+          RUSTC_WRAPPER: sccache
+        run: cargo check --workspace --all-targets
+
+  record-hash:
+    name: record-lock-hash
+    needs: [check-lock, warm]
+    if: needs.check-lock.outputs.should_run == 'true' && needs.warm.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Save CI_CACHE_WARMER_LOCK_SHA
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LOCK_HASH: ${{ needs.check-lock.outputs.lock_hash }}
+        run: gh variable set CI_CACHE_WARMER_LOCK_SHA --repo "$REPO" --body "$LOCK_HASH" || true
