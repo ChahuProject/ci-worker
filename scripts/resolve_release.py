@@ -36,7 +36,7 @@ DEFAULT_DELTA_WINDOW = 3
 DEFAULT_DELTA_PATCH_THRESHOLD = 0.70
 DEFAULT_DELTA_COMPRESSION = "lz"
 DEFAULT_DELTA_MANIFEST_PREFIX = "update-manifest"
-DEFAULT_DELTA_UPDATER_REPO = "https://github.com/pengjiaxusz/pengj-updater.git"
+DEFAULT_DELTA_UPDATER_REPO = "https://github.com/unbound-ui/unbound-updater.git"
 DEFAULT_DELTA_UPDATER_REV = "main"
 
 

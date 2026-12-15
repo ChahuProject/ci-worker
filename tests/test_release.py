@@ -221,7 +221,7 @@ class TestResolveRelease(unittest.TestCase):
         self.assertEqual(default_cfg["immutable_components"], [])
         self.assertEqual(default_cfg["delta_targets"], [])
         self.assertEqual(default_cfg["manifest_prefix"], "update-manifest")
-        self.assertEqual(default_cfg["updater_repo"], "https://github.com/pengjiaxusz/pengj-updater.git")
+        self.assertEqual(default_cfg["updater_repo"], "https://github.com/unbound-ui/unbound-updater.git")
         self.assertEqual(default_cfg["updater_rev"], "main")
 
         custom_cfg = resolve_release.resolve_delta_config({
