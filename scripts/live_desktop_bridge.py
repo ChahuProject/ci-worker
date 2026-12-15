@@ -104,6 +104,7 @@ SCCACHE_CLIENT_ENV_ALLOWLIST = {
     "RUSTC_WRAPPER",
     "SCCACHE_SERVER_PORT",
     "SCCACHE_DIR",
+    "SCCACHE_ALLOW_INCREMENTAL",
 }
 UA = "ci-worker-live-desktop/2.0"
 
@@ -161,6 +162,7 @@ def build_sanitized_env(
     clean.setdefault("NEXTEST_NO_INPUT_HANDLER", "1")
     if enforce_incremental:
         clean["CARGO_INCREMENTAL"] = "1"
+        clean.setdefault("SCCACHE_ALLOW_INCREMENTAL", "1")
     if extra_env:
         for k, v in extra_env.items():
             key_str = str(k)

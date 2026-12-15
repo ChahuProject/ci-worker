@@ -522,6 +522,7 @@ jobs:
               echo "RUSTC_WRAPPER=sccache"
               echo "SCCACHE_SERVER_PORT=4226"
               echo "SCCACHE_DIR=/tmp/sccache-local"
+              echo "SCCACHE_ALLOW_INCREMENTAL=1"
               if [ -n "${RUSTFLAGS:-}" ]; then
                 echo "RUSTFLAGS=${RUSTFLAGS} ${REMAP_FLAGS}"
               else
@@ -551,6 +552,7 @@ jobs:
             Add-Content -Path $env:GITHUB_ENV -Value "RUSTC_WRAPPER=sccache"
             Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_SERVER_PORT=4226"
             Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_DIR=C:\sccache-local"
+            Add-Content -Path $env:GITHUB_ENV -Value "SCCACHE_ALLOW_INCREMENTAL=1"
             if ($env:RUSTFLAGS) {
               Add-Content -Path $env:GITHUB_ENV -Value "RUSTFLAGS=$($env:RUSTFLAGS) $remapFlags"
             } else {
