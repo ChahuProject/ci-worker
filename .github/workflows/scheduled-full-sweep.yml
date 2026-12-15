@@ -85,6 +85,8 @@ jobs:
         shell: bash
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           FORCE: ${{ inputs.force || false }}
           VAR_SHA: ${{ vars.CI_FULL_GREEN_SHA }}
@@ -98,12 +100,19 @@ jobs:
           DEFAULT_BRANCH="$(gh api "repos/${TARGET_REPO}" --jq '.default_branch')"
           HEAD_SHA="$(gh api "repos/${TARGET_REPO}/commits/${DEFAULT_BRANCH}" --jq '.sha')"
           LAST_GREEN="${VAR_SHA:-}"
+          if [ -z "$LAST_GREEN" ]; then
+            CACHE_KEY="$(GH_TOKEN="$PROXY_TOKEN" gh api "repos/${PROXY_REPO}/actions/caches?key=ci-full-green-&sort=last_accessed_at&direction=desc&per_page=1" --jq '.actions_caches[0].key // empty' 2>/dev/null || true)"
+            if [[ "$CACHE_KEY" == ci-full-green-* ]]; then
+              LAST_GREEN="${CACHE_KEY#ci-full-green-}"
+            fi
+          fi
+          EXACT_CACHE_COUNT="$(GH_TOKEN="$PROXY_TOKEN" gh api "repos/${PROXY_REPO}/actions/caches?key=ci-full-green-${HEAD_SHA}" --jq '.total_count // 0' 2>/dev/null || echo 0)"
           echo "target_repo=${TARGET_REPO}" >> "$GITHUB_OUTPUT"
           echo "default_branch=${DEFAULT_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
           echo "last_green_sha=${LAST_GREEN}" >> "$GITHUB_OUTPUT"
-          if [ "$FORCE" != "true" ] && [ -n "$LAST_GREEN" ] && [ "$HEAD_SHA" = "$LAST_GREEN" ]; then
-            echo "${TARGET_REPO}@${DEFAULT_BRANCH} (${HEAD_SHA}) matches CI_FULL_GREEN_SHA; skipping full sweep."
+          if [ "$FORCE" != "true" ] && { { [ -n "$LAST_GREEN" ] && [ "$HEAD_SHA" = "$LAST_GREEN" ]; } || [ "$EXACT_CACHE_COUNT" -gt 0 ]; }; then
+            echo "${TARGET_REPO}@${DEFAULT_BRANCH} (${HEAD_SHA}) matches green watermark; skipping full sweep."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           else
             echo "New commits detected on ${TARGET_REPO}@${DEFAULT_BRANCH} (${LAST_GREEN:-<none>} -> ${HEAD_SHA}); scheduling full sweep."
@@ -370,6 +379,7 @@ jobs:
           owner: ${{ github.repository_owner }}
 
       - name: Update CI_FULL_GREEN_SHA and sync regression issue on TARGET_REPO
+        id: sync
         shell: bash
         env:
           PROXY_TOKEN: ${{ github.token }}
@@ -378,25 +388,31 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           HEAD_SHA: ${{ needs.check-watermark.outputs.head_sha }}
           LAST_GREEN: ${{ needs.check-watermark.outputs.last_green_sha }}
+          CHECK_RES: ${{ needs.check-watermark.result }}
           LINUX_RES: ${{ needs.sweep-linux.result }}
           WIN_RES: ${{ needs.sweep-windows.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           OK="true"
+          if [ "$CHECK_RES" != "success" ]; then OK="false"; fi
           if [ "$LINUX_RES" != "success" ] && [ "$LINUX_RES" != "skipped" ]; then OK="false"; fi
           if [ "$WIN_RES" != "success" ] && [ "$WIN_RES" != "skipped" ]; then OK="false"; fi
+          if [ "$LINUX_RES" = "skipped" ] && [ "$WIN_RES" = "skipped" ]; then OK="false"; fi
 
           EXISTING="$(GH_TOKEN="$TARGET_TOKEN" gh issue list --repo "$TARGET_REPO" --label "ci:main-red" --state open --json number --jq '.[0].number // empty' || true)"
 
           if [ "$OK" = "true" ]; then
-            GH_TOKEN="$PROXY_TOKEN" gh variable set CI_FULL_GREEN_SHA --repo "$PROXY_REPO" --body "$HEAD_SHA" || echo "::warning::Unable to write CI_FULL_GREEN_SHA on ${PROXY_REPO}"
+            printf '%s\n' "$HEAD_SHA" > .ci-full-green-sha
+            echo "sweep_ok=true" >> "$GITHUB_OUTPUT"
+            GH_TOKEN="$TARGET_TOKEN" gh variable set CI_FULL_GREEN_SHA --repo "$PROXY_REPO" --body "$HEAD_SHA" 2>/dev/null || GH_TOKEN="$PROXY_TOKEN" gh variable set CI_FULL_GREEN_SHA --repo "$PROXY_REPO" --body "$HEAD_SHA" 2>/dev/null || true
             if [ -n "$EXISTING" ]; then
-              GH_TOKEN="$TARGET_TOKEN" gh issue close "$EXISTING" --repo "$TARGET_REPO" --comment "Scheduled Full Sweep passed at \`${HEAD_SHA:0:12}\` (${RUN_URL}). Watermark \`CI_FULL_GREEN_SHA\` updated."
+              GH_TOKEN="$TARGET_TOKEN" gh issue close "$EXISTING" --repo "$TARGET_REPO" --comment "Scheduled Full Sweep passed at \`${HEAD_SHA:0:12}\` (${RUN_URL}). Watermark updated."
             fi
             exit 0
           fi
 
+          echo "sweep_ok=false" >> "$GITHUB_OUTPUT"
           GH_TOKEN="$TARGET_TOKEN" gh label create "ci:main-red" --repo "$TARGET_REPO" --color "D93F0B" --description "Default branch failed scheduled full sweep" 2>/dev/null || true
           RANGE_TEXT=""
           if [ -n "$LAST_GREEN" ]; then
@@ -406,6 +422,7 @@ jobs:
           定时全量巡检（Scheduled Full Sweep）在默认分支 \`${HEAD_SHA:0:12}\` 失败。
 
           - **运行链接**：${RUN_URL}
+          - **规划/水位线检查**：\`${CHECK_RES}\`
           - **Linux 全量结果**：\`${LINUX_RES}\`
           - **Windows 全量结果**：\`${WIN_RES}\`
           - **上次绿灯水位线**：\`${LAST_GREEN:-<none>}\`
@@ -417,6 +434,23 @@ jobs:
           if [ -n "$EXISTING" ]; then
             GH_TOKEN="$TARGET_TOKEN" gh issue edit "$EXISTING" --repo "$TARGET_REPO" --body "$BODY"
           else
-            GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): 主分支定时全量巡检失败" --label "ci:main-red" --body "$BODY"
+            ISSUE_URL="$(GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): 主分支定时全量巡检失败" --label "ci:main-red" --assignee pengjiaxusz --body "$BODY" 2>/dev/null || GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): 主分支定时全量巡检失败" --label "ci:main-red" --body "$BODY")"
+            ISSUE_NUM="${ISSUE_URL##*/}"
+            if [ -n "$ISSUE_NUM" ]; then
+              OWNER="${TARGET_REPO%%/*}"
+              NAME="${TARGET_REPO#*/}"
+              PROJ_ID="$(GH_TOKEN="$TARGET_TOKEN" gh api graphql -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){projectsV2(first:1){nodes{id}}}}' -f o="$OWNER" -f n="$NAME" --jq '.data.repository.projectsV2.nodes[0].id // empty' 2>/dev/null || true)"
+              NODE_ID="$(GH_TOKEN="$TARGET_TOKEN" gh api "repos/${TARGET_REPO}/issues/${ISSUE_NUM}" --jq '.node_id // empty' 2>/dev/null || true)"
+              if [ -n "$PROJ_ID" ] && [ -n "$NODE_ID" ]; then
+                GH_TOKEN="$TARGET_TOKEN" gh api graphql -f query='mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}' -f p="$PROJ_ID" -f c="$NODE_ID" >/dev/null 2>&1 || true
+              fi
+            fi
           fi
           exit 1
+
+      - name: Persist green watermark cache
+        if: steps.sync.outputs.sweep_ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ci-full-green-sha
+          key: ci-full-green-${{ needs.check-watermark.outputs.head_sha }}
