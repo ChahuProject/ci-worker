@@ -2192,6 +2192,97 @@ def parse_ttl_seconds(raw: str | int) -> int:
     return total
 
 
+def _extract_lease_fields(data: dict | None, *, now: float | None = None) -> tuple[str | None, int | None]:
+    """Extract (lease_owner, lease_remaining_sec) from a bridge response or status dict."""
+    if not isinstance(data, dict):
+        return None, None
+    has_owner = "lease_owner" in data
+    has_rem = "lease_remaining_sec" in data and data.get("lease_remaining_sec") is not None
+    has_exp = "lease_expires_at" in data and data.get("lease_expires_at") is not None
+    if not (has_owner or has_rem or has_exp):
+        return None, None
+
+    owner = str(data.get("lease_owner") or "") if has_owner else None
+    remaining: int | None = None
+    if has_rem:
+        try:
+            remaining = max(0, int(data["lease_remaining_sec"]))
+        except (TypeError, ValueError):
+            remaining = None
+    elif has_exp:
+        try:
+            exp = int(data["lease_expires_at"])
+            now_ts = time.time() if now is None else float(now)
+            remaining = max(0, int(exp - now_ts)) if exp > 0 else 0
+        except (TypeError, ValueError):
+            remaining = None
+    return owner, remaining
+
+
+def _can_query_direct_bridge_status(hs: dict | None) -> bool:
+    """True only when /status can be queried over direct HTTP without any GitHub REST API calls."""
+    if not isinstance(hs, dict):
+        return False
+    if hs.get("cloudflared_blocked"):
+        return False
+    url = str(hs.get("url") or "").strip()
+    if not url:
+        return False
+    transport = str(hs.get("transport") or "cloudflared").strip().lower()
+    return transport == "cloudflared"
+
+
+def _resolve_sync_exec_lease_info(
+    parsed: dict | None,
+    hs: dict | None,
+    *,
+    repo: str = "",
+    gh_token: str = "",
+    now: float | None = None,
+) -> tuple[str | None, int | None]:
+    """Resolve (lease_owner, lease_remaining_sec) from sync-exec payload, lightweight direct /status, or handshake."""
+    owner, remaining = _extract_lease_fields(parsed, now=now)
+    if owner is not None or remaining is not None:
+        return owner, remaining
+
+    if _can_query_direct_bridge_status(hs):
+        try:
+            direct_hs = {**hs, "relay_fallback": False}
+            status_raw, _ = call_bridge(
+                direct_hs,
+                "GET",
+                "/status",
+                repo=repo,
+                gh_token=gh_token,
+                timeout=5,
+            )
+            status_obj = json.loads(status_raw.decode("utf-8"))
+            owner, remaining = _extract_lease_fields(status_obj, now=now)
+            if owner is not None or remaining is not None:
+                return owner, remaining
+        except Exception:
+            pass
+
+    return _extract_lease_fields(hs, now=now)
+
+
+def _format_devbox_lease_echo(
+    run_id: str,
+    lease_owner: str | None,
+    lease_remaining_sec: int | None,
+) -> str:
+    """Format compact structured stderr line echoing current devbox lease owner and remaining TTL."""
+    rid = str(run_id or "unknown").strip() or "unknown"
+    if lease_owner is None:
+        owner_disp = "unknown"
+    elif lease_owner == "":
+        owner_disp = "none"
+    else:
+        owner_disp = lease_owner
+    ttl_disp = f"{max(0, int(lease_remaining_sec))}s" if lease_remaining_sec is not None else "unknown"
+    return f"[devbox] run_id={rid} lease_owner={owner_disp} remaining_ttl={ttl_disp}"
+
+
 def _validate_target_repo_arg(repo: str) -> str | None:
     repo_name = repo.split("/", 1)[-1].strip().lower()
     if repo_name == "ci-worker" or repo_name.startswith("ci-worker-"):
@@ -2879,9 +2970,29 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout + 60,
         )
         tail_n = int(getattr(args, "tail", 0) or 0)
-        if tail_n > 0:
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
+        raw_text = raw.decode("utf-8")
+        run_id_str = str(hs.get("run_id") or args.run_id or "")
+        parsed: dict | None = None
+        try:
+            obj = json.loads(raw_text)
+            if isinstance(obj, dict):
+                parsed = obj
+        except Exception:
+            parsed = None
+
+        lease_owner, lease_remaining_sec = _resolve_sync_exec_lease_info(
+            parsed,
+            hs,
+            repo=bridge_repo,
+            gh_token=gh_token,
+        )
+
+        if parsed is not None:
+            if lease_owner is not None and "lease_owner" not in parsed:
+                parsed["lease_owner"] = lease_owner
+            if lease_remaining_sec is not None and "lease_remaining_sec" not in parsed:
+                parsed["lease_remaining_sec"] = lease_remaining_sec
+            if tail_n > 0:
                 for key in ("stdout", "stderr"):
                     val = parsed.get(key)
                     if isinstance(val, str) and val:
@@ -2892,11 +3003,14 @@ def main(argv: list[str] | None = None) -> int:
                                 f"[... truncated {dropped} earlier line(s); showing last {tail_n} ...]\n"
                                 + "".join(lines[-tail_n:])
                             )
-                print(json.dumps(parsed, ensure_ascii=False))
-                return 0
-            except Exception:
-                pass
-        print(raw.decode("utf-8"))
+            print(json.dumps(parsed, ensure_ascii=False))
+        else:
+            print(raw_text)
+
+        print(
+            _format_devbox_lease_echo(run_id_str, lease_owner, lease_remaining_sec),
+            file=sys.stderr,
+        )
         return 0
 
     if args.cmd == "git-sync":

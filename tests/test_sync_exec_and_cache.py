@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
@@ -555,6 +556,242 @@ class TestSubmoduleGitlinkSyncExec(unittest.TestCase):
             exec_cmd = captured["payload"]["exec"]["cmd"]
             self.assertIn(f"git -C submodules/unbound-ui fetch origin {sha2}", exec_cmd)
             self.assertTrue(exec_cmd.endswith(" && cargo check"))
+
+
+class TestSyncExecLeaseEcho(unittest.TestCase):
+    def test_bridge_sync_exec_and_status_include_lease_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_ws, remote_ws, _ = _init_repo_pair(tmp)
+            Path(local_ws, "src", "main.rs").write_text("LEASE_ECHO_TEST\n", encoding="utf-8")
+            delta = client.pack_workspace_delta(local_ws, target_repo="owner/demo")
+
+            state = bridge.BridgeState(
+                workspace_dir=remote_ws,
+                target_repo="owner/demo",
+                bearer_token="secret-bearer",
+                idle_timeout_sec=1200,
+                max_duration_sec=19800,
+                enable_desktop=False,
+            )
+
+            # Unleased state reports empty owner and 0 remaining TTL
+            idle_res = state.run_sync_exec({"exec": {"cmd": "echo idle", "timeout_sec": 30}})
+            self.assertTrue(idle_res["ok"])
+            self.assertEqual(idle_res["lease_owner"], "")
+            self.assertEqual(idle_res["lease_expires_at"], 0)
+            self.assertEqual(idle_res["lease_remaining_sec"], 0)
+
+            # Acquire lease and verify both exec success and sync failure include fresh lease metadata
+            state.pool_acquire({"owner": "agent-e4b", "lease_ttl_sec": 600})
+            snap = state.status_snapshot()
+            self.assertEqual(snap["lease_owner"], "agent-e4b")
+            self.assertGreater(snap["lease_remaining_sec"], 500)
+            self.assertLessEqual(snap["lease_remaining_sec"], 600)
+
+            leased_res = state.run_sync_exec(
+                {"sync": delta, "exec": {"cmd": f"cat {remote_ws}/src/main.rs", "timeout_sec": 30}}
+            )
+            self.assertTrue(leased_res["ok"])
+            self.assertEqual(leased_res["lease_owner"], "agent-e4b")
+            self.assertGreater(leased_res["lease_expires_at"], 0)
+            self.assertGreater(leased_res["lease_remaining_sec"], 500)
+            self.assertLessEqual(leased_res["lease_remaining_sec"], 600)
+
+            bad_res = state.run_sync_exec(
+                {
+                    "sync": {
+                        "action": "workspace_delta",
+                        "patch_gz_b64": base64.b64encode(gzip.compress(b"invalid patch")).decode("ascii"),
+                    },
+                    "exec": {"cmd": "echo nope", "timeout_sec": 30},
+                }
+            )
+            self.assertFalse(bad_res["ok"])
+            self.assertEqual(bad_res["stage"], "sync")
+            self.assertEqual(bad_res["lease_owner"], "agent-e4b")
+            self.assertGreater(bad_res["lease_remaining_sec"], 500)
+
+    def test_cli_sync_exec_echoes_lease_on_stderr_without_corrupting_json_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_ws, _, _ = _init_repo_pair(tmp)
+            calls: list[tuple[str, str]] = []
+
+            def _fake_call_bridge(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+                calls.append((method, path))
+                resp = {
+                    "ok": True,
+                    "stage": "exec",
+                    "exit_code": 0,
+                    "stdout": "line1\nline2\nline3\n",
+                    "stderr": "",
+                    "lease_owner": "agent-e4b",
+                    "lease_expires_at": int(time.time()) + 420,
+                    "lease_remaining_sec": 420,
+                }
+                return json.dumps(resp).encode("utf-8"), "application/json"
+
+            fake_hs = {
+                "run_id": "88888",
+                "registry_repo": "owner/ci-worker",
+                "url": "https://worker.trycloudflare.com",
+                "transport": "cloudflared",
+                "capabilities": {"os": "linux"},
+            }
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(client, "load_gh_token", return_value="tok"),
+                mock.patch.object(client, "_init_client_token_provider", return_value=None),
+                mock.patch.object(client, "load_cached_handshake", return_value=fake_hs),
+                mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "88888",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "--tail",
+                        "2",
+                        "echo ok",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            # Zero extra /status round-trips when bridge already returns lease metadata
+            self.assertEqual(calls, [("POST", "/sync-exec")])
+            parsed_stdout = json.loads(out_buf.getvalue())
+            self.assertTrue(parsed_stdout["ok"])
+            self.assertEqual(parsed_stdout["lease_owner"], "agent-e4b")
+            self.assertEqual(parsed_stdout["lease_remaining_sec"], 420)
+            self.assertIn("line3", parsed_stdout["stdout"])
+            self.assertNotIn("[devbox]", out_buf.getvalue())
+            self.assertEqual(
+                err_buf.getvalue().strip().splitlines()[-1],
+                "[devbox] run_id=88888 lease_owner=agent-e4b remaining_ttl=420s",
+            )
+
+    def test_cli_sync_exec_falls_back_to_direct_status_only_without_github_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_ws, _, _ = _init_repo_pair(tmp)
+            calls: list[tuple[str, str, bool]] = []
+
+            def _fake_call_bridge(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+                calls.append((method, path, bool(hs.get("relay_fallback", True))))
+                if path == "/sync-exec":
+                    return json.dumps({"ok": True, "exit_code": 0, "stdout": "hello\n"}).encode("utf-8"), "application/json"
+                if path == "/status":
+                    return json.dumps(
+                        {
+                            "ok": True,
+                            "lease_owner": "legacy-bridge-owner",
+                            "lease_expires_at": int(time.time()) + 300,
+                        }
+                    ).encode("utf-8"), "application/json"
+                raise AssertionError(f"Unexpected path: {path}")
+
+            # 1) Direct cloudflared transport -> queries lightweight /status with relay_fallback=False
+            direct_hs = {
+                "run_id": "90001",
+                "registry_repo": "owner/ci-worker",
+                "url": "https://worker.trycloudflare.com",
+                "transport": "cloudflared",
+                "capabilities": {"os": "linux"},
+            }
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(client, "load_gh_token", return_value="tok"),
+                mock.patch.object(client, "_init_client_token_provider", return_value=None),
+                mock.patch.object(client, "load_cached_handshake", return_value=direct_hs),
+                mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "90001",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "echo hi",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(calls, [("POST", "/sync-exec", True), ("GET", "/status", False)])
+            parsed = json.loads(out_buf.getvalue())
+            self.assertEqual(parsed["lease_owner"], "legacy-bridge-owner")
+            self.assertGreater(parsed["lease_remaining_sec"], 250)
+            self.assertRegex(
+                err_buf.getvalue().strip().splitlines()[-1],
+                r"^\[devbox\] run_id=90001 lease_owner=legacy-bridge-owner remaining_ttl=\d+s$",
+            )
+
+            # 2) Relay / cloudflared_blocked -> NEVER calls /status (zero extra GitHub REST API calls)
+            calls.clear()
+            relay_hs = {
+                "run_id": "90002",
+                "registry_repo": "owner/ci-worker",
+                "url": "https://blocked.trycloudflare.com",
+                "transport": "cloudflared",
+                "cloudflared_blocked": True,
+                "lease_owner": "hs-owner",
+                "lease_expires_at": int(time.time()) + 180,
+                "capabilities": {"os": "linux"},
+            }
+            out_buf2 = io.StringIO()
+            err_buf2 = io.StringIO()
+            with (
+                mock.patch.object(client, "load_gh_token", return_value="tok"),
+                mock.patch.object(client, "_init_client_token_provider", return_value=None),
+                mock.patch.object(client, "load_cached_handshake", return_value=relay_hs),
+                mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge),
+                redirect_stdout(out_buf2),
+                redirect_stderr(err_buf2),
+            ):
+                rc2 = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "90002",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "echo hi",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(calls, [("POST", "/sync-exec", True)])
+            parsed2 = json.loads(out_buf2.getvalue())
+            self.assertEqual(parsed2["lease_owner"], "hs-owner")
+            self.assertGreater(parsed2["lease_remaining_sec"], 150)
+            self.assertRegex(
+                err_buf2.getvalue().strip().splitlines()[-1],
+                r"^\[devbox\] run_id=90002 lease_owner=hs-owner remaining_ttl=\d+s$",
+            )
+
+    def test_format_devbox_lease_echo_edge_cases(self) -> None:
+        self.assertEqual(
+            client._format_devbox_lease_echo("123", "", 0),
+            "[devbox] run_id=123 lease_owner=none remaining_ttl=0s",
+        )
+        self.assertEqual(
+            client._format_devbox_lease_echo("123", None, None),
+            "[devbox] run_id=123 lease_owner=unknown remaining_ttl=unknown",
+        )
+        self.assertEqual(
+            client._format_devbox_lease_echo("123", "worker-a", -5),
+            "[devbox] run_id=123 lease_owner=worker-a remaining_ttl=0s",
+        )
 
 if __name__ == "__main__":
     unittest.main()

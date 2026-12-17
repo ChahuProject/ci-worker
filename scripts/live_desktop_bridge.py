@@ -2481,6 +2481,18 @@ class BridgeState:
                 extracted.append(rel)
         return extracted
 
+    def _lease_metadata_snapshot(self) -> dict:
+        now = time.time()
+        with self.lock:
+            lease_owner = self.lease_owner
+            lease_expires_at = self.lease_expires_at
+        remaining = max(0, int(lease_expires_at - now)) if lease_expires_at > 0 else 0
+        return {
+            "lease_owner": lease_owner,
+            "lease_expires_at": lease_expires_at,
+            "lease_remaining_sec": remaining,
+        }
+
     def run_sync_exec(self, payload: dict) -> dict:
         """Fused single-round-trip workspace sync followed immediately by command execution."""
         t0 = time.monotonic()
@@ -2507,6 +2519,7 @@ class BridgeState:
                     "sync": None,
                     "exec": None,
                     "duration_ms": int((time.monotonic() - t0) * 1000),
+                    **self._lease_metadata_snapshot(),
                 }
             if not sync_res.get("ok"):
                 return {
@@ -2516,6 +2529,7 @@ class BridgeState:
                     "sync": sync_res,
                     "exec": None,
                     "duration_ms": int((time.monotonic() - t0) * 1000),
+                    **self._lease_metadata_snapshot(),
                 }
 
         exec_res = self.run_exec(exec_payload)
@@ -2530,6 +2544,7 @@ class BridgeState:
             "stderr": exec_res.get("stderr", ""),
             "exec_id": exec_res.get("exec_id", ""),
             "duration_ms": int((time.monotonic() - t0) * 1000),
+            **self._lease_metadata_snapshot(),
         }
 
     def run_git_sync(self, payload: dict) -> dict:
@@ -3374,6 +3389,7 @@ class BridgeState:
             "lease_owner": lease_owner,
             "lease_id": lease_id,
             "lease_expires_at": lease_expires_at,
+            "lease_remaining_sec": max(0, int(lease_expires_at - now)) if lease_expires_at > 0 else 0,
             "max_duration_reached": max_dur_reached,
             "active_exec_count": len(active_execs),
             "active_exec_ids": active_execs,
