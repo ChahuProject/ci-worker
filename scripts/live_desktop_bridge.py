@@ -1188,6 +1188,7 @@ class BridgeState:
         self.lease_owner: str = ""
         self.lease_id: str = ""
         self.lease_expires_at: int = 0
+        self.lease_ttl_sec: int = DEFAULT_LEASE_TTL_SEC
         self.max_duration_reached: bool = False
         self.draining_since: float = 0.0
 
@@ -1299,7 +1300,7 @@ class BridgeState:
             raise RuntimeError(f"git reset --hard failed: {r1.stderr.strip()}")
         # -fd without -x preserves gitignored files, and -e target explicitly protects target/ even if unignored
         r2 = subprocess.run(
-            ["git", "clean", "-fd", "-e", "target", "-e", "target/"],
+            ["git", "clean", "-fd", "-e", "target", "-e", "target/", "-e", ".cargo", "-e", ".cargo/"],
             cwd=self.workspace_dir,
             env=env,
             capture_output=True,
@@ -1345,6 +1346,7 @@ class BridgeState:
                 self.lease_owner = ""
                 self.lease_id = ""
                 self.lease_expires_at = 0
+                self.lease_ttl_sec = DEFAULT_LEASE_TTL_SEC
         self._notify_metadata_change()
         return True
 
@@ -1386,6 +1388,7 @@ class BridgeState:
                 )
             if self.pool_state == "leased":
                 if self.lease_owner == owner:
+                    self.lease_ttl_sec = ttl_sec
                     self.lease_expires_at = int(now + ttl_sec)
                     self.last_activity_at = now
                     res = {
@@ -1412,6 +1415,7 @@ class BridgeState:
                 self.pool_state = "leased"
                 self.lease_owner = owner
                 self.lease_id = f"lease-{secrets.token_hex(6)}"
+                self.lease_ttl_sec = ttl_sec
                 self.lease_expires_at = int(now + ttl_sec)
                 self.last_activity_at = now
                 res = {
@@ -1445,6 +1449,7 @@ class BridgeState:
                     f"Lease belongs to {self.lease_owner!r}, not {owner!r}.",
                     {"pool_state": self.pool_state, "lease_owner": self.lease_owner},
                 )
+            self.lease_ttl_sec = ttl_sec
             self.lease_expires_at = int(now + ttl_sec)
             self.last_activity_at = now
             res = {
@@ -1482,6 +1487,7 @@ class BridgeState:
             self.lease_owner = ""
             self.lease_id = ""
             self.lease_expires_at = 0
+            self.lease_ttl_sec = DEFAULT_LEASE_TTL_SEC
             self.last_activity_at = time.time()
             res = {
                 "ok": True,
@@ -2219,6 +2225,7 @@ class BridgeState:
             if not ref:
                 raise ValueError("'ref' or 'sha' is required for sync git_ref.")
             self._git_fetch_ref(ref, env=env, remote=str(payload.get("remote") or ""))
+            self._clean_workspace_preserve_target()
             co_proc = subprocess.run(
                 ["git", "checkout", "--force", "FETCH_HEAD"],
                 cwd=self.workspace_dir,
@@ -2523,6 +2530,36 @@ class BridgeState:
             "lease_remaining_sec": remaining,
         }
 
+    def _heartbeat_lease_on_exec(self, payload: dict | None = None) -> bool:
+        """Extend active lease expiration on sync-exec when caller matches the active lease."""
+        p = payload if isinstance(payload, dict) else {}
+        req_owner = str(p.get("lease_owner") or p.get("owner") or "").strip()
+        req_lease_id = str(p.get("lease_id") or "").strip()
+        req_ttl = p.get("lease_ttl_sec")
+        extended = False
+        now = time.time()
+        with self.lock:
+            if (
+                self.pool_state != "leased"
+                or not self.lease_owner
+                or self.max_duration_reached
+            ):
+                return False
+            if req_owner and req_owner != self.lease_owner:
+                return False
+            if req_lease_id and req_lease_id != self.lease_id:
+                return False
+            base_ttl = int(req_ttl) if req_ttl else int(self.lease_ttl_sec or DEFAULT_LEASE_TTL_SEC)
+            ttl_sec = min(max(base_ttl, 5), 21600)
+            new_expires_at = int(now + ttl_sec)
+            self.last_activity_at = now
+            if new_expires_at > self.lease_expires_at:
+                self.lease_expires_at = new_expires_at
+                extended = True
+        if extended:
+            self._notify_metadata_change()
+        return extended
+
     def run_sync_exec(self, payload: dict) -> dict:
         """Fused single-round-trip workspace sync followed immediately by command execution."""
         t0 = time.monotonic()
@@ -2542,6 +2579,7 @@ class BridgeState:
             try:
                 sync_res = self.run_sync(sync_payload)
             except Exception as exc:
+                self._heartbeat_lease_on_exec(payload)
                 return {
                     "ok": False,
                     "stage": "sync",
@@ -2552,6 +2590,7 @@ class BridgeState:
                     **self._lease_metadata_snapshot(),
                 }
             if not sync_res.get("ok"):
+                self._heartbeat_lease_on_exec(payload)
                 return {
                     "ok": False,
                     "stage": "sync",
@@ -2563,6 +2602,7 @@ class BridgeState:
                 }
 
         exec_res = self.run_exec(exec_payload)
+        self._heartbeat_lease_on_exec(payload)
         exec_meta = {k: v for k, v in exec_res.items() if k not in ("stdout", "stderr")}
         return {
             "ok": bool(exec_res.get("ok")),

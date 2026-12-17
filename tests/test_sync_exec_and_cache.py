@@ -793,5 +793,137 @@ class TestSyncExecLeaseEcho(unittest.TestCase):
             "[devbox] run_id=123 lease_owner=worker-a remaining_ttl=0s",
         )
 
+
+class TestSyncExecHeartbeatAndCleanGitRef(unittest.TestCase):
+    def test_sync_exec_heartbeat_extends_active_lease_and_respects_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, remote_ws, _ = _init_repo_pair(tmp)
+            meta_events: list[dict] = []
+            state = bridge.BridgeState(
+                workspace_dir=remote_ws,
+                target_repo="owner/demo",
+                bearer_token="secret-bearer",
+                idle_timeout_sec=1200,
+                max_duration_sec=19800,
+                enable_desktop=False,
+                on_metadata_change=meta_events.append,
+            )
+
+            # Idle worker: sync-exec must not invent or extend a lease
+            idle_res = state.run_sync_exec({"exec": {"cmd": "echo idle", "timeout_sec": 30}})
+            self.assertTrue(idle_res["ok"])
+            self.assertEqual(state.lease_expires_at, 0)
+            self.assertEqual(len(meta_events), 0)
+
+            # Acquire a 600s lease and simulate it being nearly expired (15s left)
+            acq = state.pool_acquire({"owner": "agent-n4b", "lease_ttl_sec": 600})
+            self.assertEqual(state.lease_ttl_sec, 600)
+            meta_events.clear()
+            soon_exp = int(time.time()) + 15
+            state.lease_expires_at = soon_exp
+
+            # Mismatched owner must NOT extend the lease
+            mismatch_owner_res = state.run_sync_exec(
+                {"owner": "other-agent", "exec": {"cmd": "echo wrong-owner", "timeout_sec": 30}}
+            )
+            self.assertTrue(mismatch_owner_res["ok"])
+            self.assertEqual(state.lease_expires_at, soon_exp)
+            self.assertEqual(len(meta_events), 0)
+
+            # Mismatched lease_id must NOT extend the lease
+            mismatch_id_res = state.run_sync_exec(
+                {"lease_id": "lease-wrong", "exec": {"cmd": "echo wrong-id", "timeout_sec": 30}}
+            )
+            self.assertTrue(mismatch_id_res["ok"])
+            self.assertEqual(state.lease_expires_at, soon_exp)
+            self.assertEqual(len(meta_events), 0)
+
+            # Implicit active owner (standard sync-exec) refreshes lease_expires_at by lease_ttl_sec
+            implicit_res = state.run_sync_exec({"exec": {"cmd": "echo ok", "timeout_sec": 30}})
+            self.assertTrue(implicit_res["ok"])
+            self.assertGreater(state.lease_expires_at, soon_exp + 500)
+            self.assertGreater(implicit_res["lease_remaining_sec"], 500)
+            self.assertLessEqual(implicit_res["lease_remaining_sec"], 600)
+            self.assertEqual(len(meta_events), 1)
+
+            # Matching explicit owner + lease_id also refreshes lease_expires_at
+            meta_events.clear()
+            soon_exp2 = int(time.time()) + 20
+            state.lease_expires_at = soon_exp2
+            explicit_res = state.run_sync_exec(
+                {
+                    "owner": "agent-n4b",
+                    "lease_id": acq["lease_id"],
+                    "exec": {"cmd": "echo explicit", "timeout_sec": 30},
+                }
+            )
+            self.assertTrue(explicit_res["ok"])
+            self.assertGreater(state.lease_expires_at, soon_exp2 + 500)
+            self.assertGreater(explicit_res["lease_remaining_sec"], 500)
+            self.assertEqual(len(meta_events), 1)
+
+            # Draining worker (max_duration_reached) must NOT extend lease
+            meta_events.clear()
+            state.max_duration_reached = True
+            state.lease_expires_at = soon_exp2
+            draining_res = state.run_sync_exec({"exec": {"cmd": "echo draining", "timeout_sec": 30}})
+            self.assertTrue(draining_res["ok"])
+            self.assertEqual(state.lease_expires_at, soon_exp2)
+            self.assertEqual(len(meta_events), 0)
+
+    def test_sync_git_ref_cleans_dirty_and_untracked_files_preserving_target_and_cargo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_ws, remote_ws, _ = _init_repo_pair(tmp)
+
+            # Create and push a second branch 'feat/next-tenant' from local_ws to the shared bare remote
+            subprocess.run(["git", "checkout", "-b", "feat/next-tenant"], cwd=local_ws, check=True, capture_output=True)
+            Path(local_ws, "src", "main.rs").write_text('fn main() { println!("next-tenant"); }\n', encoding="utf-8")
+            subprocess.run(["git", "add", "src/main.rs"], cwd=local_ws, check=True, capture_output=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "feat: next tenant"], cwd=local_ws, check=True, capture_output=True)
+            subprocess.run(["git", "push", "origin", "feat/next-tenant"], cwd=local_ws, check=True, capture_output=True)
+            next_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=local_ws, text=True).strip()
+
+            # Simulate dirty/untracked leftovers from a prior tenant in remote_ws
+            Path(remote_ws, "src", "main.rs").write_text("DIRTY_PRIOR_TENANT_EDIT\n", encoding="utf-8")
+            Path(remote_ws, "src", "leaked_from_prior_tenant.rs").write_text("pub fn leak() {}\n", encoding="utf-8")
+            leaked_dir = Path(remote_ws, "untracked_subdir")
+            leaked_dir.mkdir(parents=True, exist_ok=True)
+            (leaked_dir / "temp.txt").write_text("stale\n", encoding="utf-8")
+
+            # Incremental build artifacts & local .cargo config that MUST be preserved
+            target_artifact = Path(remote_ws, "target", "debug", "incremental_cache.bin")
+            target_artifact.parent.mkdir(parents=True, exist_ok=True)
+            target_artifact.write_text("HOT_CACHE_BYTES", encoding="utf-8")
+            cargo_cfg = Path(remote_ws, ".cargo", "config.toml")
+            cargo_cfg.parent.mkdir(parents=True, exist_ok=True)
+            cargo_cfg.write_text("[build]\nincremental = true\n", encoding="utf-8")
+
+            state = bridge.BridgeState(
+                workspace_dir=remote_ws,
+                target_repo="owner/demo",
+                bearer_token="secret-bearer",
+                idle_timeout_sec=1200,
+                max_duration_sec=19800,
+                enable_desktop=False,
+            )
+
+            res = state.run_sync({"action": "git_ref", "ref": "feat/next-tenant"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["head"], next_sha)
+
+            # Dirty tracked edit reset and updated to feat/next-tenant
+            self.assertEqual(
+                Path(remote_ws, "src", "main.rs").read_text(encoding="utf-8"),
+                'fn main() { println!("next-tenant"); }\n',
+            )
+            # Untracked files & dirs from prior tenant removed
+            self.assertFalse(Path(remote_ws, "src", "leaked_from_prior_tenant.rs").exists())
+            self.assertFalse(leaked_dir.exists())
+            # target/ and .cargo/ strictly preserved
+            self.assertTrue(target_artifact.is_file())
+            self.assertEqual(target_artifact.read_text(encoding="utf-8"), "HOT_CACHE_BYTES")
+            self.assertTrue(cargo_cfg.is_file())
+            self.assertEqual(cargo_cfg.read_text(encoding="utf-8"), "[build]\nincremental = true\n")
+
 if __name__ == "__main__":
     unittest.main()
