@@ -296,5 +296,265 @@ class TestHandshakeCacheAndTransportStickiness(unittest.TestCase):
                 self.assertGreaterEqual(m_post.call_count, 1)
 
 
+
+def _git_allow_file(cwd: str, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_ALLOW_PROTOCOL": "file",
+        },
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo_with_submodule(root: str) -> tuple[str, str, str, str, str, str]:
+    """Create bare sub_origin + main_origin, local_ws, and remote_ws with a submodule."""
+    sub_origin = os.path.join(root, "sub_origin.git")
+    os.makedirs(sub_origin)
+    _git_allow_file(sub_origin, "init", "--bare")
+    _git_allow_file(sub_origin, "symbolic-ref", "HEAD", "refs/heads/main")
+
+    sub_work = os.path.join(root, "sub_work")
+    _git_allow_file(root, "clone", sub_origin, sub_work)
+    Path(sub_work, "lib.rs").write_text('pub const VER: &str = "v1";\n', encoding="utf-8")
+    _git_allow_file(sub_work, "add", ".")
+    _git_allow_file(sub_work, "commit", "-m", "sub v1")
+    _git_allow_file(sub_work, "branch", "-M", "main")
+    _git_allow_file(sub_work, "push", "-u", "origin", "main")
+    sha1 = _git_allow_file(sub_work, "rev-parse", "HEAD")
+
+    Path(sub_work, "lib.rs").write_text('pub const VER: &str = "v2";\n', encoding="utf-8")
+    _git_allow_file(sub_work, "add", ".")
+    _git_allow_file(sub_work, "commit", "-m", "sub v2")
+    _git_allow_file(sub_work, "push", "origin", "main")
+    sha2 = _git_allow_file(sub_work, "rev-parse", "HEAD")
+
+    main_origin = os.path.join(root, "main_origin.git")
+    os.makedirs(main_origin)
+    _git_allow_file(main_origin, "init", "--bare")
+    _git_allow_file(main_origin, "symbolic-ref", "HEAD", "refs/heads/main")
+
+    local_ws = os.path.join(root, "local_vm")
+    _git_allow_file(root, "clone", main_origin, local_ws)
+    Path(local_ws, "app.rs").write_text("fn main() {}\n", encoding="utf-8")
+    _git_allow_file(local_ws, "submodule", "add", sub_origin, "submodules/unbound-ui")
+    _git_allow_file(os.path.join(local_ws, "submodules", "unbound-ui"), "checkout", sha1)
+    _git_allow_file(local_ws, "add", ".")
+    _git_allow_file(local_ws, "commit", "-m", "init with sub v1")
+    _git_allow_file(local_ws, "branch", "-M", "main")
+    _git_allow_file(local_ws, "push", "-u", "origin", "main")
+    base_sha = _git_allow_file(local_ws, "rev-parse", "HEAD")
+
+    remote_ws = os.path.join(root, "warm_runner")
+    _git_allow_file(root, "clone", "--recurse-submodules", main_origin, remote_ws)
+    _git_allow_file(remote_ws, "checkout", "main")
+    return main_origin, local_ws, remote_ws, base_sha, sha1, sha2
+
+
+class TestSubmoduleGitlinkSyncExec(unittest.TestCase):
+    def test_detect_changed_submodules_unstaged_staged_committed_and_dirty_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, local_ws, _, base_sha, sha1, sha2 = _init_repo_with_submodule(tmp)
+            sub_dir = os.path.join(local_ws, "submodules", "unbound-ui")
+
+            # Clean repo: no submodule updates
+            self.assertEqual(client.detect_changed_submodules(local_ws, base_sha), [])
+            clean_delta = client.pack_workspace_delta(local_ws, target_repo="owner/dunting")
+            self.assertNotIn("submodule_updates", clean_delta)
+
+            # Dirty file inside submodule without bumping HEAD: should NOT trigger pointer bump
+            Path(sub_dir, "scratch.tmp").write_text("dirty\n", encoding="utf-8")
+            self.assertEqual(client.detect_changed_submodules(local_ws, base_sha), [])
+            os.remove(os.path.join(sub_dir, "scratch.tmp"))
+
+            # Unstaged submodule pointer bump
+            _git_allow_file(sub_dir, "checkout", sha2)
+            self.assertEqual(
+                client.detect_changed_submodules(local_ws, base_sha),
+                [("submodules/unbound-ui", sha2)],
+            )
+            unstaged_delta = client.pack_workspace_delta(local_ws, target_repo="owner/dunting")
+            self.assertEqual(
+                unstaged_delta.get("submodule_updates"),
+                [{"path": "submodules/unbound-ui", "sha": sha2}],
+            )
+
+            # Staged submodule pointer bump
+            _git_allow_file(local_ws, "add", "submodules/unbound-ui")
+            self.assertEqual(
+                client.detect_changed_submodules(local_ws, base_sha),
+                [("submodules/unbound-ui", sha2)],
+            )
+
+            # Committed submodule pointer bump
+            _git_allow_file(local_ws, "commit", "-m", "bump unbound-ui")
+            self.assertEqual(
+                client.detect_changed_submodules(local_ws, base_sha),
+                [("submodules/unbound-ui", sha2)],
+            )
+            committed_delta = client.pack_workspace_delta(local_ws, target_repo="owner/dunting")
+            self.assertEqual(
+                committed_delta.get("submodule_updates"),
+                [{"path": "submodules/unbound-ui", "sha": sha2}],
+            )
+            self.assertNotEqual(sha1, sha2)
+
+    def test_build_and_wrap_submodule_sync_command_linux_windows_and_validation(self) -> None:
+        sha = "a" * 40
+        self.assertEqual(client.build_submodule_sync_command([]), "")
+        self.assertEqual(
+            client.wrap_command_with_submodule_sync("cargo test", []),
+            "cargo test",
+        )
+
+        linux_cmd = client.wrap_command_with_submodule_sync(
+            "cargo test",
+            [("submodules/unbound-ui", sha)],
+            os_mode="linux",
+        )
+        self.assertIn("git -C submodules/unbound-ui rev-parse HEAD", linux_cmd)
+        self.assertIn(f"git -C submodules/unbound-ui fetch origin {sha}", linux_cmd)
+        self.assertIn(f"git -C submodules/unbound-ui checkout --detach {sha}", linux_cmd)
+        self.assertIn("git submodule update --init -- submodules/unbound-ui", linux_cmd)
+        self.assertTrue(linux_cmd.endswith(" && cargo test"))
+
+        linux_cwd_cmd = client.build_submodule_sync_command(
+            [("submodules/unbound-ui", sha)],
+            os_mode="linux",
+            cwd="crates/app",
+        )
+        self.assertIn("git -C ../../submodules/unbound-ui fetch origin", linux_cwd_cmd)
+        self.assertIn("git -C ../.. submodule update --init -- submodules/unbound-ui", linux_cwd_cmd)
+
+        win_cmd = client.wrap_command_with_submodule_sync(
+            "cargo test",
+            [("submodules/unbound-ui", sha)],
+            os_mode="windows",
+        )
+        self.assertIn("git -C 'submodules/unbound-ui' rev-parse HEAD", win_cmd)
+        self.assertIn(f"git -C 'submodules/unbound-ui' fetch origin '{sha}'", win_cmd)
+        self.assertIn(f"git -C 'submodules/unbound-ui' checkout --detach '{sha}'", win_cmd)
+        self.assertIn("git submodule update --init -- 'submodules/unbound-ui'", win_cmd)
+        self.assertTrue(win_cmd.endswith("; cargo test"))
+
+        with self.assertRaises(ValueError):
+            client.build_submodule_sync_command([("../escape", sha)])
+        with self.assertRaises(ValueError):
+            client.build_submodule_sync_command([("submodules/unbound-ui", "0" * 40)])
+        with self.assertRaises(ValueError):
+            client.build_submodule_sync_command([("submodules/unbound-ui", "not-a-sha")])
+
+    def test_remote_submodule_sync_command_executes_end_to_end(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("bash end-to-end execution test is POSIX-only")
+        with tempfile.TemporaryDirectory() as tmp:
+            main_origin, _, remote_ws, _, sha1, sha2 = _init_repo_with_submodule(tmp)
+            env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+            env.update({"GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "protocol.file.allow", "GIT_CONFIG_VALUE_0": "always"})
+            remote_sub = os.path.join(remote_ws, "submodules", "unbound-ui")
+            self.assertEqual(_git_allow_file(remote_sub, "rev-parse", "HEAD"), sha1)
+
+            # 1. Initialized submodule at old sha1 -> fetches and detaches to sha2
+            wrapped = client.wrap_command_with_submodule_sync(
+                "cat submodules/unbound-ui/lib.rs",
+                [("submodules/unbound-ui", sha2)],
+                os_mode="linux",
+            )
+            proc1 = subprocess.run(
+                ["bash", "-c", wrapped],
+                cwd=remote_ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("v2", proc1.stdout)
+            self.assertEqual(_git_allow_file(remote_sub, "rev-parse", "HEAD"), sha2)
+
+            # 2. Already at sha2 -> skips fetch/checkout cleanly even if origin is broken
+            _git_allow_file(remote_sub, "remote", "set-url", "origin", "/nonexistent/repo.git")
+            proc2 = subprocess.run(
+                ["bash", "-c", wrapped],
+                cwd=remote_ws,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("v2", proc2.stdout)
+
+            # 3. Uninitialized submodule -> falls back to git submodule update --init then checks out sha2
+            fresh_remote = os.path.join(tmp, "fresh_uninit_remote")
+            _git_allow_file(tmp, "clone", main_origin, fresh_remote)
+            _git_allow_file(fresh_remote, "checkout", "main")
+            proc3 = subprocess.run(
+                ["bash", "-c", wrapped],
+                cwd=fresh_remote,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("v2", proc3.stdout)
+            self.assertEqual(
+                _git_allow_file(os.path.join(fresh_remote, "submodules", "unbound-ui"), "rev-parse", "HEAD"),
+                sha2,
+            )
+
+    def test_cli_sync_exec_wraps_command_with_detected_submodules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, local_ws, _, _, _, sha2 = _init_repo_with_submodule(tmp)
+            _git_allow_file(os.path.join(local_ws, "submodules", "unbound-ui"), "checkout", sha2)
+            _git_allow_file(local_ws, "add", "submodules/unbound-ui")
+            _git_allow_file(local_ws, "commit", "-m", "bump sub")
+
+            captured: dict = {}
+
+            def _fake_call_bridge(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+                captured["method"] = method
+                captured["path"] = path
+                captured["payload"] = payload
+                return b'{"ok": true, "exit_code": 0}', "application/json"
+
+            fake_hs = {
+                "run_id": "77777",
+                "registry_repo": "owner/ci-worker",
+                "capabilities": {"os": "linux"},
+            }
+            with mock.patch.object(client, "load_gh_token", return_value="tok"), \
+                 mock.patch.object(client, "_init_client_token_provider", return_value=None), \
+                 mock.patch.object(client, "load_cached_handshake", return_value=fake_hs), \
+                 mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge):
+                rc = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "77777",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "cargo check",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured["path"], "/sync-exec")
+            self.assertEqual(
+                captured["payload"]["sync"]["submodule_updates"],
+                [{"path": "submodules/unbound-ui", "sha": sha2}],
+            )
+            exec_cmd = captured["payload"]["exec"]["cmd"]
+            self.assertIn(f"git -C submodules/unbound-ui fetch origin {sha2}", exec_cmd)
+            self.assertTrue(exec_cmd.endswith(" && cargo check"))
+
 if __name__ == "__main__":
     unittest.main()

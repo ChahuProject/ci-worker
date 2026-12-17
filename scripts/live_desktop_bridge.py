@@ -1971,6 +1971,7 @@ class BridgeState:
         env: dict[str, str],
         patch_bytes: bytes,
         head_changed: bool,
+        explicit_updates: list[dict] | None = None,
     ) -> list[str]:
         """Ensure submodule checkouts match HEAD and any Subproject commit updates in patch_bytes."""
         slug = self.active_repo or self.target_repo
@@ -1978,7 +1979,18 @@ class BridgeState:
         if head_changed and self._ensure_submodules_initialized(env=env, slug=slug):
             updated.append("*")
 
-        sub_updates = self._extract_submodule_updates_from_patch(patch_bytes)
+        merged: dict[str, str] = {}
+        for sub_rel, target_sha in self._extract_submodule_updates_from_patch(patch_bytes):
+            merged[sub_rel] = target_sha
+        if isinstance(explicit_updates, list):
+            for item in explicit_updates:
+                if not isinstance(item, dict):
+                    continue
+                sub_rel = str(item.get("path") or "").strip().replace("\\", "/")
+                target_sha = str(item.get("sha") or "").strip()
+                if sub_rel and re.fullmatch(r"[0-9a-fA-F]{7,40}", target_sha) and set(target_sha) != {"0"}:
+                    merged[sub_rel] = target_sha
+        sub_updates = list(merged.items())
         if not sub_updates:
             return updated
 
@@ -2013,6 +2025,18 @@ class BridgeState:
                         timeout=240,
                     )
             if not os.path.isdir(sub_dir):
+                continue
+            cur_proc = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=sub_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            if cur_proc.returncode == 0 and cur_proc.stdout.strip().lower() == target_sha.lower():
                 continue
             cat_proc = subprocess.run(
                 ["git", "cat-file", "-e", f"{target_sha}^{{commit}}"],
@@ -2327,6 +2351,7 @@ class BridgeState:
                 env=env,
                 patch_bytes=patch_bytes,
                 head_changed=head_changed,
+                explicit_updates=payload.get("submodule_updates"),
             )
             porcelain = self._git_porcelain(env)
             return {

@@ -17,8 +17,10 @@ import gzip
 import io
 import json
 import os
+import posixpath
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -1661,6 +1663,213 @@ def _resolve_local_base_sha(workdir: str, base_ref: str = "") -> str:
     raise RuntimeError(f"Could not determine git base SHA in {workdir!r}")
 
 
+
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _normalize_submodule_relpath(raw_path: str) -> str:
+    norm = (raw_path or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm or norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return ""
+    parts = [p for p in norm.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        return ""
+    return "/".join(parts)
+
+
+def _is_valid_non_zero_sha(sha: str) -> bool:
+    s = (sha or "").strip()
+    return bool(_HEX_SHA_RE.fullmatch(s)) and set(s) != {"0"}
+
+
+def _resolve_submodule_target_sha(workdir: str, submod_path: str, dst_sha: str) -> str:
+    if _is_valid_non_zero_sha(dst_sha):
+        return dst_sha.strip()
+    sub_abs = os.path.join(workdir, *submod_path.split("/"))
+    if os.path.exists(os.path.join(sub_abs, ".git")):
+        proc = subprocess.run(
+            ["git", "-C", sub_abs, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0 and _is_valid_non_zero_sha(proc.stdout):
+            return proc.stdout.strip()
+    stage_proc = subprocess.run(
+        ["git", "ls-files", "--stage", "--", submod_path],
+        cwd=workdir,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if stage_proc.returncode == 0:
+        for line in stage_proc.stdout.splitlines():
+            # Format: "<mode> <sha> <stage>\t<path>"
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "160000" and _is_valid_non_zero_sha(parts[1]):
+                return parts[1].strip()
+    head_proc = subprocess.run(
+        ["git", "rev-parse", f"HEAD:{submod_path}"],
+        cwd=workdir,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if head_proc.returncode == 0 and _is_valid_non_zero_sha(head_proc.stdout):
+        return head_proc.stdout.strip()
+    return ""
+
+
+def detect_changed_submodules(workdir: str, base_sha: str) -> list[tuple[str, str]]:
+    """Detect changed gitlink (mode 160000) entries relative to base_sha in workdir.
+
+    Returns deduplicated (submodule_path, target_sha) pairs for added or modified
+    submodules whose target commit differs from base_sha.
+    """
+    wd = os.path.abspath(os.path.expanduser(workdir or "."))
+    proc = subprocess.run(
+        ["git", "diff", "--raw", "--no-abbrev", "--no-renames", "-z", base_sha],
+        cwd=wd,
+        capture_output=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff --raw {base_sha} failed: {err}")
+
+    tokens = proc.stdout.split(b"\x00")
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    i = 0
+    while i + 1 < len(tokens):
+        meta_raw = tokens[i]
+        path_raw = tokens[i + 1]
+        i += 2
+        if not meta_raw or not path_raw:
+            continue
+        meta = meta_raw.decode("utf-8", errors="replace").strip()
+        if not meta.startswith(":"):
+            continue
+        parts = meta[1:].split()
+        if len(parts) < 5:
+            continue
+        src_mode, dst_mode, src_sha, dst_sha, status = parts[:5]
+        if dst_mode != "160000" or status.startswith("D"):
+            continue
+        sub_path = _normalize_submodule_relpath(path_raw.decode("utf-8", errors="surrogateescape"))
+        if not sub_path or sub_path in seen:
+            continue
+        target_sha = _resolve_submodule_target_sha(wd, sub_path, dst_sha)
+        if not _is_valid_non_zero_sha(target_sha):
+            continue
+        if (
+            src_mode == "160000"
+            and _is_valid_non_zero_sha(src_sha)
+            and target_sha.lower() == src_sha.strip().lower()
+        ):
+            continue
+        seen.add(sub_path)
+        results.append((sub_path, target_sha))
+    return results
+
+
+def _handshake_os_mode(hs: dict | None) -> str:
+    if not isinstance(hs, dict):
+        return "linux"
+    caps = hs.get("capabilities") if isinstance(hs.get("capabilities"), dict) else {}
+    raw = str(caps.get("os") or hs.get("os") or "linux").strip().lower()
+    return "windows" if raw == "windows" else "linux"
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def build_submodule_sync_command(
+    submodules: list[tuple[str, str]],
+    *,
+    os_mode: str = "linux",
+    cwd: str = "",
+) -> str:
+    """Build a shell command prelude to sync remote submodule checkouts to target SHAs.
+
+    Skips cleanly when a submodule is already at target_sha; otherwise fetches and
+    checks out target_sha (falling back to `git submodule update --init` if
+    uninitialized or if the commit is not yet fetched).
+    """
+    if not submodules:
+        return ""
+    norm_cwd = _normalize_submodule_relpath(cwd) if (cwd or "").strip() else ""
+    is_win = (os_mode or "").strip().lower() == "windows"
+    steps: list[str] = []
+    for raw_path, raw_sha in submodules:
+        sub_path = _normalize_submodule_relpath(raw_path)
+        if not sub_path:
+            raise ValueError(f"Unsafe submodule path: {raw_path!r}")
+        sha = (raw_sha or "").strip()
+        if not _is_valid_non_zero_sha(sha):
+            raise ValueError(f"Unsafe submodule SHA: {raw_sha!r}")
+        sub_from_cwd = posixpath.relpath(sub_path, norm_cwd) if norm_cwd else sub_path
+        root_from_cwd = posixpath.relpath(".", norm_cwd) if norm_cwd else ""
+        if is_win:
+            q_sub = _ps_quote(sub_from_cwd)
+            q_sub_root = _ps_quote(sub_path)
+            q_sha = _ps_quote(sha)
+            init_cmd = (
+                f"git -C {_ps_quote(root_from_cwd)} submodule update --init -- {q_sub_root}"
+                if root_from_cwd
+                else f"git submodule update --init -- {q_sub_root}"
+            )
+            step = (
+                f"if ((git -C {q_sub} rev-parse HEAD 2>$null) -ne {q_sha}) {{ "
+                f"git -C {q_sub} fetch origin {q_sha}; "
+                f"if ($LASTEXITCODE -eq 0) {{ git -C {q_sub} checkout --detach {q_sha} }}; "
+                f"if ($LASTEXITCODE -ne 0) {{ "
+                f"{init_cmd}; "
+                f"git -C {q_sub} checkout --detach {q_sha}; "
+                f"if ($LASTEXITCODE -ne 0) {{ git -C {q_sub} fetch origin {q_sha}; "
+                f"if ($LASTEXITCODE -ne 0) {{ git -C {q_sub} fetch origin }}; "
+                f"if ($LASTEXITCODE -eq 0) {{ git -C {q_sub} checkout --detach {q_sha} }} }} }}; "
+                f"if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}"
+            )
+        else:
+            q_sub = shlex.quote(sub_from_cwd)
+            q_sub_root = shlex.quote(sub_path)
+            q_sha = shlex.quote(sha)
+            init_cmd = (
+                f"git -C {shlex.quote(root_from_cwd)} submodule update --init -- {q_sub_root}"
+                if root_from_cwd
+                else f"git submodule update --init -- {q_sub_root}"
+            )
+            step = (
+                f'if [ "$(git -C {q_sub} rev-parse HEAD 2>/dev/null)" != {q_sha} ]; then '
+                f"(git -C {q_sub} fetch origin {q_sha} && git -C {q_sub} checkout --detach {q_sha}) "
+                f"|| ({init_cmd} && (git -C {q_sub} checkout --detach {q_sha} "
+                f"|| ((git -C {q_sub} fetch origin {q_sha} || git -C {q_sub} fetch origin) "
+                f"&& git -C {q_sub} checkout --detach {q_sha}))); fi"
+            )
+        steps.append(step)
+    return "; ".join(steps) if is_win else " && ".join(steps)
+
+
+def wrap_command_with_submodule_sync(
+    command: str,
+    submodules: list[tuple[str, str]],
+    *,
+    os_mode: str = "linux",
+    cwd: str = "",
+) -> str:
+    prelude = build_submodule_sync_command(submodules, os_mode=os_mode, cwd=cwd)
+    if not prelude:
+        return command
+    if (os_mode or "").strip().lower() == "windows":
+        return f"{prelude}; {command}"
+    return f"{prelude} && {command}"
+
+
 def pack_workspace_delta(
     workdir: str,
     *,
@@ -1742,6 +1951,12 @@ def pack_workspace_delta(
         payload["patch_gz_b64"] = base64.b64encode(gzip.compress(patch_raw, compresslevel=6)).decode("ascii")
     if untracked_tar_gz_b64:
         payload["untracked_tar_gz_b64"] = untracked_tar_gz_b64
+    submodule_updates = detect_changed_submodules(wd, base_sha)
+    if submodule_updates:
+        payload["submodule_updates"] = [
+            {"path": sub_path, "sha": target_sha}
+            for sub_path, target_sha in submodule_updates
+        ]
     return payload
 
 
@@ -2634,8 +2849,20 @@ def main(argv: list[str] | None = None) -> int:
             target_repo=args.target_repo or args.repo,
             clean_first=not args.no_clean_first,
         )
+        raw_sub_updates = delta_payload.get("submodule_updates") or []
+        sub_pairs = [
+            (str(item["path"]), str(item["sha"]))
+            for item in raw_sub_updates
+            if isinstance(item, dict) and item.get("path") and item.get("sha")
+        ]
+        effective_cmd = wrap_command_with_submodule_sync(
+            args.command,
+            sub_pairs,
+            os_mode=_handshake_os_mode(hs),
+            cwd=args.cwd,
+        )
         exec_payload: dict = {
-            "cmd": args.command,
+            "cmd": effective_cmd,
             "timeout_sec": args.timeout,
             "cwd": args.cwd,
             "max_bytes": args.max_bytes,
