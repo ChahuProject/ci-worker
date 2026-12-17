@@ -647,19 +647,20 @@ federation_pool:
         self.assertEqual(by_id["10"]["registry_repo"], "OrgB/repo-b")
 
     def test_rank_acquire_candidates_ordering_strict_and_filters(self) -> None:
+        base_ts = int(time.time()) - 1000
         sessions = [
             # Eligible cross-org borrow (newest)
             {
                 "run_id": "borrow-new",
                 "pool_state": "idle",
-                "created_at": 500,
+                "created_at": base_ts + 500,
                 "capabilities": {"os": "linux", "desktop": False, "repo": "OrgC/other", "warm_repos": ["OrgC/other"]},
             },
             # Eligible warm hit (via warm_repos)
             {
                 "run_id": "warm-1",
                 "pool_state": "idle",
-                "created_at": 300,
+                "created_at": base_ts + 300,
                 "capabilities": {
                     "os": "linux",
                     "desktop": False,
@@ -671,28 +672,28 @@ federation_pool:
             {
                 "run_id": "active-old",
                 "pool_state": "idle",
-                "created_at": 100,
+                "created_at": base_ts + 100,
                 "capabilities": {"os": "linux", "desktop": False, "repo": "OrgA/target"},
             },
             # Eligible active hit (newer)
             {
                 "run_id": "active-new",
                 "pool_state": "idle",
-                "created_at": 200,
+                "created_at": base_ts + 200,
                 "capabilities": {"os": "linux", "desktop": False, "repo": "orga/target"},
             },
             # Excluded: leased
             {
                 "run_id": "leased-1",
                 "pool_state": "leased",
-                "created_at": 900,
+                "created_at": base_ts + 900,
                 "capabilities": {"os": "linux", "desktop": False, "repo": "OrgA/target"},
             },
             # Excluded: draining
             {
                 "run_id": "draining-1",
                 "pool_state": "draining",
-                "created_at": 900,
+                "created_at": base_ts + 900,
                 "capabilities": {"os": "linux", "desktop": False, "repo": "OrgA/target"},
             },
             # Excluded: max_duration_reached
@@ -700,21 +701,21 @@ federation_pool:
                 "run_id": "maxed-1",
                 "pool_state": "idle",
                 "max_duration_reached": True,
-                "created_at": 900,
+                "created_at": base_ts + 900,
                 "capabilities": {"os": "linux", "desktop": False, "repo": "OrgA/target"},
             },
             # Excluded: wrong os
             {
                 "run_id": "win-1",
                 "pool_state": "idle",
-                "created_at": 900,
+                "created_at": base_ts + 900,
                 "capabilities": {"os": "windows", "desktop": False, "repo": "OrgA/target"},
             },
             # Excluded: wrong desktop
             {
                 "run_id": "desk-1",
                 "pool_state": "idle",
-                "created_at": 900,
+                "created_at": base_ts + 900,
                 "capabilities": {"os": "linux", "desktop": True, "repo": "OrgA/target"},
             },
         ]
@@ -776,13 +777,14 @@ federation_pool:
             client.select_dispatch_worker([{"worker_repo": "OrgA/ci-worker", "ok": False}], target_repo="OrgA/app")
 
     def test_cli_pool_list_and_acquire_federated(self) -> None:
+        base_ts = int(time.time()) - 1000
         sessions_by_repo = {
             "OrgA/repo-a": [
                 {
                     "run_id": "101",
                     "session_id": "s-101",
                     "pool_state": "idle",
-                    "created_at": 100,
+                    "created_at": base_ts + 100,
                     "capabilities": {
                         "os": "linux",
                         "desktop": False,
@@ -798,7 +800,7 @@ federation_pool:
                     "run_id": "202",
                     "session_id": "s-202",
                     "pool_state": "idle",
-                    "created_at": 200,
+                    "created_at": base_ts + 200,
                     "capabilities": {
                         "os": "linux",
                         "desktop": False,
@@ -1052,7 +1054,7 @@ class TestAcquireAutoDispatch(unittest.TestCase):
             "session_id": f"s-{run_id}",
             "registry_repo": registry_repo,
             "pool_state": pool_state,
-            "created_at": 1700000000 + int(run_id),
+            "created_at": int(time.time()) - 1000 + int(run_id),
             "capabilities": {
                 "os": os_mode,
                 "desktop": desktop,
@@ -1646,6 +1648,233 @@ class TestAcquireAutoDispatch(unittest.TestCase):
         self.assertEqual(recorded_timeouts_2, [7])
         self.assertEqual(clock[0], 4007.0)
 
+
+
+class TestLifetimeGuardTargetRepoFilterAndDevboxProvisioning(unittest.TestCase):
+    def test_compute_remaining_lifetime_sec_variants(self) -> None:
+        now = 2_000_000.0
+        self.assertEqual(
+            client.compute_remaining_lifetime_sec({"created_at": int(now) - 3600}, now=now),
+            16200,
+        )
+        self.assertEqual(
+            client.compute_remaining_lifetime_sec(
+                {"started_at": int(now) - 100, "created_at": int(now) - 5000, "max_duration_sec": 1000},
+                now=now,
+            ),
+            900,
+        )
+        self.assertEqual(
+            client.compute_remaining_lifetime_sec({"created_at": int(now) - 25000}, now=now),
+            0,
+        )
+        self.assertEqual(
+            client.compute_remaining_lifetime_sec({"created_at": int(now), "max_duration_reached": True}, now=now),
+            0,
+        )
+        self.assertEqual(
+            client.compute_remaining_lifetime_sec({"remaining_lifetime_sec": 1234}, now=now),
+            1234,
+        )
+        self.assertIsNone(client.compute_remaining_lifetime_sec({"pool_state": "idle"}, now=now))
+
+    def test_acquire_filters_expiring_workers_by_default_flag_and_env(self) -> None:
+        now = time.time()
+        expiring = {
+            "run_id": "exp-1",
+            "session_id": "s-exp-1",
+            "registry_repo": "OrgA/repo-a",
+            "pool_state": "idle",
+            "created_at": int(now) - (19800 - 600),
+            "max_duration_sec": 19800,
+            "capabilities": {"os": "linux", "desktop": False, "repo": "OrgA/repo-a", "warm_repos": ["OrgA/repo-a"]},
+        }
+        healthy = {
+            "run_id": "ok-1",
+            "session_id": "s-ok-1",
+            "registry_repo": "OrgB/repo-b",
+            "pool_state": "idle",
+            "created_at": int(now) - (19800 - 10000),
+            "max_duration_sec": 19800,
+            "capabilities": {"os": "linux", "desktop": False, "repo": "OrgB/repo-b", "warm_repos": ["OrgB/repo-b"]},
+        }
+
+        ranked = client.rank_acquire_candidates([expiring, healthy], target_repo="OrgA/repo-a", now=now)
+        self.assertEqual([s["run_id"] for _, _, s in ranked], ["ok-1"])
+
+        ranked_all = client.rank_acquire_candidates(
+            [expiring, healthy], target_repo="OrgA/repo-a", min_lifetime_sec=0, now=now
+        )
+        self.assertEqual([s["run_id"] for _, _, s in ranked_all], ["exp-1", "ok-1"])
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_init_client_token_provider", return_value=None),
+            mock.patch.object(client, "list_pool_sessions", return_value=[expiring]),
+            redirect_stdout(out),
+        ):
+            rc = client.main(
+                ["--repo", "OrgA/repo-a", "acquire", "--owner", "agent-1", "--no-auto-dispatch"]
+            )
+        self.assertEqual(rc, 1)
+
+        out2 = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_init_client_token_provider", return_value=None),
+            mock.patch.object(client, "list_pool_sessions", return_value=[expiring]),
+            mock.patch.object(
+                client,
+                "call_bridge",
+                return_value=(json.dumps({"ok": True, "lease_owner": "agent-1"}).encode("utf-8"), "application/json"),
+            ),
+            redirect_stdout(out2),
+        ):
+            rc2 = client.main(
+                [
+                    "--repo",
+                    "OrgA/repo-a",
+                    "acquire",
+                    "--owner",
+                    "agent-1",
+                    "--min-lifetime-sec",
+                    "300",
+                    "--no-auto-dispatch",
+                ]
+            )
+        self.assertEqual(rc2, 0)
+        acq = json.loads(out2.getvalue())
+        self.assertEqual(acq["run_id"], "exp-1")
+        self.assertIsNotNone(acq.get("remaining_lifetime_sec"))
+        self.assertGreater(acq["remaining_lifetime_sec"], 500)
+        self.assertLessEqual(acq["remaining_lifetime_sec"], 600)
+
+        out3 = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"DEVBOX_MIN_LIFETIME_SEC": "12000"}),
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_init_client_token_provider", return_value=None),
+            mock.patch.object(client, "list_pool_sessions", return_value=[healthy]),
+            redirect_stdout(out3),
+        ):
+            rc3 = client.main(
+                ["--repo", "OrgB/repo-b", "acquire", "--owner", "agent-1", "--no-auto-dispatch"]
+            )
+        self.assertEqual(rc3, 1)
+
+    def test_pool_list_exposes_remaining_lifetime_and_supports_target_repo_filter(self) -> None:
+        now = int(time.time())
+        sessions = [
+            {
+                "run_id": "101",
+                "session_id": "s-101",
+                "registry_repo": "OrgA/repo-a",
+                "pool_state": "idle",
+                "created_at": now - 1800,
+                "max_duration_sec": 19800,
+                "capabilities": {
+                    "os": "linux",
+                    "desktop": False,
+                    "repo": "OrgA/repo-a",
+                    "home_repo": "OrgA/repo-a",
+                    "warm_repos": ["OrgA/repo-a"],
+                },
+            },
+            {
+                "run_id": "202",
+                "session_id": "s-202",
+                "registry_repo": "OrgB/repo-b",
+                "pool_state": "idle",
+                "created_at": now - 19000,
+                "max_duration_sec": 19800,
+                "capabilities": {
+                    "os": "linux",
+                    "desktop": False,
+                    "repo": "OrgB/repo-b",
+                    "home_repo": "OrgB/repo-b",
+                    "warm_repos": ["OrgB/repo-b", "OrgC/shared"],
+                },
+            },
+        ]
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_init_client_token_provider", return_value=None),
+            mock.patch.object(client, "list_federated_pool_sessions", return_value=sessions),
+            redirect_stdout(out),
+        ):
+            rc = client.main(
+                ["--pools", "OrgA/repo-a,OrgB/repo-b", "pool-list", "--target-repo", "orgc/shared"]
+            )
+        self.assertEqual(rc, 0)
+        data = json.loads(out.getvalue())
+        self.assertEqual(data["count"], 1)
+        w = data["workers"][0]
+        self.assertEqual(w["run_id"], "202")
+        self.assertGreater(w["remaining_lifetime_sec"], 700)
+        self.assertLessEqual(w["remaining_lifetime_sec"], 800)
+
+        out2 = io.StringIO()
+        with (
+            mock.patch.object(client, "load_gh_token", return_value="ghp_test"),
+            mock.patch.object(client, "_init_client_token_provider", return_value=None),
+            mock.patch.object(client, "list_pool_sessions", return_value=[sessions[0]]) as mock_list,
+            redirect_stdout(out2),
+        ):
+            rc2 = client.main(["pool-list", "--target-repo", "OrgA/repo-a"])
+        self.assertEqual(rc2, 0)
+        mock_list.assert_called_once_with("OrgA/repo-a", "ghp_test")
+        data2 = json.loads(out2.getvalue())
+        self.assertEqual(data2["count"], 1)
+        self.assertEqual(data2["workers"][0]["run_id"], "101")
+        self.assertGreater(data2["workers"][0]["remaining_lifetime_sec"], 17900)
+
+    def test_bridge_lifetime_prewarm_and_workflow_tooling_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = bridge.BridgeState(
+                workspace_dir=tmp,
+                target_repo="OrgA/repo-a",
+                bearer_token="tok",
+                idle_timeout_sec=1200,
+                max_duration_sec=19800,
+                enable_desktop=False,
+            )
+            meta = state.pool_metadata()
+            self.assertIn("started_at", meta)
+            self.assertGreater(meta["started_at"], 0)
+
+            acq = state.pool_acquire({"owner": "agent-1", "lease_ttl_sec": 600})
+            self.assertIn("remaining_lifetime_sec", acq)
+            self.assertGreater(acq["remaining_lifetime_sec"], 19700)
+            self.assertLessEqual(acq["remaining_lifetime_sec"], 19800)
+
+            with mock.patch.object(bridge.subprocess, "run") as mock_run:
+                self.assertFalse(state._prewarm_rust_toolchain())
+                mock_run.assert_not_called()
+
+            Path(tmp, "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly"\n', encoding="utf-8")
+            with (
+                mock.patch.object(bridge.shutil, "which", return_value="/usr/bin/rustup"),
+                mock.patch.object(
+                    bridge.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(["rustup"], 0),
+                ) as mock_run,
+            ):
+                self.assertTrue(state._prewarm_rust_toolchain())
+                mock_run.assert_called_once()
+                self.assertEqual(mock_run.call_args[0][0], ["/usr/bin/rustup", "show", "active-toolchain"])
+
+            wf_text = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "live-desktop.yml").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("Pre-warm target rust-toolchain.toml", wf_text)
+            self.assertIn("rustup show active-toolchain", wf_text)
+            self.assertIn("tool: cargo-nextest, just", wf_text)
+            self.assertIn("Install pengj-templates-cli (Linux)", wf_text)
+            self.assertIn("Install pengj-templates-cli (Windows)", wf_text)
 
 if __name__ == "__main__":
     unittest.main()

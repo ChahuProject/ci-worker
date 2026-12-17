@@ -1240,6 +1240,7 @@ class BridgeState:
                 "max_duration_reached": self.max_duration_reached,
                 "idle_timeout_sec": self.idle_timeout_sec,
                 "max_duration_sec": self.max_duration_sec,
+                "started_at": int(self.started_at),
             }
 
     def _notify_metadata_change(self) -> None:
@@ -1396,6 +1397,7 @@ class BridgeState:
                         "lease_expires_at": self.lease_expires_at,
                         "capabilities": caps,
                         "max_duration_reached": self.max_duration_reached,
+                        "remaining_lifetime_sec": max(0, int(self.max_duration_sec - (now - self.started_at))),
                     }
                 else:
                     raise PoolConflictError(
@@ -1421,6 +1423,7 @@ class BridgeState:
                     "lease_expires_at": self.lease_expires_at,
                     "capabilities": caps,
                     "max_duration_reached": self.max_duration_reached,
+                    "remaining_lifetime_sec": max(0, int(self.max_duration_sec - (now - self.started_at))),
                 }
         self._notify_metadata_change()
         return res
@@ -1889,6 +1892,7 @@ class BridgeState:
             if co_proc.returncode != 0:
                 raise RuntimeError(co_proc.stderr)
         submodules_updated = self._ensure_submodules_initialized(env=env, slug=slug)
+        toolchain_prewarmed = self._prewarm_rust_toolchain(env=env)
         try:
             head = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=self.workspace_dir, env=env, text=True
@@ -1900,12 +1904,38 @@ class BridgeState:
             "switched": switched,
             "warm_hit": warm_hit,
             "submodules_updated": submodules_updated,
+            "toolchain_prewarmed": toolchain_prewarmed,
             "active_repo": self.active_repo,
             "workspace_dir": self.workspace_dir,
             "head": head,
             "warm_repos": sorted(self.repo_workspaces.keys()),
             "evicted": evicted,
         }
+
+    def _prewarm_rust_toolchain(self, *, env: dict[str, str] | None = None) -> bool:
+        """Best-effort pre-warm of rust-toolchain.toml / rust-toolchain after repo switch."""
+        has_toolchain_file = any(
+            os.path.isfile(os.path.join(self.workspace_dir, name))
+            for name in ("rust-toolchain.toml", "rust-toolchain")
+        )
+        if not has_toolchain_file:
+            return False
+        rustup_bin = shutil.which("rustup")
+        if not rustup_bin:
+            return False
+        try:
+            proc = subprocess.run(
+                [rustup_bin, "show", "active-toolchain"],
+                cwd=self.workspace_dir,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=300,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
 
     def _ensure_submodules_initialized(self, *, env: dict[str, str], slug: str) -> bool:
         """Initialize/update git submodules when .gitmodules is present in the active workspace."""

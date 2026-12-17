@@ -40,6 +40,8 @@ DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC = 360
 DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC = 10.0
 DEFAULT_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 20
 MIN_AUTO_DISPATCH_IDLE_TIMEOUT_MINUTES = 15
+DEFAULT_WORKER_MAX_DURATION_SEC = 19800  # 5.5h (330m soft/hard worker lifetime limit)
+DEFAULT_MIN_LIFETIME_SEC = 900  # 15m minimum remaining lifetime to acquire a worker
 ACQUIRE_PROBE_TIMEOUT_SEC = 15
 ZOMBIE_PROBE_COOLDOWN_SEC = 60.0
 BLACKHOLE_RECENT_RUN_COUNT = 2
@@ -1009,6 +1011,68 @@ def list_federated_pool_sessions(registry_repos: list[str], token: str) -> list[
     return sessions
 
 
+def _default_min_lifetime_sec() -> int:
+    for env_name in ("DEVBOX_MIN_LIFETIME_SEC", "LIVE_DESKTOP_MIN_LIFETIME_SEC"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val >= 0:
+                    return val
+            except ValueError:
+                pass
+    return DEFAULT_MIN_LIFETIME_SEC
+
+
+def compute_remaining_lifetime_sec(session: dict | None, *, now: float | None = None) -> int | None:
+    """Compute remaining worker lifetime in seconds from start time and max_duration_sec (default 5.5h / 19800s)."""
+    if not isinstance(session, dict):
+        return None
+    if session.get("max_duration_reached"):
+        return 0
+    if "remaining_lifetime_sec" in session and session.get("remaining_lifetime_sec") is not None:
+        try:
+            return max(0, int(session["remaining_lifetime_sec"]))
+        except (TypeError, ValueError):
+            pass
+    if "total_remaining_sec" in session and session.get("total_remaining_sec") is not None:
+        try:
+            return max(0, int(float(session["total_remaining_sec"])))
+        except (TypeError, ValueError):
+            pass
+
+    start_raw = session.get("started_at")
+    if start_raw is None or start_raw == "" or start_raw == 0:
+        start_raw = session.get("created_at")
+    start_ts: float | None = None
+    if isinstance(start_raw, (int, float)) and not isinstance(start_raw, bool):
+        if start_raw > 0:
+            start_ts = float(start_raw)
+    elif isinstance(start_raw, str) and start_raw.strip():
+        txt = start_raw.strip()
+        try:
+            val = float(txt)
+            if val > 0:
+                start_ts = val
+        except ValueError:
+            start_ts = _parse_github_iso_ts(txt)
+    if start_ts is None:
+        return None
+
+    max_dur_raw = session.get("max_duration_sec")
+    try:
+        max_dur = (
+            int(max_dur_raw)
+            if max_dur_raw is not None and int(max_dur_raw) > 0
+            else DEFAULT_WORKER_MAX_DURATION_SEC
+        )
+    except (TypeError, ValueError):
+        max_dur = DEFAULT_WORKER_MAX_DURATION_SEC
+
+    now_ts = time.time() if now is None else float(now)
+    return max(0, int(max_dur - (now_ts - start_ts)))
+
+
 def rank_acquire_candidates(
     sessions: list[dict],
     *,
@@ -1016,6 +1080,8 @@ def rank_acquire_candidates(
     os_mode: str = "",
     desktop: str = "",
     strict_repo: bool = False,
+    min_lifetime_sec: int = DEFAULT_MIN_LIFETIME_SEC,
+    now: float | None = None,
 ) -> list[tuple[int, str, dict]]:
     """Rank idle workers by repository affinity: active_hit (0) > warm_hit (1) > cross_org_borrow (2)."""
     want_repo = (target_repo or "").strip().lower()
@@ -1024,6 +1090,10 @@ def rank_acquire_candidates(
     for s in sessions:
         if s.get("pool_state", "idle") != "idle" or s.get("max_duration_reached"):
             continue
+        if min_lifetime_sec > 0:
+            rem_life = compute_remaining_lifetime_sec(s, now=now)
+            if rem_life is not None and rem_life < min_lifetime_sec:
+                continue
         caps = s.get("capabilities") or {}
         if os_mode and caps.get("os") != os_mode:
             continue
@@ -1296,6 +1366,8 @@ def _try_acquire_candidates(
             res["affinity_tier"] = tier_name
             active = str(caps.get("repo") or "").strip().lower()
             res["needs_repo_switch"] = bool(target_repo and active and active != target_repo.lower())
+            if res.get("remaining_lifetime_sec") is None:
+                res["remaining_lifetime_sec"] = compute_remaining_lifetime_sec(hs)
             if hs.get("run_id") and not no_cache:
                 save_cached_handshake(str(hs["run_id"]), hs)
             return res
@@ -1312,6 +1384,7 @@ def auto_dispatch_and_acquire(
     os_mode: str = "",
     desktop: str = "",
     strict_repo: bool = False,
+    min_lifetime_sec: int = DEFAULT_MIN_LIFETIME_SEC,
     soft_limit: int = DEFAULT_PER_ORG_SOFT_LIMIT,
     wait_timeout_sec: int = DEFAULT_AUTO_DISPATCH_WAIT_TIMEOUT_SEC,
     poll_interval_sec: float = DEFAULT_AUTO_DISPATCH_POLL_INTERVAL_SEC,
@@ -1437,6 +1510,7 @@ def auto_dispatch_and_acquire(
             os_mode=os_mode,
             desktop=desktop,
             strict_repo=strict_repo,
+            min_lifetime_sec=min_lifetime_sec,
         )
         res = _try_acquire_candidates(
             ranked,
@@ -2309,6 +2383,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plist.add_argument("--os", dest="os_mode", default="", choices=["", "linux", "windows"])
     p_plist.add_argument("--desktop", default="", choices=["", "true", "false"])
     p_plist.add_argument("--state", default="", choices=["", "idle", "leased", "draining"])
+    p_plist.add_argument("--target-repo", default="", help="Filter workers matching target repo (active, home, or warm repo)")
 
     p_acq = sub.add_parser("acquire", help="Atomically acquire a lease on an idle worker (with cross-org affinity ranking & auto-dispatch)")
     p_acq.add_argument("--owner", required=True, help="Lease owner identifier (e.g. agent/task ID)")
@@ -2317,6 +2392,12 @@ def main(argv: list[str] | None = None) -> int:
     p_acq.add_argument("--desktop", default="", choices=["", "true", "false"])
     p_acq.add_argument("--target-repo", default="", help="Preferred target repo for affinity ranking (defaults to --repo)")
     p_acq.add_argument("--strict-repo", action="store_true", help="Disallow cross-org borrowing; only acquire workers warm on target-repo")
+    p_acq.add_argument(
+        "--min-lifetime-sec",
+        type=int,
+        default=None,
+        help="Skip workers with fewer than N seconds of remaining lifetime (default 900 or DEVBOX_MIN_LIFETIME_SEC; 0 disables)",
+    )
     p_acq.add_argument(
         "--auto-dispatch",
         dest="auto_dispatch",
@@ -2578,6 +2659,8 @@ def main(argv: list[str] | None = None) -> int:
         registry_repos.extend(fed_cfg.get("registry_repos") or [])
     if args.repo:
         registry_repos.append(args.repo.strip())
+    if not registry_repos and args.cmd == "pool-list" and getattr(args, "target_repo", ""):
+        registry_repos.append(args.target_repo.strip())
     registry_repos = list(dict.fromkeys(registry_repos))
 
     gh_token = _load_gh_token_optional()
@@ -2671,6 +2754,7 @@ def main(argv: list[str] | None = None) -> int:
             sessions = list_pool_sessions(registry_repos[0], gh_token)
         else:
             sessions = list_federated_pool_sessions(registry_repos, gh_token)
+        want_target_repo = (getattr(args, "target_repo", "") or "").strip().lower()
         filtered = []
         for s in sessions:
             caps = s.get("capabilities") or {}
@@ -2682,6 +2766,12 @@ def main(argv: list[str] | None = None) -> int:
                     continue
             if args.state and s.get("pool_state") != args.state:
                 continue
+            if want_target_repo:
+                active_repo = str(caps.get("repo") or "").strip().lower()
+                home_repo = str(caps.get("home_repo") or "").strip().lower()
+                warm_repos_lc = [str(r).strip().lower() for r in (caps.get("warm_repos") or []) if r]
+                if want_target_repo != active_repo and want_target_repo != home_repo and want_target_repo not in warm_repos_lc:
+                    continue
             filtered.append(
                 {
                     "run_id": s.get("run_id"),
@@ -2695,6 +2785,7 @@ def main(argv: list[str] | None = None) -> int:
                     "lease_owner": s.get("lease_owner", ""),
                     "lease_expires_at": s.get("lease_expires_at", 0),
                     "max_duration_reached": bool(s.get("max_duration_reached", False)),
+                    "remaining_lifetime_sec": compute_remaining_lifetime_sec(s),
                     "created_at": s.get("created_at"),
                 }
             )
@@ -2709,6 +2800,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "acquire":
         target_repo = (args.target_repo or args.repo).strip()
+        min_lifetime_sec = (
+            max(0, int(args.min_lifetime_sec))
+            if args.min_lifetime_sec is not None
+            else _default_min_lifetime_sec()
+        )
         req_caps: dict = {}
         if args.os_mode:
             req_caps["os"] = args.os_mode
@@ -2739,6 +2835,7 @@ def main(argv: list[str] | None = None) -> int:
                 os_mode=args.os_mode,
                 desktop=args.desktop,
                 strict_repo=args.strict_repo,
+                min_lifetime_sec=min_lifetime_sec,
             )
         zombie_skip_until: dict[str, float] = {}
         res = _try_acquire_candidates(
@@ -2780,6 +2877,7 @@ def main(argv: list[str] | None = None) -> int:
             os_mode=args.os_mode,
             desktop=args.desktop,
             strict_repo=args.strict_repo,
+            min_lifetime_sec=min_lifetime_sec,
             soft_limit=soft_limit,
             wait_timeout_sec=args.wait_timeout,
             poll_interval_sec=args.poll_interval,

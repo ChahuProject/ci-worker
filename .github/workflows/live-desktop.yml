@@ -391,11 +391,45 @@ jobs:
         with:
           toolchain: ${{ needs.resolve.outputs.toolchain }}
           components: clippy, rustfmt
-      - name: Install cargo-nextest
+      - name: Pre-warm target rust-toolchain.toml
+        if: needs.resolve.outputs.setup_rust == 'true'
+        shell: bash
+        run: |
+          if [ -f target/rust-toolchain.toml ] || [ -f target/rust-toolchain ]; then
+            (cd target && rustup show active-toolchain >/dev/null 2>&1 || true)
+          fi
+      - name: Install cargo-nextest and just
         if: needs.resolve.outputs.nextest == 'true' || needs.resolve.outputs.setup_rust == 'true' || needs.resolve.outputs.os_mode == 'linux' || needs.resolve.outputs.os_mode == 'windows'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest, just
+      - name: Install pengj-templates-cli (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v pengj-templates-cli >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash || true
+          fi
+          if [ -d "$HOME/.local/bin" ]; then
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Install pengj-templates-cli (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command pengj-templates-cli -ErrorAction SilentlyContinue)) {
+            try {
+              $dest = Join-Path $env:USERPROFILE ".local\bin"
+              New-Item -ItemType Directory -Force -Path $dest | Out-Null
+              $zip = Join-Path $env:TEMP "pengj-templates-cli-windows-x86_64.zip"
+              Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/pengj-templates-cli-windows-x86_64.zip" -OutFile $zip
+              Expand-Archive -Path $zip -DestinationPath $dest -Force
+              Remove-Item -Force $zip -ErrorAction SilentlyContinue
+              Add-Content -Path $env:GITHUB_PATH -Value $dest
+            } catch {
+              Write-Warning "Failed to install pengj-templates-cli: $_"
+            }
+          }
       - name: Restore third-party Cargo dependency cache (Cargo.lock hash)
         id: cargo-deps-cache
         if: needs.resolve.outputs.rust_cache == 'true' && hashFiles('target/Cargo.lock') != ''
