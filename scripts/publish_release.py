@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Generate unified SHA256SUMS.txt and publish GitHub Release + assets to TARGET_REPO.
 
-Supports four execution modes via `--mode`:
-  - `open`:     Idempotently create (or reuse) private + public mirror releases up front.
-  - `upload`:   Immediately upload newly produced assets for a build target and record SHA-256 metadata.
-  - `finalize`: Merge per-target SHA-256 metadata, upload unified SHA256SUMS.txt, and write summary.
-  - `full`:     Legacy single-shot mode (create releases, compute SHA256SUMS.txt, upload all assets).
+Supports five execution modes via `--mode` implementing a Draft -> Preview -> Latest lifecycle:
+  - `open`:            Idempotently create (or reuse) private + public mirror releases initially as Draft (`draft=true`).
+  - `upload`:          Immediately upload newly produced assets for a build target and record SHA-256 metadata.
+  - `promote-preview`: Idempotently promote Draft releases to Preview (`draft=false, prerelease=true`) once the first platform completes.
+  - `finalize`:        Merge per-target SHA-256 metadata, upload unified SHA256SUMS.txt, promote to Latest if all targets succeeded, and write summary.
+  - `full`:            Legacy single-shot mode (create releases, compute SHA256SUMS.txt, upload all assets).
 """
 import argparse
 import base64
@@ -391,6 +392,57 @@ def ensure_release(token: str, repo: str, payload: dict) -> tuple[dict, bool]:
     return created, True
 
 
+def promote_release_to_preview(
+    token: str,
+    repo: str,
+    release_id: str | int,
+    *,
+    label: str = "private",
+) -> bool:
+    """Idempotently promote a Draft GitHub Release to Preview (draft=False, prerelease=True).
+
+    Returns True if the release was patched from draft to preview, or False if it was already non-draft.
+    """
+    url = f"https://api.github.com/repos/{repo}/releases/{release_id}"
+    current = gh(token, "GET", url)
+    if not isinstance(current, dict):
+        raise RuntimeError(f"Unexpected response querying {label} release {repo}#{release_id}")
+    if not bool(current.get("draft")):
+        print(
+            f"{label.capitalize()} release (id={release_id}) on {repo} is already published "
+            f"(draft=False, prerelease={bool(current.get('prerelease'))}); skipping promote-preview."
+        )
+        return False
+    gh(token, "PATCH", url, {"draft": False, "prerelease": True})
+    print(
+        f"Promoted {label} release (id={release_id}) on {repo} from Draft to Preview "
+        "(draft=False, prerelease=True)."
+    )
+    return True
+
+
+def promote_release_to_latest(
+    token: str,
+    repo: str,
+    release_id: str | int,
+    *,
+    label: str = "private",
+) -> dict:
+    """Promote a GitHub Release to official Latest (draft=False, prerelease=False, make_latest='true')."""
+    url = f"https://api.github.com/repos/{repo}/releases/{release_id}"
+    patched = gh(
+        token,
+        "PATCH",
+        url,
+        {"draft": False, "prerelease": False, "make_latest": "true"},
+    )
+    print(
+        f"Promoted {label} release (id={release_id}) on {repo} to Latest "
+        "(draft=False, prerelease=False, make_latest='true')."
+    )
+    return patched if isinstance(patched, dict) else {}
+
+
 def resolve_public_mirror_notes(
     *,
     curated_notes: str,
@@ -601,15 +653,20 @@ def run_open() -> None:
         print("Dry-run: skipped opening GitHub Release (notes sanitization verified).")
         return
 
+    # Always create releases initially as Draft (draft=True) so clients never see an empty shell
+    # before the first platform finishes uploading its primary + delta assets.
     payload = build_release_payload(
         tag=tag,
         sha=sha,
         name=release_name,
-        draft=is_draft,
+        draft=True,
         prerelease=is_prerelease,
         release_notes=release_notes,
     )
-    print(f"Ensuring GitHub Release {tag} on {repo} (draft={is_draft}, prerelease={is_prerelease})...")
+    print(
+        f"Ensuring GitHub Release {tag} on {repo} "
+        f"(initial draft=True, requested_draft={is_draft}, prerelease={is_prerelease})..."
+    )
     release, created = ensure_release(token, repo, payload)
     release_id = str(release.get("id") or "").strip()
     if not release_id:
@@ -636,14 +693,14 @@ def run_open() -> None:
             tag=tag,
             sha=None,
             name=release_name,
-            draft=is_draft,
+            draft=True,
             prerelease=is_prerelease,
             release_notes=mirror_notes,
             allow_auto_generate=False,
         )
         print(
             f"Ensuring Public Mirror Release {tag} on {public_release_repo} "
-            f"(draft={is_draft}, prerelease={is_prerelease})..."
+            f"(initial draft=True, requested_draft={is_draft}, prerelease={is_prerelease})..."
         )
         mirror_release, mirror_created = ensure_release(token, public_release_repo, mirror_payload)
         mirror_release_id = str(mirror_release.get("id") or "").strip()
@@ -749,6 +806,35 @@ def run_upload() -> None:
     _save_target_meta(meta_file, target_id, recorded)
 
 
+def run_promote_preview() -> None:
+    """Idempotently promote Draft releases to Preview (draft=False, prerelease=True) after platform upload."""
+    repo = os.environ["TARGET_REPO"].strip()
+    token = os.environ["TARGET_TOKEN"].strip()
+    is_draft = os.environ.get("IS_DRAFT", "false").strip().lower() == "true"
+    dry_run = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+    release_id = os.environ.get("RELEASE_ID", "").strip()
+    mirror_release_id = os.environ.get("MIRROR_RELEASE_ID", "").strip()
+    target_id = os.environ.get("TARGET_ID", "default").strip() or "default"
+    public_release_repo = decode_public_release_repo(
+        os.environ.get("PUBLIC_RELEASE_REPO", ""),
+        os.environ.get("PUBLIC_RELEASE_REPO_B64", ""),
+    )
+    has_public_mirror = bool(public_release_repo and public_release_repo.lower() != repo.lower())
+
+    if dry_run:
+        print(f"Dry-run: skipping promote-preview for target '{target_id}'.")
+        return
+    if is_draft:
+        print(f"Draft mode requested (IS_DRAFT=true): keeping release as Draft for target '{target_id}'.")
+        return
+    if not release_id:
+        raise ValueError("RELEASE_ID is required for promote-preview when DRY_RUN=false")
+
+    promote_release_to_preview(token, repo, release_id, label="private")
+    if has_public_mirror and mirror_release_id:
+        promote_release_to_preview(token, public_release_repo, mirror_release_id, label="mirror")
+
+
 def run_finalize() -> None:
     """Merge per-target SHA-256 metadata, upload SHA256SUMS.txt, and render release summary."""
     repo = os.environ["TARGET_REPO"].strip()
@@ -814,6 +900,10 @@ def run_finalize() -> None:
             )
             mirror_release_url = f"https://github.com/{public_release_repo}/releases/tag/{tag}"
         upload_assets_concurrently(token, upload_tasks, max_workers=UPLOAD_MAX_WORKERS)
+        if not partial_failure and not is_draft and not is_prerelease:
+            promote_release_to_latest(token, repo, release_id, label="private")
+            if has_public_mirror and mirror_release_id:
+                promote_release_to_latest(token, public_release_repo, mirror_release_id, label="mirror")
 
     write_summary(
         repo=repo,
@@ -1010,15 +1100,20 @@ def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description="Publish GitHub Release assets (progressive or single-shot).")
     parser.add_argument(
         "--mode",
-        choices=("full", "open", "upload", "finalize"),
+        choices=("full", "open", "upload", "promote-preview", "finalize"),
         default="full",
-        help="Execution phase: open release early, upload target assets immediately, finalize SHA256SUMS, or full.",
+        help=(
+            "Execution phase: open draft release early, upload target assets immediately, "
+            "promote-preview on first completed platform, finalize SHA256SUMS & promote to Latest, or full."
+        ),
     )
     args = parser.parse_args(argv if argv is not None else [])
     if args.mode == "open":
         run_open()
     elif args.mode == "upload":
         run_upload()
+    elif args.mode == "promote-preview":
+        run_promote_preview()
     elif args.mode == "finalize":
         run_finalize()
     else:

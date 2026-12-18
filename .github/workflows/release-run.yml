@@ -357,6 +357,19 @@ jobs:
           ASSETS_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
           META_DIR: ${{ github.workspace }}/release-meta
         run: python3 worker/scripts/publish_release.py --mode upload
+      - name: Promote release from Draft to Preview (first completed platform)
+        if: needs.resolve.outputs.dry_run != 'true' && needs.resolve.outputs.draft != 'true'
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
+          IS_DRAFT: ${{ needs.resolve.outputs.draft }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          TARGET_ID: ${{ matrix.target.id }}
+        run: python3 worker/scripts/publish_release.py --mode promote-preview
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         run: sccache --show-stats || true
@@ -587,6 +600,20 @@ jobs:
           ASSETS_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
           META_DIR: ${{ github.workspace }}\release-meta
         run: python worker\scripts\publish_release.py --mode upload
+      - name: Promote release from Draft to Preview (first completed platform)
+        if: needs.resolve.outputs.dry_run != 'true' && needs.resolve.outputs.draft != 'true'
+        shell: pwsh
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
+          MIRROR_RELEASE_ID: ${{ needs.resolve.outputs.mirror_release_id }}
+          IS_DRAFT: ${{ needs.resolve.outputs.draft }}
+          DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
+          TARGET_ID: ${{ matrix.target.id }}
+        run: python worker\scripts\publish_release.py --mode promote-preview
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         shell: pwsh

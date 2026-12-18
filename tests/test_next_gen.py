@@ -499,12 +499,11 @@ class TestWorkflowGuardrailsNextGen(unittest.TestCase):
         self.assertIn("upload_private_artifacts.py", wf)
         self.assertEqual(wf.count("uses: actions/checkout@v7"), wf.count("persist-credentials: false"))
 
-    def test_sync_upstream_workflow(self):
-        wf = (REPO_ROOT / ".github" / "workflows" / "sync-upstream.yml").read_text(encoding="utf-8")
-        self.assertIn("github.repository != 'pengjiaxusz/ci-worker'", wf)
+    def test_sync_upstream_retired_in_favor_of_sync_forks(self):
+        self.assertFalse((REPO_ROOT / ".github" / "workflows" / "sync-upstream.yml").exists())
+        wf = (REPO_ROOT / ".github" / "workflows" / "sync-forks.yml").read_text(encoding="utf-8")
+        self.assertIn("github.repository == 'pengjiaxusz/ci-worker'", wf)
         self.assertIn("merge-upstream", wf)
-        self.assertIn("schedule:", wf)
-        self.assertIn("workflow_dispatch:", wf)
 
 
 if __name__ == "__main__":

@@ -1250,11 +1250,12 @@ class TestWorkflowYamlValidity(unittest.TestCase):
         self.assertNotIn("steps.meta.outputs.public_release_repo ", release_wf)
         self.assertEqual(
             release_wf.count("PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}"),
-            7,
+            9,
         )
-        # Progressive non-blocking release contract: open in resolve, upload primary before delta, upload delta before post-cache, finalize lightweight metadata
+        # Progressive non-blocking release contract: open draft in resolve, upload primary & delta, promote-preview, finalize to Latest
         self.assertIn("publish_release.py --mode open", release_wf)
         self.assertIn("publish_release.py --mode upload", release_wf)
+        self.assertIn("publish_release.py --mode promote-preview", release_wf)
         self.assertIn("publish_release.py --mode finalize", release_wf)
         self.assertIn("release_id: ${{ steps.open_release.outputs.release_id }}", release_wf)
         self.assertIn("mirror_release_id: ${{ steps.open_release.outputs.mirror_release_id }}", release_wf)
@@ -1271,6 +1272,10 @@ class TestWorkflowYamlValidity(unittest.TestCase):
             self.assertLess(
                 sec.index("name: Generate delta manifest & patches"),
                 sec.index("name: Upload delta release assets immediately (before post-cache)"),
+            )
+            self.assertLess(
+                sec.index("name: Upload delta release assets immediately (before post-cache)"),
+                sec.index("name: Promote release from Draft to Preview (first completed platform)"),
             )
         self.assertIn('CARGO_TERM_QUIET: "true"', release_wf)
         self.assertNotIn('CARGO_TERM_QUIET: "false"', release_wf)
@@ -1594,8 +1599,69 @@ class TestProgressiveReleaseModes(unittest.TestCase):
             self.assertEqual(len(uploaded), 2)
             self.assertEqual({u[3] for u in uploaded}, {"update-manifest-linux-x64.json"})
 
-            # 4. finalize — merges metadata & uploads SHA256SUMS.txt only
+            # Verify --mode open ALWAYS creates both releases initially as draft=True even when IS_DRAFT=false
+            post_calls = [c for c in created_calls if c[0] == "POST"]
+            self.assertEqual(len(post_calls), 2)
+            for _, _, body in post_calls:
+                self.assertTrue(body["draft"])
+
+            # 3b. promote-preview — first completed platform promotes Draft -> Preview (draft=False, prerelease=True)
+            release_states = {
+                "1001": {"id": 1001, "draft": True, "prerelease": False},
+                "2002": {"id": 2002, "draft": True, "prerelease": False},
+            }
+            state_calls = []
+
+            def fake_state_gh(token, method, url, body=None):
+                state_calls.append((method, url, body))
+                rid = url.rsplit("/", 1)[-1]
+                if method == "GET":
+                    return dict(release_states[rid])
+                if method == "PATCH":
+                    release_states[rid].update(body or {})
+                    return dict(release_states[rid])
+                raise AssertionError(f"unexpected gh call: {method} {url}")
+
+            env_promote = {
+                "TARGET_REPO": "Org/priv",
+                "TARGET_TOKEN": "tok",
+                "PUBLIC_RELEASE_REPO_B64": pub_b64,
+                "RELEASE_TAG": "v1.2.3",
+                "RELEASE_ID": "1001",
+                "MIRROR_RELEASE_ID": "2002",
+                "IS_DRAFT": "false",
+                "DRY_RUN": "false",
+                "TARGET_ID": "linux-x64",
+            }
+            with mock.patch.dict(os.environ, env_promote, clear=False), mock.patch.object(
+                publish_release, "gh", side_effect=fake_state_gh
+            ):
+                publish_release.main(["--mode", "promote-preview"])
+
+            patch_calls = [c for c in state_calls if c[0] == "PATCH"]
+            self.assertEqual(len(patch_calls), 2)
+            self.assertEqual(
+                {c[1] for c in patch_calls},
+                {
+                    "https://api.github.com/repos/Org/priv/releases/1001",
+                    "https://api.github.com/repos/Org/pub-releases/releases/2002",
+                },
+            )
+            for _, _, body in patch_calls:
+                self.assertEqual(body, {"draft": False, "prerelease": True})
+
+            # Second platform calling promote-preview is idempotent (no PATCH when already draft=False)
+            state_calls.clear()
+            with mock.patch.dict(os.environ, dict(env_promote, TARGET_ID="win-x64"), clear=False), mock.patch.object(
+                publish_release, "gh", side_effect=fake_state_gh
+            ):
+                publish_release.main(["--mode", "promote-preview"])
+            self.assertEqual([c for c in state_calls if c[0] == "PATCH"], [])
+            self.assertEqual(len([c for c in state_calls if c[0] == "GET"]), 2)
+
+            # 4. finalize — merges metadata, uploads SHA256SUMS.txt, and promotes to Latest
             uploaded.clear()
+            state_calls.clear()
             env_fin = {
                 "TARGET_REPO": "Org/priv",
                 "TARGET_TOKEN": "tok",
@@ -1616,7 +1682,7 @@ class TestProgressiveReleaseModes(unittest.TestCase):
             }
             with mock.patch.dict(os.environ, env_fin, clear=False), mock.patch.object(
                 publish_release, "upload_assets_concurrently", side_effect=fake_upload
-            ):
+            ), mock.patch.object(publish_release, "gh", side_effect=fake_state_gh):
                 publish_release.main(["--mode", "finalize"])
 
             self.assertEqual(len(uploaded), 2)
@@ -1624,17 +1690,90 @@ class TestProgressiveReleaseModes(unittest.TestCase):
             sums_txt = (finalize_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertIn("app-linux.tar.gz", sums_txt)
             self.assertIn("update-manifest-linux-x64.json", sums_txt)
+            fin_patches = [c for c in state_calls if c[0] == "PATCH"]
+            self.assertEqual(len(fin_patches), 2)
+            for _, _, body in fin_patches:
+                self.assertEqual(body, {"draft": False, "prerelease": False, "make_latest": "true"})
 
-            # 5. partial failure still uploads SHA256SUMS.txt then exits non-zero
+            # 5. partial failure still uploads SHA256SUMS.txt, NEVER promotes to Latest, and exits non-zero
             uploaded.clear()
+            state_calls.clear()
             env_partial = dict(env_fin, BUILD_FAILED="true")
             with mock.patch.dict(os.environ, env_partial, clear=False), mock.patch.object(
                 publish_release, "upload_assets_concurrently", side_effect=fake_upload
-            ):
+            ), mock.patch.object(publish_release, "gh", side_effect=fake_state_gh):
                 with self.assertRaises(SystemExit) as cm:
                     publish_release.main(["--mode", "finalize"])
             self.assertEqual(cm.exception.code, 1)
             self.assertEqual({u[3] for u in uploaded}, {"SHA256SUMS.txt"})
+            self.assertEqual(state_calls, [])
+
+    def test_draft_and_prerelease_and_dry_run_never_promote_to_latest(self):
+        import base64
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_dir = Path(tmp) / "release-meta"
+            meta_dir.mkdir()
+            (meta_dir / "assets-linux-x64.json").write_text(
+                '{"target_id": "linux-x64", "assets": {"app.tar.gz": {"name": "app.tar.gz", "size": 10, "sha256": "abc"}}}',
+                encoding="utf-8",
+            )
+            finalize_dir = Path(tmp) / "release-finalize"
+            pub_b64 = base64.b64encode(b"Org/pub-releases").decode("ascii")
+
+            gh_calls = []
+
+            def fail_if_called(token, method, url, body=None):
+                gh_calls.append((method, url, body))
+                return {}
+
+            base_env = {
+                "TARGET_REPO": "Org/priv",
+                "TARGET_TOKEN": "tok",
+                "PUBLIC_RELEASE_REPO_B64": pub_b64,
+                "RELEASE_TAG": "v1.2.3-rc.1",
+                "RELEASE_SHA": "abcdef1234567890",
+                "RELEASE_ID": "1001",
+                "MIRROR_RELEASE_ID": "2002",
+                "TARGET_ID": "linux-x64",
+                "META_DIR": str(meta_dir),
+                "FINALIZE_OUT_DIR": str(finalize_dir),
+                "BUILD_FAILED": "false",
+            }
+
+            # promote-preview skipped when IS_DRAFT=true
+            with mock.patch.dict(os.environ, dict(base_env, IS_DRAFT="true", DRY_RUN="false"), clear=False), mock.patch.object(
+                publish_release, "gh", side_effect=fail_if_called
+            ):
+                publish_release.main(["--mode", "promote-preview"])
+            self.assertEqual(gh_calls, [])
+
+            # promote-preview skipped when DRY_RUN=true
+            with mock.patch.dict(os.environ, dict(base_env, IS_DRAFT="false", DRY_RUN="true"), clear=False), mock.patch.object(
+                publish_release, "gh", side_effect=fail_if_called
+            ):
+                publish_release.main(["--mode", "promote-preview"])
+            self.assertEqual(gh_calls, [])
+
+            # finalize with IS_DRAFT=true must NOT promote to Latest
+            with mock.patch.dict(
+                os.environ, dict(base_env, IS_DRAFT="true", IS_PRERELEASE="false", DRY_RUN="false"), clear=False
+            ), mock.patch.object(publish_release, "upload_assets_concurrently", return_value=[]), mock.patch.object(
+                publish_release, "gh", side_effect=fail_if_called
+            ):
+                publish_release.main(["--mode", "finalize"])
+            self.assertEqual(gh_calls, [])
+
+            # finalize with IS_PRERELEASE=true must NOT promote to Latest
+            with mock.patch.dict(
+                os.environ, dict(base_env, IS_DRAFT="false", IS_PRERELEASE="true", DRY_RUN="false"), clear=False
+            ), mock.patch.object(publish_release, "upload_assets_concurrently", return_value=[]), mock.patch.object(
+                publish_release, "gh", side_effect=fail_if_called
+            ):
+                publish_release.main(["--mode", "finalize"])
+            self.assertEqual(gh_calls, [])
 
 if __name__ == "__main__":
     unittest.main()

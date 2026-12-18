@@ -1,8 +1,8 @@
 name: Cache Warmer (Private Repo Proxy)
 
-# 私有仓库公共依赖基线预热代理工作流（由各组织公开 `<org>/ci-worker` 自动运行）：
-# - 每 6 小时巡检 `secrets.TARGET_REPO` 默认分支的 `Cargo.lock` + `rust-toolchain.toml` 哈希。
-# - 未变化时 5 秒退出；变化时自动预热 Linux 与 Windows 的 `rust-cache` + `sccache` 缓存供热机复用。
+# Private-repo dependency baseline cache warmer proxy workflow (runs on each org's public `<org>/ci-worker`):
+# - Checks `Cargo.lock` + `rust-toolchain.toml` hash on `secrets.TARGET_REPO`'s default branch every 6 hours.
+# - Exits in ~5s when unchanged; warms Linux and Windows `rust-cache` + `sccache` caches for warm runners when changed.
 
 on:
   schedule:

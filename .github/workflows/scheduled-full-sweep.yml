@@ -1,10 +1,10 @@
 name: Scheduled Full Sweep (Private Repo Proxy)
 
-# 私有仓库高频定时全量巡检代理工作流（由各组织公开 `<org>/ci-worker` 零差异 Fork 自动运行）：
-# - 每 30 分钟巡检 `secrets.TARGET_REPO` 默认分支；若无 `TARGET_REPO`（如上游模板仓自身）直接跳过。
-# - 5 秒轻量哨兵比对默认分支 HEAD 与本代理仓变量 `CI_FULL_GREEN_SHA`；无新提交零开销退出。
-# - 有新提交时按目标仓 `.pengj-templates/test-partitions.toml` 展开全部分区与分片，并行跑完 Linux + Windows 全量（含 slow/gui/e2e）。
-# - 全绿推进 `CI_FULL_GREEN_SHA` 并自动关闭目标仓 `ci:main-red` 追踪 Issue；失败则在目标仓创建或原地更新唯一 `ci:main-red` Issue。
+# Private-repo scheduled full-sweep proxy workflow (runs on each org's zero-diff public `<org>/ci-worker` fork):
+# - Polls `secrets.TARGET_REPO`'s default branch every 30 minutes; skips cleanly when `TARGET_REPO` is unset (e.g. upstream template repo).
+# - Lightweight ~5s sentinel compares default branch HEAD against proxy variable `CI_FULL_GREEN_SHA` and exits early if unchanged.
+# - On new commits, expands all partitions and shards from `.pengj-templates/test-partitions.toml` and runs full Linux + Windows suites (including slow/gui/e2e) in parallel.
+# - Advances `CI_FULL_GREEN_SHA` and closes the `ci:main-red` tracking issue on green; creates or updates the single `ci:main-red` issue on failure.
 
 on:
   schedule:
@@ -434,22 +434,22 @@ jobs:
             RANGE_TEXT="$(GH_TOKEN="$TARGET_TOKEN" gh api "repos/${TARGET_REPO}/compare/${LAST_GREEN}...${HEAD_SHA}" --jq '.commits[] | "- `" + .sha[0:8] + "` " + (.commit.message | split("\n")[0])' 2>/dev/null || true)"
           fi
           BODY=$(cat <<EOF
-          定时全量巡检（Scheduled Full Sweep）在默认分支 \`${HEAD_SHA:0:12}\` 失败。
+          Scheduled Full Sweep failed on the default branch at \`${HEAD_SHA:0:12}\`.
 
-          - **运行链接**：${RUN_URL}
-          - **规划/水位线检查**：\`${CHECK_RES}\`
-          - **Linux 全量结果**：\`${LINUX_RES}\`
-          - **Windows 全量结果**：\`${WIN_RES}\`
-          - **上次绿灯水位线**：\`${LAST_GREEN:-<none>}\`
+          - **Run URL**: ${RUN_URL}
+          - **Plan / Watermark Check**: \`${CHECK_RES}\`
+          - **Linux Full Sweep**: \`${LINUX_RES}\`
+          - **Windows Full Sweep**: \`${WIN_RES}\`
+          - **Last Green Watermark**: \`${LAST_GREEN:-<none>}\`
 
-          ### 嫌疑提交区间（\`${LAST_GREEN:-<init>}..${HEAD_SHA:0:12}\`）
-          ${RANGE_TEXT:-（无法自动获取对比区间，请查看 Run 日志）}
+          ### Suspect Commit Range (\`${LAST_GREEN:-<init>}..${HEAD_SHA:0:12}\`)
+          ${RANGE_TEXT:-(Unable to fetch commit range automatically; see workflow run logs.)}
           EOF
           )
           if [ -n "$EXISTING" ]; then
             GH_TOKEN="$TARGET_TOKEN" gh issue edit "$EXISTING" --repo "$TARGET_REPO" --body "$BODY"
           else
-            ISSUE_URL="$(GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): 主分支定时全量巡检失败" --label "ci:main-red" --assignee pengjiaxusz --body "$BODY" 2>/dev/null || GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): 主分支定时全量巡检失败" --label "ci:main-red" --body "$BODY")"
+            ISSUE_URL="$(GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): default branch scheduled full sweep failed" --label "ci:main-red" --assignee pengjiaxusz --body "$BODY" 2>/dev/null || GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): default branch scheduled full sweep failed" --label "ci:main-red" --body "$BODY")"
             ISSUE_NUM="${ISSUE_URL##*/}"
             if [ -n "$ISSUE_NUM" ]; then
               OWNER="${TARGET_REPO%%/*}"
