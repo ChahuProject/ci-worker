@@ -1,0 +1,107 @@
+name: Scheduled Auto Release (Private Repo Proxy)
+
+# Private-repo scheduled auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork):
+# - Polls `secrets.TARGET_REPO` every 15 minutes; skips cleanly (~5s) when `TARGET_REPO` is unset or `[release.auto].enabled` is false.
+# - Evaluates release baseline (latest semver Release), ignore_paths, quiet_minutes debounce, cooldown_minutes, min_commits / max_wait_minutes, and gate (`head` or `full_sweep`).
+# - When triggered, dispatches `release-run.yml` with `version=auto` and exact `ref=<candidate_sha>`, reusing the existing Cloud Release Runner pipeline.
+# - Emergency kill switch: set proxy repo variable `AUTO_RELEASE_PAUSED=true`.
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force auto-release check (bypass quiet/cooldown/threshold/failed-sha guards)"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Dispatch release-run.yml in dry_run mode (build & verify only, no Git tag/Release)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: scheduled-auto-release-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  check-and-dispatch:
+    name: check-auto-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Evaluate auto-release policy
+        id: check
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          CI_FULL_GREEN_SHA: ${{ vars.CI_FULL_GREEN_SHA }}
+          AUTO_RELEASE_FAILED_SHA: ${{ vars.AUTO_RELEASE_FAILED_SHA }}
+          AUTO_RELEASE_PAUSED: ${{ vars.AUTO_RELEASE_PAUSED }}
+          FORCE: ${{ inputs.force || false }}
+        run: python3 scripts/check_auto_release.py
+
+      - name: Dispatch Cloud Release Runner (release-run.yml)
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        env:
+          PROXY_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN || github.token }}
+          CANDIDATE_SHA: ${{ steps.check.outputs.candidate_sha }}
+          PRERELEASE: ${{ steps.check.outputs.prerelease }}
+          TARGETS: ${{ steps.check.outputs.targets }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          REASON: ${{ steps.check.outputs.reason }}
+        run: |
+          set -euo pipefail
+          echo "Dispatching release-run.yml for ${CANDIDATE_SHA} (${REASON})..."
+          args=(
+            workflow run release-run.yml
+            --repo "$PROXY_REPO"
+            -f version=auto
+            -f "ref=${CANDIDATE_SHA}"
+            -f "prerelease=${PRERELEASE}"
+            -f draft=false
+            -f "dry_run=${DRY_RUN}"
+          )
+          if [ -n "$TARGETS" ]; then
+            args+=(-f "targets=${TARGETS}")
+          fi
+          gh "${args[@]}"

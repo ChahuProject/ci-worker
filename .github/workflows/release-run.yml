@@ -51,7 +51,7 @@ on:
     types: [run-release]
 
 concurrency:
-  group: release-run-${{ inputs.version || github.event.client_payload.version || github.run_id }}
+  group: release-run-${{ github.repository }}
   cancel-in-progress: false
 
 env:
@@ -674,6 +674,7 @@ jobs:
           path: release-meta
           merge-multiple: true
       - name: Merge SHA256SUMS.txt & finalize release
+        id: finalize_release
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
@@ -695,3 +696,47 @@ jobs:
           META_DIR: release-meta
           BUILD_FAILED: ${{ (needs.build-linux.result == 'failure' || needs.build-windows.result == 'failure') && 'true' || 'false' }}
         run: python3 scripts/publish_release.py --mode finalize
+      - name: Sync auto-release failure watermark & issue
+        if: always() && needs.resolve.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RUN_URL: ${{ needs.resolve.outputs.run_url }}
+          BUILD_FAILED: ${{ (needs.build-linux.result == 'failure' || needs.build-windows.result == 'failure') && 'true' || 'false' }}
+          FINALIZE_OUTCOME: ${{ steps.finalize_release.outcome }}
+        run: |
+          set -euo pipefail
+          OK="true"
+          if [ "$BUILD_FAILED" = "true" ] || [ "$FINALIZE_OUTCOME" != "success" ]; then
+            OK="false"
+          fi
+          EXISTING="$(GH_TOKEN="$TARGET_TOKEN" gh issue list --repo "$TARGET_REPO" --label "ci:auto-release-failed" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          if [ "$OK" = "true" ]; then
+            GH_TOKEN="$TARGET_TOKEN" gh variable delete AUTO_RELEASE_FAILED_SHA --repo "$PROXY_REPO" 2>/dev/null || GH_TOKEN="$PROXY_TOKEN" gh variable delete AUTO_RELEASE_FAILED_SHA --repo "$PROXY_REPO" 2>/dev/null || true
+            if [ -n "$EXISTING" ]; then
+              GH_TOKEN="$TARGET_TOKEN" gh issue close "$EXISTING" --repo "$TARGET_REPO" --comment "Cloud Release \`${RELEASE_TAG}\` succeeded at \`${RELEASE_SHA:0:12}\` (${RUN_URL}). Auto-release unblocked." || true
+            fi
+          else
+            GH_TOKEN="$TARGET_TOKEN" gh variable set AUTO_RELEASE_FAILED_SHA --repo "$PROXY_REPO" --body "$RELEASE_SHA" 2>/dev/null || GH_TOKEN="$PROXY_TOKEN" gh variable set AUTO_RELEASE_FAILED_SHA --repo "$PROXY_REPO" --body "$RELEASE_SHA" 2>/dev/null || true
+            GH_TOKEN="$TARGET_TOKEN" gh label create "ci:auto-release-failed" --repo "$TARGET_REPO" --color "B60205" --description "Cloud release failed and paused auto-release for this SHA" 2>/dev/null || true
+            BODY=$(cat <<EOF
+          Cloud Release Runner failed for \`${RELEASE_TAG}\` at \`${RELEASE_SHA:0:12}\`.
+
+          - **Run URL**: ${RUN_URL}
+          - **Build Failed**: \`${BUILD_FAILED}\`
+          - **Finalize Outcome**: \`${FINALIZE_OUTCOME}\`
+
+          \`AUTO_RELEASE_FAILED_SHA\` has been set to \`${RELEASE_SHA}\` so \`scheduled-auto-release.yml\` will not retry this commit until a new commit lands or a manual release succeeds.
+          EOF
+          )
+            if [ -n "$EXISTING" ]; then
+              GH_TOKEN="$TARGET_TOKEN" gh issue edit "$EXISTING" --repo "$TARGET_REPO" --body "$BODY" || true
+            else
+              GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(release): cloud release failed at ${RELEASE_SHA:0:12}" --label "ci:auto-release-failed" --body "$BODY" || true
+            fi
+          fi
