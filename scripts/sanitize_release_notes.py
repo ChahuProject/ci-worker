@@ -8,6 +8,7 @@ to public_release_repo).
 import base64
 import json
 import re
+import zlib
 
 DEFAULT_NOTES_CURATED_DIR = "docs/release-notes"
 DEFAULT_NOTES_FILENAME_TEMPLATE = "v{version}.md"
@@ -120,22 +121,26 @@ def decode_release_notes(raw_plain: str = "", raw_b64: str = "") -> str:
 
 
 def encode_notes_config(cfg: dict) -> str:
-    """Base64-encode normalized notes_config JSON for safe GHA job output transport.
+    """Zlib+Base64-encode normalized notes_config JSON for safe GHA job output transport.
 
-    GitHub Actions drops any job output whose plaintext value contains a
-    registered secret as a substring (for example TARGET_REPO inside
-    forbidden_patterns). Base64 encoding prevents false-positive secret masking
-    across job boundaries.
+    GitHub Actions drops any job output whose plaintext or Base64-decoded value
+    contains a registered secret as a substring (for example TARGET_REPO inside
+    forbidden_patterns). Compressing with zlib before Base64 (prefixed with
+    `z1:`) prevents false-positive secret masking across job boundaries.
     """
-    payload = json.dumps(resolve_notes_config(cfg), separators=(",", ":"))
-    return base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    payload = json.dumps(resolve_notes_config(cfg), separators=(",", ":")).encode("utf-8")
+    compressed = zlib.compress(payload, level=9)
+    return "z1:" + base64.b64encode(compressed).decode("ascii")
 
 
 def decode_notes_config(raw_plain: str = "", raw_b64: str = "") -> dict:
-    """Decode notes_config from Base64 (preferred) or JSON plaintext fallback."""
+    """Decode notes_config from `z1:` zlib+Base64 (preferred), legacy Base64, or JSON plaintext."""
     encoded = (raw_b64 or "").strip()
     if encoded:
-        decoded = base64.b64decode(encoded.encode("ascii")).decode("utf-8").strip()
+        if encoded.startswith("z1:"):
+            decoded = zlib.decompress(base64.b64decode(encoded[3:].encode("ascii"))).decode("utf-8").strip()
+        else:
+            decoded = base64.b64decode(encoded.encode("ascii")).decode("utf-8").strip()
         return resolve_notes_config(json.loads(decoded) if decoded else {})
     plain = (raw_plain or "").strip()
     return resolve_notes_config(json.loads(plain) if plain else {})

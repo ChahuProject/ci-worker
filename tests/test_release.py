@@ -1339,7 +1339,10 @@ class TestWorkflowYamlValidity(unittest.TestCase):
                     cc_with["key"],
                     "release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ hashFiles('target/Cargo.lock') }}",
                 )
-                self.assertNotIn("restore-keys", cc_with)
+                self.assertIn(
+                    "release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-",
+                    cc_with["restore-keys"],
+                )
 
                 sub_steps = [s for s in steps if s.get("id") == "sub_hash"]
                 self.assertEqual(len(sub_steps), 1)

@@ -275,10 +275,16 @@ class TestResolveAndPublishIntegration(unittest.TestCase):
                 self.assertEqual(calls, [("POST", "https://api.github.com/repos/Org/priv/releases")])
 
     def test_notes_config_b64_roundtrip_and_fallback(self):
+        import base64
         cfg = srn.resolve_notes_config({"forbidden_patterns": ["Org/secret-repo"], "public_mode": "curated_only"})
         encoded = srn.encode_notes_config(cfg)
+        self.assertTrue(encoded.startswith("z1:"))
         self.assertNotIn("Org/secret-repo", encoded)
+        self.assertNotIn(base64.b64encode(b"Org/secret-repo").decode("ascii").rstrip("="), encoded)
         self.assertEqual(srn.decode_notes_config(raw_b64=encoded), cfg)
+        # Legacy raw base64 compatibility
+        legacy_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
+        self.assertEqual(srn.decode_notes_config(raw_b64=legacy_b64), cfg)
         self.assertEqual(srn.decode_notes_config(raw_plain=json.dumps(cfg)), cfg)
         self.assertEqual(srn.decode_notes_config(), srn.resolve_notes_config({}))
 

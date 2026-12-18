@@ -76,7 +76,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
 
@@ -203,7 +203,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
 
@@ -297,7 +297,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
 
@@ -389,7 +389,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
 

@@ -118,7 +118,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
       - name: Resolve release manifest & version
@@ -186,7 +186,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
       - name: Checkout target repo
@@ -247,6 +247,8 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
           key: release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ hashFiles('target/Cargo.lock') }}
+          restore-keys: |
+            release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-
       - name: Cache release target artifacts
         if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
         uses: actions/cache@v6
@@ -419,7 +421,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
       - name: Checkout target repo
@@ -469,6 +471,8 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
           key: release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-${{ hashFiles('target/Cargo.lock') }}
+          restore-keys: |
+            release-cargo-${{ runner.os }}-${{ needs.resolve.outputs.repo_hash }}-
       - name: Cache release target artifacts
         if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
         uses: actions/cache@v6
@@ -628,7 +632,7 @@ jobs:
         if: steps.app_check.outputs.enabled == 'true'
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ secrets.TARGET_APP_ID }}
+          client-id: ${{ secrets.TARGET_APP_ID }}
           private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
       - name: Checkout worker scripts
