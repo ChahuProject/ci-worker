@@ -16,6 +16,7 @@ class ScheduledSweepWorkflowContractTest(unittest.TestCase):
         self.assertIn("test-part plan --dir target --force-all --format gha-matrix", text)
         self.assertIn("ci:main-red", text)
         self.assertIn("--no-install-recommends", text)
+        self.assertIn("cargo metadata --locked", text)
 
     def test_cache_warmer_workflow_contracts(self) -> None:
         text = (WF_DIR / "cache-warmer.yml").read_text(encoding="utf-8")

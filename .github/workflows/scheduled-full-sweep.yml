@@ -240,6 +240,14 @@ jobs:
           shared-key: ${{ needs.check-watermark.outputs.slug }}-sweep-linux-${{ matrix.partition }}
           save-if: "true"
 
+      - name: Verify Cargo.lock consistency (--locked)
+        working-directory: target
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo metadata --locked --format-version 1 >/dev/null
+          fi
+
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 

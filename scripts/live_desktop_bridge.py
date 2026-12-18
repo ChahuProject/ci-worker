@@ -132,6 +132,19 @@ DEFAULT_LEASE_TTL_SEC = 1800
 DEFAULT_DRAIN_GRACE_SEC = 600
 
 
+def _sha256_file(path: str) -> str | None:
+    if not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
 def detect_default_os_mode() -> str:
     return "windows" if sys.platform == "win32" else "linux"
 
@@ -2601,7 +2614,11 @@ class BridgeState:
                     **self._lease_metadata_snapshot(),
                 }
 
+        lock_path = os.path.join(self.workspace_dir, "Cargo.lock")
+        pre_lock_sha = _sha256_file(lock_path)
         exec_res = self.run_exec(exec_payload)
+        post_lock_sha = _sha256_file(lock_path)
+        cargo_lock_drifted = bool(pre_lock_sha is not None and post_lock_sha != pre_lock_sha)
         self._heartbeat_lease_on_exec(payload)
         exec_meta = {k: v for k, v in exec_res.items() if k not in ("stdout", "stderr")}
         return {
@@ -2613,6 +2630,7 @@ class BridgeState:
             "stdout": exec_res.get("stdout", ""),
             "stderr": exec_res.get("stderr", ""),
             "exec_id": exec_res.get("exec_id", ""),
+            "cargo_lock_drifted": cargo_lock_drifted,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             **self._lease_metadata_snapshot(),
         }

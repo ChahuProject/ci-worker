@@ -925,5 +925,97 @@ class TestSyncExecHeartbeatAndCleanGitRef(unittest.TestCase):
             self.assertTrue(cargo_cfg.is_file())
             self.assertEqual(cargo_cfg.read_text(encoding="utf-8"), "[build]\nincremental = true\n")
 
+
+class TestCargoLockDriftGuard(unittest.TestCase):
+    def test_bridge_run_sync_exec_cargo_lock_drifted_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, remote_ws, _ = _init_repo_pair(tmp)
+            state = bridge.BridgeState(
+                workspace_dir=remote_ws,
+                target_repo="owner/demo",
+                bearer_token="secret-bearer",
+                idle_timeout_sec=1200,
+                max_duration_sec=19800,
+                enable_desktop=False,
+            )
+
+            # 1) Cargo.lock does not exist -> cargo_lock_drifted is False
+            res_missing = state.run_sync_exec({"exec": {"cmd": "echo no-lock", "timeout_sec": 30}})
+            self.assertTrue(res_missing["ok"])
+            self.assertIs(res_missing["cargo_lock_drifted"], False)
+
+            # 2) Cargo.lock exists and is untouched -> cargo_lock_drifted is False
+            lock_file = Path(remote_ws, "Cargo.lock")
+            lock_file.write_text("# lock v1\nversion = 4\n", encoding="utf-8")
+            res_untouched = state.run_sync_exec({"exec": {"cmd": "echo untouched", "timeout_sec": 30}})
+            self.assertTrue(res_untouched["ok"])
+            self.assertIs(res_untouched["cargo_lock_drifted"], False)
+
+            # 3) Cargo.lock exists and is mutated by command -> cargo_lock_drifted is True
+            mutate_cmd = f"echo mutated >> {lock_file}"
+            res_mutated = state.run_sync_exec({"exec": {"cmd": mutate_cmd, "timeout_sec": 30}})
+            self.assertTrue(res_mutated["ok"])
+            self.assertIs(res_mutated["cargo_lock_drifted"], True)
+
+    def test_cli_sync_exec_warns_on_stderr_when_cargo_lock_drifted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_ws, _, _ = _init_repo_pair(tmp)
+
+            def _fake_call_bridge(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+                resp = {
+                    "ok": True,
+                    "stage": "exec",
+                    "exit_code": 0,
+                    "stdout": "ok\n",
+                    "stderr": "",
+                    "cargo_lock_drifted": True,
+                    "lease_owner": "agent-lock",
+                    "lease_expires_at": int(time.time()) + 300,
+                    "lease_remaining_sec": 300,
+                }
+                return json.dumps(resp).encode("utf-8"), "application/json"
+
+            fake_hs = {
+                "run_id": "42424",
+                "registry_repo": "owner/ci-worker",
+                "url": "https://worker.trycloudflare.com",
+                "transport": "cloudflared",
+                "capabilities": {"os": "linux"},
+            }
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(client, "load_gh_token", return_value="tok"),
+                mock.patch.object(client, "_init_client_token_provider", return_value=None),
+                mock.patch.object(client, "load_cached_handshake", return_value=fake_hs),
+                mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge),
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "42424",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "cargo test",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            parsed_stdout = json.loads(out_buf.getvalue())
+            self.assertTrue(parsed_stdout["cargo_lock_drifted"])
+            self.assertNotIn("WARNING: remote command mutated Cargo.lock", out_buf.getvalue())
+            expected_warn = (
+                "[devbox] WARNING: remote command mutated Cargo.lock; "
+                "local Cargo.lock is out of sync and will fail --locked builds. "
+                f"Run: devbox --run-id 42424 lock-sync --workdir {local_ws}"
+            )
+            self.assertIn(expected_warn, err_buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

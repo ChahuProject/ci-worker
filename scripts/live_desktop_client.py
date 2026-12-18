@@ -3109,6 +3109,12 @@ def main(argv: list[str] | None = None) -> int:
             _format_devbox_lease_echo(run_id_str, lease_owner, lease_remaining_sec),
             file=sys.stderr,
         )
+        if parsed is not None and parsed.get("cargo_lock_drifted"):
+            print(
+                "[devbox] WARNING: remote command mutated Cargo.lock; local Cargo.lock is out of sync and will fail --locked builds. "
+                f"Run: devbox --run-id {run_id_str} lock-sync --workdir {args.workdir}",
+                file=sys.stderr,
+            )
         return 0
 
     if args.cmd == "git-sync":
