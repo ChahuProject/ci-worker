@@ -9,6 +9,8 @@ name: Scheduled Full Sweep (Private Repo Proxy)
 on:
   schedule:
     - cron: "*/30 * * * *"
+  repository_dispatch:
+    types: [full-sweep-check, main-pushed]
   workflow_dispatch:
     inputs:
       force:
@@ -18,6 +20,16 @@ on:
         default: false
       run_windows:
         description: "Also run full Windows sweep in parallel"
+        required: false
+        type: boolean
+        default: true
+      delay_seconds:
+        description: "Fixed-cadence wait before checking (seconds; used by self-chain, 0 = immediate)"
+        required: false
+        type: string
+        default: "0"
+      chain:
+        description: "Chain the next fixed-cadence check after this run completes"
         required: false
         type: boolean
         default: true
@@ -45,7 +57,7 @@ jobs:
   check-watermark:
     name: check-watermark
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 75
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
       target_repo: ${{ steps.gate.outputs.target_repo }}
@@ -58,6 +70,20 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       has_matrix: ${{ steps.plan.outputs.has_matrix }}
     steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Wait for fixed cadence interval
+        if: inputs.delay_seconds != '' && inputs.delay_seconds != '0'
+        shell: bash
+        env:
+          DELAY_SECONDS: ${{ inputs.delay_seconds || '0' }}
+        run: python3 worker/scripts/scheduled_cadence.py sleep
+
       - name: Check GitHub App credentials
         id: app_check
         shell: bash
@@ -477,3 +503,66 @@ jobs:
         with:
           path: .ci-full-green-sha
           key: ci-full-green-${{ needs.check-watermark.outputs.head_sha }}
+
+  schedule-next:
+    name: cleanup-and-chain-next
+    needs: [check-watermark, sweep-linux, sweep-windows, finalize]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Clean up old workflow runs
+        if: always()
+        shell: bash
+        env:
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+        run: |
+          python3 scripts/scheduled_cadence.py cleanup \
+            --workflow scheduled-full-sweep.yml \
+            --keep-recent 10 \
+            --keep-failures 3
+
+      - name: Chain next fixed-cadence check
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != false)
+        shell: bash
+        env:
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch || 'main' }}
+          PAUSED: ${{ vars.FULL_SWEEP_PAUSED || 'false' }}
+          CHAIN_ENABLED: ${{ inputs.chain || 'true' }}
+          INTERVAL_SECONDS: ${{ vars.FULL_SWEEP_INTERVAL_SECONDS || '1800' }}
+        run: |
+          python3 scripts/scheduled_cadence.py chain \
+            --workflow scheduled-full-sweep.yml \
+            --interval-seconds "${INTERVAL_SECONDS}" 

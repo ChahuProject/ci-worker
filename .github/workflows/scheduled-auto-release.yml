@@ -1,14 +1,18 @@
 name: Scheduled Auto Release (Private Repo Proxy)
 
-# Private-repo scheduled auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork):
-# - Polls `secrets.TARGET_REPO` every 15 minutes; skips cleanly (~5s) when `TARGET_REPO` is unset or `[release.auto].enabled` is false.
-# - Evaluates release baseline (latest semver Release), ignore_paths, quiet_minutes debounce, cooldown_minutes, min_commits / max_wait_minutes, and gate (`head` or `full_sweep`).
-# - When triggered, dispatches `release-run.yml` with `version=auto` and exact `ref=<candidate_sha>`, reusing the existing Cloud Release Runner pipeline.
+# Private-repo fixed-cadence auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork):
+# - Runs on a reliable 30-minute rolling cadence via shared `scripts/scheduled_cadence.py` self-chaining
+#   (avoids GitHub Actions `on.schedule` multi-hour delays/drops; `schedule` remains only as a bootstrap fallback).
+# - Fixed-interval throttle (NOT idle-time debounce): new commits do NOT reset the countdown.
+# - When a new commit exists past cooldown, dispatches `release-run.yml` with `version=auto` and exact `ref=<candidate_sha>`.
+# - Cleans up stale completed runs automatically (keeps latest 10 runs and 3 recent failures).
 # - Emergency kill switch: set proxy repo variable `AUTO_RELEASE_PAUSED=true`.
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
+  repository_dispatch:
+    types: [auto-release-check, main-pushed]
   workflow_dispatch:
     inputs:
       force:
@@ -21,6 +25,16 @@ on:
         required: false
         type: boolean
         default: false
+      delay_seconds:
+        description: "Fixed-cadence wait before checking (seconds; used by self-chain, 0 = immediate)"
+        required: false
+        type: string
+        default: "0"
+      chain:
+        description: "Chain the next fixed-cadence check after this run completes"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: scheduled-auto-release-${{ github.repository }}
@@ -34,13 +48,20 @@ jobs:
   check-and-dispatch:
     name: check-auto-release
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 75
     steps:
       - name: Checkout worker scripts
         uses: actions/checkout@v7
         with:
           sparse-checkout: scripts
           persist-credentials: false
+
+      - name: Wait for fixed cadence interval
+        if: inputs.delay_seconds != '' && inputs.delay_seconds != '0'
+        shell: bash
+        env:
+          DELAY_SECONDS: ${{ inputs.delay_seconds || '0' }}
+        run: python3 scripts/scheduled_cadence.py sleep
 
       - name: Check GitHub App credentials
         id: app_check
@@ -105,3 +126,31 @@ jobs:
             args+=(-f "targets=${TARGETS}")
           fi
           gh "${args[@]}"
+
+      - name: Clean up old workflow runs
+        if: always()
+        shell: bash
+        env:
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+        run: |
+          python3 scripts/scheduled_cadence.py cleanup \
+            --workflow scheduled-auto-release.yml \
+            --keep-recent 10 \
+            --keep-failures 3
+
+      - name: Chain next fixed-cadence check
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != false)
+        shell: bash
+        env:
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          DEFAULT_REF: ${{ github.event.repository.default_branch || 'main' }}
+          PAUSED: ${{ vars.AUTO_RELEASE_PAUSED || 'false' }}
+          CHAIN_ENABLED: ${{ inputs.chain || 'true' }}
+          INTERVAL_SECONDS: ${{ vars.AUTO_RELEASE_INTERVAL_SECONDS || '1800' }}
+        run: |
+          python3 scripts/scheduled_cadence.py chain \
+            --workflow scheduled-auto-release.yml \
+            --interval-seconds "${INTERVAL_SECONDS}"

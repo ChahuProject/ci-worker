@@ -229,7 +229,7 @@ class AutoReleasePolicyTest(unittest.TestCase):
 
     def test_workflow_contracts(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "scheduled-auto-release.yml").read_text(encoding="utf-8")
-        self.assertIn('cron: "*/15 * * * *"', wf)
+        self.assertIn('cron: "*/30 * * * *"', wf)
         self.assertIn("check_auto_release.py", wf)
         self.assertIn("AUTO_RELEASE_PAUSED", wf)
         self.assertIn("AUTO_RELEASE_FAILED_SHA", wf)
