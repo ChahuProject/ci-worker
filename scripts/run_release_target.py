@@ -78,12 +78,26 @@ def collect_assets(base_dir: str, patterns: list[str], out_dir: str) -> list[str
     return collected
 
 
+def _safe_print(text: str, *, file=None) -> None:
+    stream = file if file is not None else sys.stdout
+    try:
+        print(text, file=stream, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "utf-8"
+        safe_text = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe_text, file=stream, flush=True)
+
+
 def _exec_shell(cmd: str, env: dict[str, str], *, capture_output: bool = False) -> subprocess.CompletedProcess:
-    kwargs = {"env": env}
+    child_env = env.copy()
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    child_env.setdefault("PYTHONUTF8", "1")
+    kwargs: dict = {"env": child_env}
     if capture_output:
         kwargs["stdout"] = subprocess.PIPE
         kwargs["stderr"] = subprocess.STDOUT
         kwargs["text"] = True
+        kwargs["encoding"] = "utf-8"
         kwargs["errors"] = "replace"
     if os.name == "nt" and shutil.which("pwsh"):
         return subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], **kwargs)
@@ -129,7 +143,7 @@ def run_parallel_shell_cmds(commands: list[str], env: dict[str, str]) -> None:
     for _, cmd, rc, elapsed, out in results:
         print(f"\n==> [parallel] {cmd}", flush=True)
         if out:
-            print(out.rstrip(), flush=True)
+            _safe_print(out.rstrip())
         if rc != 0:
             print(f"==> [parallel failed] exit={rc} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
             if first_rc == 0:
