@@ -1866,6 +1866,67 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
             self.assertTrue((inc_new / "s-002-new").exists())
             self.assertFalse(inc_3p.exists())
 
+
+    def test_release_build_preset_resolution_override_and_cache_isolation(self):
+        # fast-incremental expands to the 4 canonical Cargo release env vars
+        env_fast, auto_cf = resolve_release.resolve_target_release_env(
+            None,
+            None,
+            rust_cache=True,
+            cache_workspace_crates=True,
+            toolchain="nightly-2026-11-23",
+            release_preset="fast-incremental",
+        )
+        self.assertTrue(auto_cf)
+        self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_LTO"], "off")
+        self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "256")
+        self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_INCREMENTAL"], "true")
+        self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_STRIP"], "true")
+
+        # Equivalent explicit env produces the EXACT same cache tag (zero cache bust on migration)
+        env_explicit, _ = resolve_release.resolve_target_release_env(
+            None,
+            {
+                "CARGO_PROFILE_RELEASE_LTO": "off",
+                "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "256",
+                "CARGO_PROFILE_RELEASE_INCREMENTAL": "true",
+                "CARGO_PROFILE_RELEASE_STRIP": "true",
+            },
+            rust_cache=True,
+            cache_workspace_crates=True,
+            toolchain="nightly-2026-11-23",
+        )
+        self.assertEqual(
+            resolve_release.compute_rust_env_cache_tag(env_fast, None),
+            resolve_release.compute_rust_env_cache_tag(env_explicit, None),
+        )
+
+        # Target-level build_preset='dist' overrides top-level 'fast-incremental' and isolates cache tag
+        env_dist, _ = resolve_release.resolve_target_release_env(
+            None,
+            {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "8"},
+            rust_cache=True,
+            cache_workspace_crates=True,
+            toolchain="nightly-2026-11-23",
+            release_preset="fast-incremental",
+            target_preset="dist",
+        )
+        self.assertEqual(env_dist["CARGO_PROFILE_RELEASE_LTO"], "thin")
+        self.assertEqual(env_dist["CARGO_PROFILE_RELEASE_INCREMENTAL"], "false")
+        self.assertEqual(env_dist["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "8")
+        self.assertNotEqual(
+            resolve_release.compute_rust_env_cache_tag(env_fast, None),
+            resolve_release.compute_rust_env_cache_tag(env_dist, None),
+        )
+
+        # Target-level 'none' opts out of top-level preset
+        name_none, dict_none = resolve_release.resolve_build_preset_env("fast-incremental", "none")
+        self.assertEqual((name_none, dict_none), ("", {}))
+
+        # Unknown preset raises ValueError
+        with self.assertRaises(ValueError):
+            resolve_release.resolve_build_preset_env("turbo-invalid", None)
+
     def test_release_workflow_rolling_sha_incremental_and_prune_guardrails(self):
         wf_text = (REPO_ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
         self.assertIn("target/target/release/incremental", wf_text)

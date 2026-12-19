@@ -293,6 +293,35 @@ def resolve_delta_config(raw_delta: object) -> dict:
     }
 
 
+
+RELEASE_BUILD_PRESETS: dict[str, dict[str, str]] = {
+    "fast-incremental": {
+        "CARGO_PROFILE_RELEASE_LTO": "off",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "256",
+        "CARGO_PROFILE_RELEASE_INCREMENTAL": "true",
+        "CARGO_PROFILE_RELEASE_STRIP": "true",
+    },
+    "dist": {
+        "CARGO_PROFILE_RELEASE_LTO": "thin",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+        "CARGO_PROFILE_RELEASE_INCREMENTAL": "false",
+        "CARGO_PROFILE_RELEASE_STRIP": "true",
+    },
+}
+
+
+def resolve_build_preset_env(release_preset: object, target_preset: object) -> tuple[str, dict[str, str]]:
+    """Resolve optional release/target build_preset into (preset_name, default_env_dict)."""
+    raw = target_preset if target_preset is not None and str(target_preset).strip() != "" else release_preset
+    name = str(raw or "").strip().lower()
+    if not name or name == "none":
+        return "", {}
+    if name not in RELEASE_BUILD_PRESETS:
+        valid = ", ".join(sorted([*RELEASE_BUILD_PRESETS.keys(), "none"]))
+        raise ValueError(f"Invalid release build_preset '{raw}': expected one of {valid}")
+    return name, dict(RELEASE_BUILD_PRESETS[name])
+
+
 def resolve_target_release_env(
     release_env: object,
     target_env: object,
@@ -300,13 +329,16 @@ def resolve_target_release_env(
     rust_cache: bool,
     cache_workspace_crates: bool,
     toolchain: str,
+    release_preset: object = None,
+    target_preset: object = None,
 ) -> tuple[dict[str, str], bool]:
-    """Merge release/target env and auto-enable CARGO_UNSTABLE_CHECKSUM_FRESHNESS for nightly workspace cache.
+    """Merge preset/release/target env and auto-enable CARGO_UNSTABLE_CHECKSUM_FRESHNESS for nightly workspace cache.
 
     Returns (merged_env, auto_checksum_freshness_enabled).
     """
+    _, preset_env = resolve_build_preset_env(release_preset, target_preset)
     merged: dict[str, str] = {}
-    for raw in (release_env, target_env):
+    for raw in (preset_env, release_env, target_env):
         if not isinstance(raw, dict):
             continue
         for k, v in raw.items():
@@ -448,6 +480,8 @@ def resolve_release_plan(
             rust_cache=rust_cache,
             cache_workspace_crates=cache_workspace_crates,
             toolchain=eff_toolchain,
+            release_preset=release_cfg.get("build_preset"),
+            target_preset=t.get("build_preset"),
         )
         base_shared = str(t.get("cache_shared_key") or f"release-{tid}").strip()
         env_tag = compute_rust_env_cache_tag(effective_env, None)

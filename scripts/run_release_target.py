@@ -9,6 +9,7 @@ import time
 import sys
 import tomllib
 
+from resolve_release import resolve_build_preset_env
 from run_worker_job import load_github_env_updates
 
 
@@ -119,6 +120,14 @@ def main():
     env = os.environ.copy()
     env.setdefault("CARGO_TERM_QUIET", "true")
     env.setdefault("CARGO_TERM_PROGRESS_WHEN", "never")
+    preset_name, preset_env = resolve_build_preset_env(
+        release_cfg.get("build_preset"),
+        target.get("build_preset"),
+    )
+    if preset_name:
+        print(f"==> Applying release build_preset='{preset_name}'", flush=True)
+    for k, v in preset_env.items():
+        env[str(k)] = str(v)
     explicit_env_keys: set[str] = set()
     for k, v in (release_cfg.get("env") or {}).items():
         ks = str(k)
