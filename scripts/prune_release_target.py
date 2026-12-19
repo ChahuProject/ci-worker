@@ -12,7 +12,7 @@ from pathlib import Path
 
 _DEP_ARTIFACT_RE = re.compile(r"^(lib)?([A-Za-z0-9_]+)-([0-9a-f]{16})(?:\..+)?$")
 _FP_DIR_RE = re.compile(r"^([A-Za-z0-9_-]+)-([0-9a-f]{16})$")
-_INC_CRATE_RE = re.compile(r"^([A-Za-z0-9_-]+)-([0-9a-f]{10,16})$")
+_INC_CRATE_RE = re.compile(r"^([A-Za-z0-9_-]+)-([a-z0-9]{10,16})$")
 
 
 def discover_workspace_crates(workspace_root: Path) -> set[str]:
@@ -197,7 +197,19 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
                 continue
             m = _INC_CRATE_RE.match(entry.name)
             if m:
-                crate_dirs.setdefault(m.group(1), []).append(entry)
+                crate_name = m.group(1)
+                # Third-party crates rarely change between releases; drop their incremental caches
+                # so the release-target archive stays lean and fast to restore/save.
+                if ws_crates and crate_name not in ws_crates:
+                    sz = _path_size(entry)
+                    try:
+                        shutil.rmtree(entry)
+                        removed += 1
+                        freed += sz
+                    except OSError:
+                        pass
+                    continue
+                crate_dirs.setdefault(crate_name, []).append(entry)
 
         kept_inc_dirs: list[Path] = []
         for dirs in crate_dirs.values():

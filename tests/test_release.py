@@ -1835,8 +1835,10 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
             os.utime(fp_new, (2000, 2000))
 
             # Incremental: two crate hash dirs + multiple sessions + working dir
-            inc_old = inc / "dunting-111111111111"
-            inc_new = inc / "dunting-222222222222"
+            inc_old = inc / "dunting-1z9k3m4p8q2a"
+            inc_new = inc / "dunting-2z9k3m4p8q2b"
+            inc_3p = inc / "serde-3z9k3m4p8q2c"
+            (inc_3p / "s-001-3p").mkdir(parents=True)
             (inc_old / "s-001-aaa").mkdir(parents=True)
             (inc_new / "s-001-old").mkdir(parents=True)
             (inc_new / "s-002-new").mkdir(parents=True)
@@ -1862,6 +1864,7 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
             self.assertFalse((inc_new / "s-001-old").exists())
             self.assertFalse((inc_new / "s-003-working").exists())
             self.assertTrue((inc_new / "s-002-new").exists())
+            self.assertFalse(inc_3p.exists())
 
     def test_release_workflow_rolling_sha_incremental_and_prune_guardrails(self):
         wf_text = (REPO_ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
