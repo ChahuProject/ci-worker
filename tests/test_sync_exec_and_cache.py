@@ -1017,5 +1017,127 @@ class TestCargoLockDriftGuard(unittest.TestCase):
             self.assertIn(expected_warn, err_buf.getvalue())
 
 
+    def test_bridge_run_sync_exec_emits_cargo_lock_diff_gz_b64(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, remote_ws, _ = _init_repo_pair(tmp)
+            state = bridge.BridgeState(
+                workspace_dir=remote_ws,
+                target_repo="owner/demo",
+                bearer_token="secret-bearer",
+                idle_timeout_sec=1200,
+                max_duration_sec=19800,
+                enable_desktop=False,
+            )
+            lock_file = Path(remote_ws, "Cargo.lock")
+            lock_file.write_text('version = 4\nname = "demo"\n', encoding="utf-8")
+            res_untouched = state.run_sync_exec({"exec": {"cmd": "echo ok", "timeout_sec": 30}})
+            self.assertNotIn("cargo_lock_diff_gz_b64", res_untouched)
+
+            mutate_cmd = f"printf 'extra = true\\n' >> {lock_file}"
+            res_mutated = state.run_sync_exec({"exec": {"cmd": mutate_cmd, "timeout_sec": 30}})
+            self.assertTrue(res_mutated["cargo_lock_drifted"])
+            diff_b64 = res_mutated.get("cargo_lock_diff_gz_b64")
+            self.assertIsInstance(diff_b64, str)
+            decoded = gzip.decompress(base64.b64decode(diff_b64.encode("ascii"))).decode("utf-8")
+            self.assertIn("--- a/Cargo.lock", decoded)
+            self.assertIn("+++ b/Cargo.lock", decoded)
+            self.assertIn("+extra = true", decoded)
+
+    def test_cli_sync_exec_auto_syncs_cargo_lock_and_respects_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local_ws, _, _ = _init_repo_pair(tmp)
+            lock_file = Path(local_ws, "Cargo.lock")
+            original = 'version = 4\n\n[[package]]\nname = "demo"\n'
+            updated = original + 'dependencies = ["unbound-input"]\n'
+            lock_file.write_text(original, encoding="utf-8")
+            subprocess.run(["git", "-C", local_ws, "add", "Cargo.lock"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", local_ws, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "add Cargo.lock"], check=True, capture_output=True)
+
+            diff_b64 = bridge._build_cargo_lock_diff_gz_b64(original.encode("utf-8"), updated.encode("utf-8"))
+            self.assertIsNotNone(diff_b64)
+
+            def _fake_call_bridge(hs, method, path, *, repo="", gh_token="", payload=None, timeout=120):
+                resp = {
+                    "ok": True,
+                    "stage": "exec",
+                    "exit_code": 0,
+                    "stdout": "ok\n",
+                    "stderr": "",
+                    "cargo_lock_drifted": True,
+                    "cargo_lock_diff_gz_b64": diff_b64,
+                    "lease_owner": "agent-lock",
+                    "lease_expires_at": int(time.time()) + 300,
+                    "lease_remaining_sec": 300,
+                }
+                return json.dumps(resp).encode("utf-8"), "application/json"
+
+            fake_hs = {
+                "run_id": "42424",
+                "registry_repo": "owner/ci-worker",
+                "url": "https://worker.trycloudflare.com",
+                "transport": "cloudflared",
+                "capabilities": {"os": "linux"},
+            }
+
+            # 1) With --no-auto-lock-sync -> local Cargo.lock unchanged, emits WARNING
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(client, "load_gh_token", return_value="tok"),
+                mock.patch.object(client, "_init_client_token_provider", return_value=None),
+                mock.patch.object(client, "load_cached_handshake", return_value=fake_hs),
+                mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge),
+                redirect_stdout(stdout_buf),
+                redirect_stderr(stderr_buf),
+            ):
+                rc = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "42424",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "--no-auto-lock-sync",
+                        "cargo check",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(lock_file.read_text(encoding="utf-8"), original)
+            self.assertIn("WARNING: remote command mutated Cargo.lock", stderr_buf.getvalue())
+            out_json = json.loads(stdout_buf.getvalue())
+            self.assertNotIn("cargo_lock_diff_gz_b64", out_json)
+
+            # 2) Default (auto-sync enabled) -> local Cargo.lock automatically updated
+            stdout_buf2 = io.StringIO()
+            stderr_buf2 = io.StringIO()
+            with (
+                mock.patch.object(client, "load_gh_token", return_value="tok"),
+                mock.patch.object(client, "_init_client_token_provider", return_value=None),
+                mock.patch.object(client, "load_cached_handshake", return_value=fake_hs),
+                mock.patch.object(client, "call_bridge", side_effect=_fake_call_bridge),
+                redirect_stdout(stdout_buf2),
+                redirect_stderr(stderr_buf2),
+            ):
+                rc2 = client.main(
+                    [
+                        "--registry-repo",
+                        "owner/ci-worker",
+                        "--run-id",
+                        "42424",
+                        "sync-exec",
+                        "--workdir",
+                        local_ws,
+                        "cargo check",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(lock_file.read_text(encoding="utf-8"), updated)
+            self.assertIn("AUTO-SYNCED Cargo.lock", stderr_buf2.getvalue())
+            out_json2 = json.loads(stdout_buf2.getvalue())
+            self.assertIs(out_json2.get("cargo_lock_auto_synced"), True)
+            self.assertNotIn("cargo_lock_diff_gz_b64", out_json2)
+
 if __name__ == "__main__":
     unittest.main()

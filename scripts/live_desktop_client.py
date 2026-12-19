@@ -2306,6 +2306,26 @@ def _can_query_direct_bridge_status(hs: dict | None) -> bool:
     return transport == "cloudflared"
 
 
+def _apply_cargo_lock_diff_gz_b64(workdir: str, diff_gz_b64: str) -> tuple[bool, str]:
+    """Decode a gzipped base64 unified diff for Cargo.lock and apply it to local workdir."""
+    try:
+        diff_bytes = gzip.decompress(base64.b64decode(diff_gz_b64.encode("ascii")))
+    except Exception as exc:
+        return False, f"invalid cargo_lock_diff_gz_b64 payload: {exc}"
+    if not diff_bytes.strip():
+        return False, "empty Cargo.lock diff"
+    proc = subprocess.run(
+        ["git", "-C", workdir, "apply", "--whitespace=nowarn", "-"],
+        input=diff_bytes,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        return False, err or f"git apply exited with {proc.returncode}"
+    return True, ""
+
+
 def _resolve_sync_exec_lease_info(
     parsed: dict | None,
     hs: dict | None,
@@ -2532,6 +2552,7 @@ def main(argv: list[str] | None = None) -> int:
     p_se.add_argument("--max-bytes", type=int, default=32768)
     p_se.add_argument("--offset", type=int, default=None)
     p_se.add_argument("--no-clean-first", action="store_true")
+    p_se.add_argument("--no-auto-lock-sync", action="store_true", help="Do not automatically apply remote Cargo.lock updates back to local workdir")
     p_se.add_argument(
         "--tail",
         type=int,
@@ -3085,7 +3106,36 @@ def main(argv: list[str] | None = None) -> int:
             gh_token=gh_token,
         )
 
+        auto_lock_sync = (
+            not getattr(args, "no_auto_lock_sync", False)
+            and os.environ.get("DEVBOX_AUTO_LOCK_SYNC", "1").strip() != "0"
+        )
+        lock_sync_note = ""
+        lock_sync_warn = ""
         if parsed is not None:
+            diff_gz_b64 = parsed.pop("cargo_lock_diff_gz_b64", None)
+            if parsed.get("cargo_lock_drifted"):
+                local_lock = os.path.join(args.workdir, "Cargo.lock")
+                if auto_lock_sync and isinstance(diff_gz_b64, str) and diff_gz_b64 and os.path.isfile(local_lock):
+                    applied, apply_err = _apply_cargo_lock_diff_gz_b64(args.workdir, diff_gz_b64)
+                    parsed["cargo_lock_auto_synced"] = applied
+                    if applied:
+                        lock_sync_note = (
+                            "[devbox] AUTO-SYNCED Cargo.lock back to local workspace "
+                            "(remote command updated Cargo.lock; pass --no-auto-lock-sync to disable)."
+                        )
+                    else:
+                        lock_sync_warn = (
+                            f"[devbox] WARNING: remote command mutated Cargo.lock and auto-sync failed ({apply_err}); "
+                            "local Cargo.lock is out of sync and will fail --locked builds. "
+                            f"Run: devbox --run-id {run_id_str} lock-sync --workdir {args.workdir}"
+                        )
+                else:
+                    lock_sync_warn = (
+                        "[devbox] WARNING: remote command mutated Cargo.lock; local Cargo.lock is out of sync and will fail --locked builds. "
+                        f"Run: devbox --run-id {run_id_str} lock-sync --workdir {args.workdir}"
+                    )
+
             if lease_owner is not None and "lease_owner" not in parsed:
                 parsed["lease_owner"] = lease_owner
             if lease_remaining_sec is not None and "lease_remaining_sec" not in parsed:
@@ -3109,12 +3159,10 @@ def main(argv: list[str] | None = None) -> int:
             _format_devbox_lease_echo(run_id_str, lease_owner, lease_remaining_sec),
             file=sys.stderr,
         )
-        if parsed is not None and parsed.get("cargo_lock_drifted"):
-            print(
-                "[devbox] WARNING: remote command mutated Cargo.lock; local Cargo.lock is out of sync and will fail --locked builds. "
-                f"Run: devbox --run-id {run_id_str} lock-sync --workdir {args.workdir}",
-                file=sys.stderr,
-            )
+        if lock_sync_note:
+            print(lock_sync_note, file=sys.stderr)
+        elif lock_sync_warn:
+            print(lock_sync_warn, file=sys.stderr)
         return 0
 
     if args.cmd == "git-sync":

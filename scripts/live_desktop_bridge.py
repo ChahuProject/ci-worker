@@ -19,6 +19,7 @@ import base64
 import concurrent.futures
 import collections
 import gzip
+import difflib
 import hashlib
 import io
 import hmac
@@ -130,6 +131,43 @@ def validate_repo_slug(repo: str) -> str:
     return slug
 DEFAULT_LEASE_TTL_SEC = 1800
 DEFAULT_DRAIN_GRACE_SEC = 600
+
+
+def _read_file_bytes(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _build_cargo_lock_diff_gz_b64(
+    pre_bytes: bytes | None,
+    post_bytes: bytes | None,
+    *,
+    max_gz_bytes: int = 524288,
+) -> str | None:
+    if pre_bytes is None or post_bytes is None or pre_bytes == post_bytes:
+        return None
+    try:
+        pre_lines = pre_bytes.decode("utf-8").splitlines(keepends=True)
+        post_lines = post_bytes.decode("utf-8").splitlines(keepends=True)
+    except UnicodeDecodeError:
+        return None
+    diff_text = "".join(
+        difflib.unified_diff(
+            pre_lines,
+            post_lines,
+            fromfile="a/Cargo.lock",
+            tofile="b/Cargo.lock",
+        )
+    )
+    if not diff_text:
+        return None
+    gz = gzip.compress(diff_text.encode("utf-8"))
+    if len(gz) > max_gz_bytes:
+        return None
+    return base64.b64encode(gz).decode("ascii")
 
 
 def _sha256_file(path: str) -> str | None:
@@ -2615,13 +2653,20 @@ class BridgeState:
                 }
 
         lock_path = os.path.join(self.workspace_dir, "Cargo.lock")
-        pre_lock_sha = _sha256_file(lock_path)
+        pre_lock_bytes = _read_file_bytes(lock_path)
+        pre_lock_sha = hashlib.sha256(pre_lock_bytes).hexdigest() if pre_lock_bytes is not None else None
         exec_res = self.run_exec(exec_payload)
-        post_lock_sha = _sha256_file(lock_path)
+        post_lock_bytes = _read_file_bytes(lock_path)
+        post_lock_sha = hashlib.sha256(post_lock_bytes).hexdigest() if post_lock_bytes is not None else None
         cargo_lock_drifted = bool(pre_lock_sha is not None and post_lock_sha != pre_lock_sha)
+        cargo_lock_diff_gz_b64 = (
+            _build_cargo_lock_diff_gz_b64(pre_lock_bytes, post_lock_bytes)
+            if cargo_lock_drifted
+            else None
+        )
         self._heartbeat_lease_on_exec(payload)
         exec_meta = {k: v for k, v in exec_res.items() if k not in ("stdout", "stderr")}
-        return {
+        result = {
             "ok": bool(exec_res.get("ok")),
             "stage": "exec",
             "sync": sync_res,
@@ -2634,6 +2679,9 @@ class BridgeState:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             **self._lease_metadata_snapshot(),
         }
+        if cargo_lock_diff_gz_b64:
+            result["cargo_lock_diff_gz_b64"] = cargo_lock_diff_gz_b64
+        return result
 
     def run_git_sync(self, payload: dict) -> dict:
         """Backward-compatible wrapper for /git-sync."""
