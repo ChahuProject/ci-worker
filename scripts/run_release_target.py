@@ -119,10 +119,21 @@ def main():
     env = os.environ.copy()
     env.setdefault("CARGO_TERM_QUIET", "true")
     env.setdefault("CARGO_TERM_PROGRESS_WHEN", "never")
+    explicit_env_keys: set[str] = set()
     for k, v in (release_cfg.get("env") or {}).items():
-        env[str(k)] = str(v)
+        ks = str(k)
+        env[ks] = str(v)
+        explicit_env_keys.add(ks)
     for k, v in (target.get("env") or {}).items():
-        env[str(k)] = str(v)
+        ks = str(k)
+        env[ks] = str(v)
+        explicit_env_keys.add(ks)
+    if (
+        "CARGO_INCREMENTAL" not in explicit_env_keys
+        and env.get("CARGO_PROFILE_RELEASE_INCREMENTAL", "").strip().lower() in ("true", "1")
+    ):
+        env["CARGO_INCREMENTAL"] = "1"
+        print("==> Enabled CARGO_INCREMENTAL=1 (CARGO_PROFILE_RELEASE_INCREMENTAL=true)", flush=True)
     if env.get("RELEASE_AUTO_CHECKSUM_FRESHNESS", "").strip().lower() == "true":
         injected: list[str] = []
         if "CARGO_UNSTABLE_CHECKSUM_FRESHNESS" not in env:

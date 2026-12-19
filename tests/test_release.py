@@ -1775,5 +1775,102 @@ class TestProgressiveReleaseModes(unittest.TestCase):
                 publish_release.main(["--mode", "finalize"])
             self.assertEqual(gh_calls, [])
 
+
+
+class TestReleaseTargetCacheOptimization(unittest.TestCase):
+    def test_prune_release_target_dedups_workspace_keeps_third_party_and_prunes_incremental(self):
+        import tempfile
+        import time
+        import prune_release_target
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            (ws / "crates" / "dunting-store").mkdir(parents=True)
+            (ws / "Cargo.toml").write_text(
+                '[package]\nname = "dunting"\nversion = "0.1.0"\n'
+                '[workspace]\nmembers = ["crates/dunting-store"]\n',
+                encoding="utf-8",
+            )
+            (ws / "crates" / "dunting-store" / "Cargo.toml").write_text(
+                '[package]\nname = "dunting-store"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+
+            rel = ws / "target" / "release"
+            deps = rel / "deps"
+            fp = rel / ".fingerprint"
+            inc = rel / "incremental"
+            deps.mkdir(parents=True)
+            fp.mkdir(parents=True)
+            inc.mkdir(parents=True)
+
+            # Workspace crate duplicate hashes (old vs new)
+            old_rlib = deps / "libdunting-1111111111111111.rlib"
+            new_rlib = deps / "libdunting-2222222222222222.rlib"
+            old_rlib.write_bytes(b"old" * 100)
+            new_rlib.write_bytes(b"new" * 100)
+            os.utime(old_rlib, (1000, 1000))
+            os.utime(new_rlib, (2000, 2000))
+
+            # Third-party crate with two semver hashes MUST both survive
+            syn1 = deps / "libsyn-aaaaaaaaaaaaaaaa.rlib"
+            syn2 = deps / "libsyn-bbbbbbbbbbbbbbbb.rlib"
+            syn1.write_bytes(b"syn1")
+            syn2.write_bytes(b"syn2")
+            os.utime(syn1, (1000, 1000))
+            os.utime(syn2, (2000, 2000))
+
+            # PDB debug file MUST be removed
+            pdb = deps / "dunting-2222222222222222.pdb"
+            pdb.write_bytes(b"pdb" * 50)
+
+            # Fingerprint duplicates for workspace crate
+            fp_old = fp / "dunting-1111111111111111"
+            fp_new = fp / "dunting-2222222222222222"
+            fp_old.mkdir()
+            fp_new.mkdir()
+            (fp_old / "lib-dunting").write_bytes(b"x")
+            (fp_new / "lib-dunting").write_bytes(b"y")
+            os.utime(fp_old, (1000, 1000))
+            os.utime(fp_new, (2000, 2000))
+
+            # Incremental: two crate hash dirs + multiple sessions + working dir
+            inc_old = inc / "dunting-111111111111"
+            inc_new = inc / "dunting-222222222222"
+            (inc_old / "s-001-aaa").mkdir(parents=True)
+            (inc_new / "s-001-old").mkdir(parents=True)
+            (inc_new / "s-002-new").mkdir(parents=True)
+            (inc_new / "s-003-working").mkdir(parents=True)
+            (inc_new / "s-001-old" / "dep-graph.bin").write_bytes(b"old")
+            (inc_new / "s-002-new" / "dep-graph.bin").write_bytes(b"new")
+            os.utime(inc_old, (1000, 1000))
+            os.utime(inc_new, (2000, 2000))
+            os.utime(inc_new / "s-001-old", (1000, 1000))
+            os.utime(inc_new / "s-002-new", (2000, 2000))
+
+            removed, freed = prune_release_target.prune_release_target(rel, ws)
+            self.assertGreaterEqual(removed, 5)
+            self.assertGreater(freed, 0)
+            self.assertFalse(old_rlib.exists())
+            self.assertTrue(new_rlib.exists())
+            self.assertTrue(syn1.exists())
+            self.assertTrue(syn2.exists())
+            self.assertFalse(pdb.exists())
+            self.assertFalse(fp_old.exists())
+            self.assertTrue(fp_new.exists())
+            self.assertFalse(inc_old.exists())
+            self.assertFalse((inc_new / "s-001-old").exists())
+            self.assertFalse((inc_new / "s-003-working").exists())
+            self.assertTrue((inc_new / "s-002-new").exists())
+
+    def test_release_workflow_rolling_sha_incremental_and_prune_guardrails(self):
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
+        self.assertIn("target/target/release/incremental", wf_text)
+        self.assertIn("-${{ needs.resolve.outputs.sha }}", wf_text)
+        self.assertEqual(wf_text.count("Prune stale release target artifacts before cache save"), 2)
+        self.assertIn("Prune superseded release caches (best-effort)", wf_text)
+        self.assertIn("CACHE_ONLY_PREFIXES: release-target-,release-cargo-", wf_text)
+
+
 if __name__ == "__main__":
     unittest.main()

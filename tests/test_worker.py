@@ -448,6 +448,24 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
+    def test_release_target_and_cargo_prefix_grouping(self):
+        h1 = "a" * 64
+        h2 = "b" * 64
+        k_t1 = f"release-target-Windows-0b3f58de-dunting-windows-release-env-2c515d9b-{h1}-2eb207b6-111111111111"
+        k_t2 = f"release-target-Windows-0b3f58de-dunting-windows-release-env-2c515d9b-{h2}-99999999-222222222222"
+        self.assertEqual(
+            prune_caches.prefix_of(k_t1),
+            "release-target-Windows-0b3f58de-dunting-windows-release-env-2c515d9b",
+        )
+        self.assertEqual(prune_caches.prefix_of(k_t1), prune_caches.prefix_of(k_t2))
+
+        k_c1 = f"release-cargo-Linux-0b3f58de-{h1}"
+        k_c2 = f"release-cargo-Linux-0b3f58de-{h2}"
+        self.assertEqual(prune_caches.prefix_of(k_c1), "release-cargo-Linux-0b3f58de")
+        self.assertEqual(prune_caches.prefix_of(k_c1), prune_caches.prefix_of(k_c2))
+
+
 class TestQuietBuildOutputDefaults(unittest.TestCase):
     def test_ensure_utf8_env_sets_quiet_defaults_without_overriding_explicit(self):
         import run_worker_job

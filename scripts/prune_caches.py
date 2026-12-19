@@ -20,11 +20,17 @@ def is_sccache_key(key: str) -> bool:
 
 
 def prefix_of(key: str) -> str:
-    """Group Swatinem/rust-cache and sccache keys into logical cache prefixes."""
+    """Group Swatinem/rust-cache, release-target/cargo, and sccache keys into logical cache prefixes."""
     raw = (key or "").strip()
     m = re.match(r"^(v0-rust-.+?-(?:Linux|Windows_NT|macOS)-[a-zA-Z0-9_]+)", raw)
     if m:
         return m.group(1)
+    m_rel_target = re.match(r"^(release-target-(?:Linux|Windows|macOS)-.+?)-[0-9a-f]{64}(?:-|$)", raw)
+    if m_rel_target:
+        return m_rel_target.group(1)
+    m_rel_cargo = re.match(r"^(release-cargo-(?:Linux|Windows|macOS)-[0-9a-f]{8})-[0-9a-f]{64}$", raw)
+    if m_rel_cargo:
+        return m_rel_cargo.group(1)
     if is_sccache_key(raw):
         return "sccache"
     return raw
@@ -141,6 +147,12 @@ def main():
         if len(batch) < 100:
             break
         page += 1
+
+    only_prefixes = [
+        x.strip() for x in os.environ.get("CACHE_ONLY_PREFIXES", "").split(",") if x.strip()
+    ]
+    if only_prefixes:
+        caches = [c for c in caches if any((c.get("key") or "").startswith(pf) for pf in only_prefixes)]
 
     if not caches:
         print("No active caches found.")

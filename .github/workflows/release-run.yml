@@ -211,14 +211,24 @@ jobs:
       - name: Install apt packages
         if: matrix.target.apt_packages != ''
         run: |
+          MISSING=()
+          for pkg in ${{ matrix.target.apt_packages }}; do
+            if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+              MISSING+=("$pkg")
+            fi
+          done
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+            echo "All apt packages already installed: ${{ matrix.target.apt_packages }}"
+            exit 0
+          fi
           APT_LOG="$(mktemp)"
-          if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq -o Acquire::Retries=3 -o Acquire::Languages=none && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 -o Acquire::Retries=3 ${{ matrix.target.apt_packages }}) >"$APT_LOG" 2>&1; then
+          if ! (sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq -o Acquire::Retries=3 -o Acquire::Languages=none && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends -o Dpkg::Use-Pty=0 -o Acquire::Retries=3 "${MISSING[@]}") >"$APT_LOG" 2>&1; then
             cat "$APT_LOG"
             rm -f "$APT_LOG"
             exit 1
           fi
           rm -f "$APT_LOG"
-          echo "Installed apt packages: ${{ matrix.target.apt_packages }}"
+          echo "Installed missing apt packages: ${MISSING[*]}"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -257,8 +267,10 @@ jobs:
             target/target/release/deps
             target/target/release/.fingerprint
             target/target/release/build
-          key: release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}
+            target/target/release/incremental
+          key: release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}-${{ needs.resolve.outputs.sha }}
           restore-keys: |
+            release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}-
             release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-
             release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-
       - name: Extra cache 1
@@ -370,6 +382,9 @@ jobs:
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
           TARGET_ID: ${{ matrix.target.id }}
         run: python3 worker/scripts/publish_release.py --mode promote-preview
+      - name: Prune stale release target artifacts before cache save
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
+        run: python3 worker/scripts/prune_release_target.py target/target/release target
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         run: sccache --show-stats || true
@@ -494,8 +509,10 @@ jobs:
             target/target/release/deps
             target/target/release/.fingerprint
             target/target/release/build
-          key: release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}
+            target/target/release/incremental
+          key: release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}-${{ needs.resolve.outputs.sha }}
           restore-keys: |
+            release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-${{ steps.sub_hash.outputs.hash }}-
             release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-${{ hashFiles('target/Cargo.lock', 'target/rust-toolchain.toml') }}-
             release-target-${{ runner.os }}-${{ matrix.target.cache_shared_key }}-
       - name: Extra cache 1
@@ -614,6 +631,10 @@ jobs:
           DRY_RUN: ${{ needs.resolve.outputs.dry_run }}
           TARGET_ID: ${{ matrix.target.id }}
         run: python worker\scripts\publish_release.py --mode promote-preview
+      - name: Prune stale release target artifacts before cache save
+        if: matrix.target.rust_cache == true && matrix.target.cache_workspace_crates == true
+        shell: pwsh
+        run: python worker\scripts\prune_release_target.py target\target\release target
       - name: Show sccache stats
         if: always() && matrix.target.sccache == true
         shell: pwsh
@@ -740,3 +761,13 @@ jobs:
               GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(release): cloud release failed at ${RELEASE_SHA:0:12}" --label "ci:auto-release-failed" --body "$BODY" || true
             fi
           fi
+
+      - name: Prune superseded release caches (best-effort)
+        if: always()
+        continue-on-error: true
+        env:
+          WORKER_TOKEN: ${{ github.token }}
+          WORKER_REPO: ${{ github.repository }}
+          CACHE_ONLY_PREFIXES: release-target-,release-cargo-
+          CACHE_KEEP_PER_PREFIX: "2"
+        run: python3 scripts/prune_caches.py
