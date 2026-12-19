@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prune stale workspace crate artifacts and old incremental sessions before saving release-target cache."""
+"""Prune stale workspace/submodule crate artifacts, dead binaries, and old incremental sessions before saving release-target cache."""
 from __future__ import annotations
 
 import os
@@ -14,6 +14,42 @@ _DEP_ARTIFACT_RE = re.compile(r"^(lib)?([A-Za-z0-9_]+)-([0-9a-f]{16})(?:\..+)?$"
 _FP_DIR_RE = re.compile(r"^([A-Za-z0-9_-]+)-([0-9a-f]{16})$")
 _INC_CRATE_RE = re.compile(r"^([A-Za-z0-9_-]+)-([a-z0-9]{10,16})$")
 
+# Extensions that belong to reusable library/metadata/dependency artifacts in target/release/deps/.
+_KEEP_DEP_SUFFIXES = (".rlib", ".rmeta", ".so", ".dll", ".dylib", ".a", ".d")
+
+
+def _add_crate_variants(names: set[str], raw: str | None) -> None:
+    if not raw:
+        return
+    s = str(raw).strip()
+    if s:
+        names.add(s)
+        names.add(s.replace("-", "_"))
+        names.add(s.replace("_", "-"))
+
+
+def _read_cargo_pkg_and_bins(toml_path: Path) -> tuple[str | None, list[str]]:
+    """Extract package name and explicit [[bin]] names from a Cargo.toml."""
+    if not toml_path.is_file():
+        return None, []
+    try:
+        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, []
+    pkg_name = None
+    pkg = data.get("package")
+    if isinstance(pkg, dict) and pkg.get("name"):
+        pkg_name = str(pkg.get("name")).strip() or None
+    bins: list[str] = []
+    for b in data.get("bin") or []:
+        if isinstance(b, dict) and b.get("name"):
+            bn = str(b.get("name")).strip()
+            if bn:
+                bins.append(bn)
+    if (toml_path.parent / "src" / "main.rs").is_file() and pkg_name:
+        bins.append(pkg_name)
+    return pkg_name, bins
+
 
 def discover_workspace_crates(workspace_root: Path) -> set[str]:
     """Return normalized crate names (both hyphen and underscore forms) for workspace members."""
@@ -27,18 +63,9 @@ def discover_workspace_crates(workspace_root: Path) -> set[str]:
     except Exception:
         return names
 
-    def add_name(raw: str | None) -> None:
-        if not raw:
-            return
-        s = str(raw).strip()
-        if s:
-            names.add(s)
-            names.add(s.replace("-", "_"))
-            names.add(s.replace("_", "-"))
-
     pkg = data.get("package")
     if isinstance(pkg, dict):
-        add_name(pkg.get("name"))
+        _add_crate_variants(names, pkg.get("name"))
 
     ws = data.get("workspace")
     if isinstance(ws, dict):
@@ -48,18 +75,98 @@ def discover_workspace_crates(workspace_root: Path) -> set[str]:
                 continue
             member_toml = workspace_root / member_str / "Cargo.toml"
             if member_toml.is_file():
-                try:
-                    m_data = tomllib.loads(member_toml.read_text(encoding="utf-8"))
-                    m_pkg = m_data.get("package")
-                    if isinstance(m_pkg, dict):
-                        add_name(m_pkg.get("name"))
-                except Exception:
-                    pass
+                m_name, _ = _read_cargo_pkg_and_bins(member_toml)
+                _add_crate_variants(names, m_name)
             else:
-                # Glob or directory fallback: use basename
-                add_name(Path(member_str).name)
+                _add_crate_variants(names, Path(member_str).name)
 
     return names
+
+
+def discover_local_and_bin_crates(workspace_root: Path) -> tuple[set[str], set[str], set[str]]:
+    """Discover (workspace_crates, all_local_crates_including_submodules, workspace_bin_names)."""
+    ws_crates = discover_workspace_crates(workspace_root)
+    local_crates = set(ws_crates)
+    bin_names: set[str] = set()
+
+    root_toml = workspace_root / "Cargo.toml"
+    if not root_toml.is_file():
+        return ws_crates, local_crates, bin_names
+
+    try:
+        data = tomllib.loads(root_toml.read_text(encoding="utf-8"))
+    except Exception:
+        return ws_crates, local_crates, bin_names
+
+    # Collect bin names from root and workspace members
+    _, root_bins = _read_cargo_pkg_and_bins(root_toml)
+    for bn in root_bins:
+        _add_crate_variants(bin_names, bn)
+
+    ws = data.get("workspace")
+    if isinstance(ws, dict):
+        for member in ws.get("members") or []:
+            member_str = str(member).strip()
+            if not member_str:
+                continue
+            member_toml = workspace_root / member_str / "Cargo.toml"
+            _, m_bins = _read_cargo_pkg_and_bins(member_toml)
+            for bn in m_bins:
+                _add_crate_variants(bin_names, bn)
+
+    # Collect local path-dep crates declared in [patch.*] sections (e.g. submodules/unbound-ui)
+    patch = data.get("patch")
+    if isinstance(patch, dict):
+        for source_tbl in patch.values():
+            if not isinstance(source_tbl, dict):
+                continue
+            for dep_key, dep_val in source_tbl.items():
+                if isinstance(dep_val, dict) and dep_val.get("path"):
+                    _add_crate_variants(local_crates, dep_key)
+                    p_toml = workspace_root / str(dep_val["path"]) / "Cargo.toml"
+                    p_name, _ = _read_cargo_pkg_and_bins(p_toml)
+                    _add_crate_variants(local_crates, p_name)
+
+    # Also scan submodules/* for Cargo.toml and submodules/*/crates/*/Cargo.toml
+    submodules_dir = workspace_root / "submodules"
+    if submodules_dir.is_dir():
+        for sub in submodules_dir.iterdir():
+            if not sub.is_dir():
+                continue
+            sub_toml = sub / "Cargo.toml"
+            if sub_toml.is_file():
+                s_name, _ = _read_cargo_pkg_and_bins(sub_toml)
+                _add_crate_variants(local_crates, s_name)
+                try:
+                    sub_data = tomllib.loads(sub_toml.read_text(encoding="utf-8"))
+                    sub_ws = sub_data.get("workspace")
+                    if isinstance(sub_ws, dict):
+                        for sm in sub_ws.get("members") or []:
+                            sm_toml = sub / str(sm).strip() / "Cargo.toml"
+                            sm_name, _ = _read_cargo_pkg_and_bins(sm_toml)
+                            _add_crate_variants(local_crates, sm_name)
+                except Exception:
+                    pass
+            crates_dir = sub / "crates"
+            if crates_dir.is_dir():
+                for cdir in crates_dir.iterdir():
+                    if cdir.is_dir():
+                        c_name, _ = _read_cargo_pkg_and_bins(cdir / "Cargo.toml")
+                        _add_crate_variants(local_crates, c_name)
+
+    return ws_crates, local_crates, bin_names
+
+
+def _is_dead_workspace_binary_artifact(name: str, prefix: str, crate: str, bin_names: set[str]) -> bool:
+    """Return True if a file in target/release/deps/ is a final workspace binary executable (not a lib/rlib)."""
+    if prefix or not bin_names or crate not in bin_names:
+        return False
+    lower = name.lower()
+    if lower.endswith(_KEEP_DEP_SUFFIXES):
+        return False
+    # Matches `<bin>-<16hex>` (Linux/macOS ELF/Mach-O) or `<bin>-<16hex>.exe` (Windows PE)
+    # as well as MSVC companion `.exp` / `.lib` for `.exe` binaries.
+    return bool(re.match(r"^[A-Za-z0-9_]+-[0-9a-f]{16}(?:\.(?:exe|exp))?$", lower))
 
 
 def _path_size(p: Path) -> int:
@@ -109,19 +216,24 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
     if not release_dir.is_dir():
         return 0, 0
 
-    ws_crates = discover_workspace_crates(workspace_root) if workspace_root else set()
+    if workspace_root:
+        ws_crates, local_crates, bin_names = discover_local_and_bin_crates(workspace_root)
+    else:
+        ws_crates, local_crates, bin_names = set(), set(), set()
+
     removed = 0
     freed = 0
 
-    # 1. Prune deps/: drop .pdb/.dwp debug files and deduplicate stale workspace crate hashes
+    # 1. Prune deps/: drop .pdb/.dwp/.exp debug/export files, drop dead final workspace binaries
+    #    (which re-link every release), and deduplicate stale workspace + submodule crate hashes.
     deps_dir = release_dir / "deps"
     if deps_dir.is_dir():
-        ws_groups: dict[tuple[str, str], dict[str, list[Path]]] = {}
+        local_groups: dict[tuple[str, str], dict[str, list[Path]]] = {}
         for entry in list(deps_dir.iterdir()):
             if not entry.is_file():
                 continue
             name = entry.name
-            if name.endswith((".pdb", ".dwp")):
+            if name.endswith((".pdb", ".dwp", ".exp")):
                 sz = _path_size(entry)
                 try:
                     entry.unlink()
@@ -130,16 +242,24 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
                 except OSError:
                     pass
                 continue
-            if ws_crates:
-                m = _DEP_ARTIFACT_RE.match(name)
-                if m:
-                    prefix = m.group(1) or ""
-                    crate = m.group(2)
-                    h = m.group(3)
-                    if crate in ws_crates:
-                        ws_groups.setdefault((prefix, crate), {}).setdefault(h, []).append(entry)
+            m = _DEP_ARTIFACT_RE.match(name)
+            if m:
+                prefix = m.group(1) or ""
+                crate = m.group(2)
+                h = m.group(3)
+                if _is_dead_workspace_binary_artifact(name, prefix, crate, bin_names):
+                    sz = _path_size(entry)
+                    try:
+                        entry.unlink()
+                        removed += 1
+                        freed += sz
+                    except OSError:
+                        pass
+                    continue
+                if local_crates and crate in local_crates:
+                    local_groups.setdefault((prefix, crate), {}).setdefault(h, []).append(entry)
 
-        for hash_map in ws_groups.values():
+        for hash_map in local_groups.values():
             if len(hash_map) <= 1:
                 continue
             # Keep only the single newest hash (by max mtime of its files)
@@ -159,9 +279,9 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
                     except OSError:
                         pass
 
-    # 2. Prune .fingerprint/: deduplicate stale workspace crate hashes per (crate, target_kind)
+    # 2. Prune .fingerprint/: deduplicate stale workspace + submodule crate hashes per (crate, target_kind)
     fp_root = release_dir / ".fingerprint"
-    if fp_root.is_dir() and ws_crates:
+    if fp_root.is_dir() and local_crates:
         fp_groups: dict[tuple[str, str], list[Path]] = {}
         for entry in list(fp_root.iterdir()):
             if not entry.is_dir():
@@ -170,7 +290,7 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
             if not m:
                 continue
             crate = m.group(1)
-            if crate in ws_crates:
+            if crate in local_crates:
                 kind = _fingerprint_kind(entry)
                 if kind != "unknown":
                     fp_groups.setdefault((crate, kind), []).append(entry)
@@ -188,7 +308,7 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
                 except OSError:
                     pass
 
-    # 3. Prune incremental/: keep only newest hash dir per crate and newest session dir inside each
+    # 3. Prune incremental/: keep only newest hash dir per workspace crate and newest session dir inside each
     inc_root = release_dir / "incremental"
     if inc_root.is_dir():
         crate_dirs: dict[str, list[Path]] = {}
@@ -198,7 +318,7 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
             m = _INC_CRATE_RE.match(entry.name)
             if m:
                 crate_name = m.group(1)
-                # Third-party crates rarely change between releases; drop their incremental caches
+                # Third-party and submodule crates rarely change between releases; drop their incremental caches
                 # so the release-target archive stays lean and fast to restore/save.
                 if ws_crates and crate_name not in ws_crates:
                     sz = _path_size(entry)

@@ -1250,7 +1250,7 @@ class TestWorkflowYamlValidity(unittest.TestCase):
         self.assertNotIn("steps.meta.outputs.public_release_repo ", release_wf)
         self.assertEqual(
             release_wf.count("PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}"),
-            9,
+            11,
         )
         # Progressive non-blocking release contract: open draft in resolve, upload primary & delta, promote-preview, finalize to Latest
         self.assertIn("publish_release.py --mode open", release_wf)
@@ -1850,7 +1850,7 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
             os.utime(inc_new / "s-001-old", (1000, 1000))
             os.utime(inc_new / "s-002-new", (2000, 2000))
 
-            removed, freed = prune_release_target.prune_release_target(rel, ws)
+            removed, freed = prune_release_target.prune_release_target(Path(rel), Path(ws))
             self.assertGreaterEqual(removed, 5)
             self.assertGreater(freed, 0)
             self.assertFalse(old_rlib.exists())
@@ -1935,6 +1935,217 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
         self.assertIn("Prune superseded release caches (best-effort)", wf_text)
         self.assertIn("CACHE_ONLY_PREFIXES: release-target-,release-cargo-", wf_text)
 
+
+
+class TestReleasePipelineSpeedOptimizations(unittest.TestCase):
+    def test_content_addressed_422_skips_delete_and_retry(self):
+        self.assertTrue(publish_release.is_content_addressed_asset_name("file-THIRD_PARTY_NOTICES.md-d5a23d4c7a82.pjlz"))
+        self.assertTrue(publish_release.is_content_addressed_asset_name("delta-dunting.exe-1234abcd-to-5678ef01.pjdelta"))
+        self.assertFalse(publish_release.is_content_addressed_asset_name("Dunting-Portable-0.1.77-win64.zip"))
+        self.assertFalse(publish_release.is_content_addressed_asset_name("release-manifest-windows-x64.json"))
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "file-THIRD_PARTY_NOTICES.md-d5a23d4c7a82.pjlz")
+            with open(fp, "wb") as f:
+                f.write(b"pjlz-data")
+
+            err_payload = json.dumps({"errors": [{"code": "already_exists"}]}).encode("utf-8")
+            http_422 = urllib.error.HTTPError(
+                url="https://uploads.github.com/repos/org/repo/releases/1/assets",
+                code=422,
+                msg="Unprocessable Entity",
+                hdrs=None,
+                fp=io.BytesIO(err_payload),
+            )
+            sleep_calls = []
+            with mock.patch("urllib.request.urlopen", side_effect=http_422), mock.patch.object(
+                publish_release, "_delete_existing_release_asset"
+            ) as mock_del:
+                res = publish_release.upload_asset_with_retry(
+                    "tok",
+                    "https://uploads.github.com/repos/org/repo/releases/1/assets",
+                    fp,
+                    sleep_fn=sleep_calls.append,
+                )
+            self.assertTrue(res.get("deduplicated"))
+            self.assertEqual(res.get("name"), "file-THIRD_PARTY_NOTICES.md-d5a23d4c7a82.pjlz")
+            mock_del.assert_not_called()
+            self.assertEqual(sleep_calls, [])
+
+    def test_prune_release_target_dedups_submodule_crates_and_drops_dead_bins(self):
+        import prune_release_target
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = os.path.join(td, "ws")
+            sub = os.path.join(ws, "submodules", "unbound-ui")
+            os.makedirs(sub, exist_ok=True)
+            os.makedirs(os.path.join(ws, "src"), exist_ok=True)
+            open(os.path.join(ws, "src", "main.rs"), "w").write("fn main() {}")
+            with open(os.path.join(ws, "Cargo.toml"), "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "dunting"\nversion = "0.1.0"\n')
+            with open(os.path.join(sub, "Cargo.toml"), "w", encoding="utf-8") as f:
+                f.write('[package]\nname = "unbound-ui"\nversion = "0.1.0"\n')
+
+            rel = os.path.join(td, "target", "release")
+            deps = os.path.join(rel, "deps")
+            os.makedirs(deps, exist_ok=True)
+            old_sub = os.path.join(deps, "libunbound_ui-1111111111111111.rlib")
+            new_sub = os.path.join(deps, "libunbound_ui-2222222222222222.rlib")
+            dead_exe = os.path.join(deps, "dunting-3333333333333333.exe")
+            dead_exp = os.path.join(deps, "dunting-3333333333333333.exp")
+            third_party = os.path.join(deps, "libserde-4444444444444444.rlib")
+            for p, mtime in [
+                (old_sub, 1000),
+                (new_sub, 2000),
+                (dead_exe, 2000),
+                (dead_exp, 2000),
+                (third_party, 1000),
+            ]:
+                with open(p, "wb") as f:
+                    f.write(b"x" * 64)
+                os.utime(p, (mtime, mtime))
+
+            removed, freed = prune_release_target.prune_release_target(Path(rel), Path(ws))
+            self.assertGreaterEqual(removed, 3)
+            self.assertGreaterEqual(freed, 192)
+            self.assertFalse(os.path.exists(old_sub))
+            self.assertTrue(os.path.exists(new_sub))
+            self.assertFalse(os.path.exists(dead_exe))
+            self.assertFalse(os.path.exists(dead_exp))
+            self.assertTrue(os.path.exists(third_party))
+
+    def test_prune_caches_queries_by_prefix_when_only_prefixes_set(self):
+        import prune_caches
+
+        queried_urls = []
+
+        def fake_gh(method, url):
+            queried_urls.append(url)
+            if "key=release-target-" in url:
+                return 200, {"actions_caches": [{"id": 1, "key": "release-target-a"}]}
+            if "key=release-cargo-" in url:
+                return 200, {"actions_caches": [{"id": 2, "key": "release-cargo-a"}]}
+            return 200, {"actions_caches": []}
+
+        caches = prune_caches.fetch_caches(
+            fake_gh,
+            "org/repo",
+            only_prefixes=["release-target-", "release-cargo-"],
+        )
+        self.assertEqual([c["id"] for c in caches], [1, 2])
+        self.assertTrue(any("key=release-target-" in u for u in queried_urls))
+        self.assertTrue(any("key=release-cargo-" in u for u in queried_urls))
+
+    def test_delta_prefetch_reused_by_run_delta_pack_without_extra_api_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            delta_root = os.path.join(td, "dist")
+            out_dir = os.path.join(td, "out")
+            prefetch_dir = os.path.join(td, "prefetch")
+            os.makedirs(delta_root, exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            old_bin = b"old-binary-payload-v1"
+            new_bin = b"new-binary-payload-v2"
+            with open(os.path.join(delta_root, "app.exe"), "wb") as f:
+                f.write(new_bin)
+            old_sha = hashlib.sha256(old_bin).hexdigest()
+
+            delta_cfg = delta_release.resolve_delta_config({"enabled": True, "window": 3, "delta_targets": ["app.exe"]})
+            manifest_doc = {
+                "version": "0.1.0",
+                "files": [
+                    {
+                        "path": "app.exe",
+                        "sha256": old_sha,
+                        "component": "app",
+                        "compression": "none",
+                        "archive_url": "https://github.com/org/pub/releases/download/v0.1.0/app.exe",
+                        "archive_sha256": old_sha,
+                    }
+                ],
+            }
+            manifest_bytes = json.dumps(manifest_doc).encode("utf-8")
+            releases = [
+                {
+                    "tag_name": "v0.1.0",
+                    "draft": False,
+                    "assets": [
+                        {
+                            "name": f"{delta_cfg['manifest_prefix']}-win.json",
+                            "browser_download_url": "https://example.invalid/manifest.json",
+                        }
+                    ],
+                }
+            ]
+
+            def fake_downloader(rel_obj, asset_name, url, token):
+                if asset_name == f"{delta_cfg['manifest_prefix']}-win.json":
+                    return manifest_bytes
+                return old_bin
+
+            
+
+            res_pre = delta_release.prefetch_historical_baselines(
+                target_id="win",
+                tag="v0.2.0",
+                delta_cfg=delta_cfg,
+                target_repo="org/priv",
+                public_release_repo="org/pub",
+                token="tok",
+                prefetch_dir=prefetch_dir,
+                releases_fetcher=lambda r, t: releases,
+                asset_downloader=fake_downloader,
+            )
+            self.assertEqual(res_pre["manifests"], 1)
+            self.assertEqual(res_pre["baselines"], 1)
+
+            def fail_if_called(*args, **kwargs):
+                raise AssertionError("Should not hit network when prefetch cache covers all baselines")
+
+            def fake_runner(cmd):
+                if "pack-manifest" in cmd:
+                    out_m = cmd[cmd.index("--out-manifest") + 1]
+                    with open(out_m, "w", encoding="utf-8") as f:
+                        json.dump({"ok": True}, f)
+
+            pack_res = delta_release.run_delta_pack(
+                target_id="win",
+                delta_root=delta_root,
+                delta_platform="win",
+                version="0.2.0",
+                tag="v0.2.0",
+                is_prerelease=False,
+                delta_cfg=delta_cfg,
+                out_dir=out_dir,
+                target_repo="org/priv",
+                public_release_repo="org/pub",
+                token="tok",
+                releases_fetcher=fail_if_called,
+                asset_downloader=fail_if_called,
+                command_runner=fake_runner,
+                prefetch_dir=prefetch_dir,
+            )
+            self.assertEqual(pack_res["prev_manifests_count"], 1)
+            self.assertEqual(pack_res["prev_baselines_count"], 1)
+
+    def test_run_parallel_shell_cmds_executes_all_and_propagates_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            f1 = os.path.join(td, "a.txt")
+            f2 = os.path.join(td, "b.txt")
+            cmds = [
+                f"{sys.executable} -c \"open({f1!r}, 'w').write('ok1')\"",
+                f"{sys.executable} -c \"open({f2!r}, 'w').write('ok2')\"",
+            ]
+            run_release_target.run_parallel_shell_cmds(cmds, os.environ.copy())
+            self.assertTrue(os.path.isfile(f1))
+            self.assertTrue(os.path.isfile(f2))
+
+            with self.assertRaises(SystemExit) as ctx:
+                run_release_target.run_parallel_shell_cmds(
+                    [f"{sys.executable} -c 'import sys; sys.exit(7)'", f"{sys.executable} -c 'pass'"],
+                    os.environ.copy(),
+                )
+            self.assertEqual(ctx.exception.code, 7)
 
 if __name__ == "__main__":
     unittest.main()

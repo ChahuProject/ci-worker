@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Prune stale GitHub Actions caches with 7-day TTL eviction, per-prefix cap, and soft byte cap."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_TTL_DAYS = 7
 DEFAULT_KEEP_PER_PREFIX = 3
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB soft cap
+DELETE_MAX_WORKERS = 4
 
 _SCCACHE_KEY_RE = re.compile(r"^sccache(?:[-_/]|$)", re.IGNORECASE)
 
@@ -49,6 +52,45 @@ def parse_utc_timestamp(ts: str | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def fetch_caches(gh_fn, repo: str, only_prefixes: list[str] | None = None) -> list[dict]:
+    """Fetch active Actions caches, using server-side `?key=<prefix>` filtering when prefixes are specified."""
+    prefixes = [p.strip() for p in (only_prefixes or []) if p and p.strip()]
+
+    def _paginate(key_prefix: str | None = None) -> list[dict]:
+        collected: list[dict] = []
+        page = 1
+        while True:
+            qs = f"per_page=100&page={page}"
+            if key_prefix:
+                qs = f"key={urllib.parse.quote(key_prefix, safe='')}&{qs}"
+            _, data = gh_fn("GET", f"https://api.github.com/repos/{repo}/actions/caches?{qs}")
+            batch = (data or {}).get("actions_caches", [])
+            if not batch:
+                break
+            collected.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return collected
+
+    if not prefixes:
+        return _paginate(None)
+
+    seen_ids: set[int] = set()
+    caches: list[dict] = []
+    for pf in prefixes:
+        for c in _paginate(pf):
+            cid = c.get("id")
+            if cid is not None and cid in seen_ids:
+                continue
+            if not (c.get("key") or "").startswith(pf):
+                continue
+            if cid is not None:
+                seen_ids.add(cid)
+            caches.append(c)
+    return caches
 
 
 def select_caches_to_delete(
@@ -136,23 +178,10 @@ def main():
             raw = r.read().decode("utf-8")
             return r.status, json.loads(raw) if raw.strip() else {}
 
-    caches: list[dict] = []
-    page = 1
-    while True:
-        _, data = gh("GET", f"https://api.github.com/repos/{repo}/actions/caches?per_page=100&page={page}")
-        batch = data.get("actions_caches", [])
-        if not batch:
-            break
-        caches.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
-
     only_prefixes = [
         x.strip() for x in os.environ.get("CACHE_ONLY_PREFIXES", "").split(",") if x.strip()
     ]
-    if only_prefixes:
-        caches = [c for c in caches if any((c.get("key") or "").startswith(pf) for pf in only_prefixes)]
+    caches = fetch_caches(gh, repo, only_prefixes=only_prefixes)
 
     if not caches:
         print("No active caches found.")
@@ -168,19 +197,33 @@ def main():
 
     deleted = 0
     freed = 0
-    for c in to_delete:
+
+    def _delete_one(c: dict) -> tuple[dict, bool, str]:
         cid = c["id"]
         try:
             gh("DELETE", f"https://api.github.com/repos/{repo}/actions/caches/{cid}")
-            deleted += 1
-            freed += c.get("size_in_bytes", 0)
-            print(
-                f"Deleted stale cache: {c.get('key')} "
-                f"({c.get('size_in_bytes', 0)/1024/1024:.1f} MB, "
-                f"last_accessed={c.get('last_accessed_at') or c.get('created_at') or '-'})"
-            )
+            return c, True, ""
         except urllib.error.HTTPError as e:
-            print(f"Failed to delete cache {cid}: HTTP {e.code}")
+            return c, False, f"HTTP {e.code}"
+        except Exception as e:
+            return c, False, str(e)
+
+    if to_delete:
+        workers = max(1, min(DELETE_MAX_WORKERS, len(to_delete)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_delete_one, c) for c in to_delete]
+            for fut in as_completed(futs):
+                c, ok, err = fut.result()
+                if ok:
+                    deleted += 1
+                    freed += c.get("size_in_bytes", 0)
+                    print(
+                        f"Deleted stale cache: {c.get('key')} "
+                        f"({c.get('size_in_bytes', 0)/1024/1024:.1f} MB, "
+                        f"last_accessed={c.get('last_accessed_at') or c.get('created_at') or '-'})"
+                    )
+                else:
+                    print(f"Failed to delete cache {c['id']}: {err}")
 
     print(
         f"Cache prune complete. Before={total_bytes/1024/1024/1024:.2f} GB ({len(caches)} entries), "

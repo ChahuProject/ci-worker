@@ -327,6 +327,12 @@ jobs:
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
+          DELTA_PREFETCH_ENABLED: ${{ matrix.target.delta_enabled && 'true' || 'false' }}
+          DELTA_PREFETCH_DIR: ${{ runner.temp }}/delta-prefetch-${{ matrix.target.id }}
         run: python3 ../worker/scripts/run_release_target.py "${{ matrix.target.id }}"
       - name: Upload primary release assets immediately (before delta & post-cache)
         env:
@@ -354,6 +360,7 @@ jobs:
           DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
           RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
+          DELTA_PREFETCH_DIR: ${{ runner.temp }}/delta-prefetch-${{ matrix.target.id }}
         run: python3 ../worker/scripts/delta_release.py "${{ matrix.target.id }}"
       - name: Upload delta release assets immediately (before post-cache)
         if: matrix.target.delta_enabled == true
@@ -572,6 +579,12 @@ jobs:
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
+          DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
+          DELTA_PREFETCH_ENABLED: ${{ matrix.target.delta_enabled && 'true' || 'false' }}
+          DELTA_PREFETCH_DIR: ${{ runner.temp }}\delta-prefetch-${{ matrix.target.id }}
         run: python ..\worker\scripts\run_release_target.py "${{ matrix.target.id }}"
       - name: Upload primary release assets immediately (before delta & post-cache)
         shell: pwsh
@@ -601,6 +614,7 @@ jobs:
           DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
           RELEASE_ED25519_PRIVATE_KEY_HEX: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY_HEX }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
+          DELTA_PREFETCH_DIR: ${{ runner.temp }}\delta-prefetch-${{ matrix.target.id }}
         run: python ..\worker\scripts\delta_release.py "${{ matrix.target.id }}"
       - name: Upload delta release assets immediately (before post-cache)
         if: matrix.target.delta_enabled == true

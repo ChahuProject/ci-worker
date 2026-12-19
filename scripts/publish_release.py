@@ -98,6 +98,15 @@ def guess_content_type(filename: str) -> str:
 UPLOAD_MAX_WORKERS = 6
 DEFAULT_UPLOAD_RETRIES = 4
 _UPLOAD_URL_RE = re.compile(r"/repos/([^/]+/[^/]+)/releases/(\d+)/assets(?:/|$)")
+_CONTENT_ADDRESSED_ASSET_RE = re.compile(
+    r"^(?:file-.+-[0-9a-f]{12}\.pjlz|delta-.+-[0-9a-f]{8}-to-[0-9a-f]{8}\.pjdelta)$",
+    re.IGNORECASE,
+)
+
+
+def is_content_addressed_asset_name(name: str) -> bool:
+    """Return True if an asset filename embeds a content hash (safe to deduplicate on HTTP 422)."""
+    return bool(_CONTENT_ADDRESSED_ASSET_RE.match(os.path.basename(str(name or "").strip())))
 
 
 def build_upload_base_url(repo: str, release_id: str | int) -> str:
@@ -224,6 +233,13 @@ def upload_asset_with_retry(
                 code = int(getattr(e, "code", 0) or 0)
 
                 if code == 422 and _is_already_exists_422(err_body):
+                    if is_content_addressed_asset_name(name):
+                        print(
+                            f"Info: content-addressed asset '{name}' already exists on release; "
+                            "skipping duplicate upload.",
+                            flush=True,
+                        )
+                        return {"name": name, "state": "uploaded", "deduplicated": True}
                     if attempt == retries:
                         raise
                     deleted = False

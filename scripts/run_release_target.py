@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Execute a declared `[[release.target]]` from `.pengj-templates/ci-worker.toml` and collect assets."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import glob
 import os
 import re
@@ -77,18 +78,109 @@ def collect_assets(base_dir: str, patterns: list[str], out_dir: str) -> list[str
     return collected
 
 
+def _exec_shell(cmd: str, env: dict[str, str], *, capture_output: bool = False) -> subprocess.CompletedProcess:
+    kwargs = {"env": env}
+    if capture_output:
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.STDOUT
+        kwargs["text"] = True
+        kwargs["errors"] = "replace"
+    if os.name == "nt" and shutil.which("pwsh"):
+        return subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], **kwargs)
+    return subprocess.run(cmd, shell=True, **kwargs)
+
+
 def run_shell_cmd(cmd: str, env: dict[str, str]):
     print(f"\n==> {cmd}", flush=True)
     t0 = time.monotonic()
-    if os.name == "nt" and shutil.which("pwsh"):
-        res = subprocess.run(["pwsh", "-NoProfile", "-Command", cmd], env=env)
-    else:
-        res = subprocess.run(cmd, shell=True, env=env)
+    res = _exec_shell(cmd, env)
     elapsed = time.monotonic() - t0
     if res.returncode != 0:
         print(f"==> [failed] exit={res.returncode} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
         sys.exit(res.returncode)
     print(f"==> [ok] ({elapsed:.1f}s)", flush=True)
+
+
+def run_parallel_shell_cmds(commands: list[str], env: dict[str, str]) -> None:
+    """Execute independent post-build packaging/verification commands concurrently."""
+    clean_cmds = [str(c).strip() for c in commands if str(c).strip()]
+    if not clean_cmds:
+        return
+    if len(clean_cmds) == 1:
+        run_shell_cmd(clean_cmds[0], env)
+        return
+
+    print(f"\n==> Running {len(clean_cmds)} parallel commands concurrently...", flush=True)
+    t_all = time.monotonic()
+
+    def _run_one(idx: int, cmd: str) -> tuple[int, str, int, float, str]:
+        t0 = time.monotonic()
+        res = _exec_shell(cmd, env, capture_output=True)
+        return idx, cmd, res.returncode, time.monotonic() - t0, res.stdout or ""
+
+    results: list[tuple[int, str, int, float, str]] = []
+    with ThreadPoolExecutor(max_workers=min(len(clean_cmds), 4)) as pool:
+        futures = [pool.submit(_run_one, idx, cmd) for idx, cmd in enumerate(clean_cmds)]
+        for fut in as_completed(futures):
+            results.append(fut.result())
+
+    results.sort(key=lambda item: item[0])
+    first_rc = 0
+    for _, cmd, rc, elapsed, out in results:
+        print(f"\n==> [parallel] {cmd}", flush=True)
+        if out:
+            print(out.rstrip(), flush=True)
+        if rc != 0:
+            print(f"==> [parallel failed] exit={rc} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
+            if first_rc == 0:
+                first_rc = rc
+        else:
+            print(f"==> [parallel ok] ({elapsed:.1f}s)", flush=True)
+
+    print(f"==> Parallel batch finished in {time.monotonic() - t_all:.1f}s", flush=True)
+    if first_rc != 0:
+        sys.exit(first_rc)
+
+
+def _start_delta_prefetch(target_id: str, cwd: str, env: dict[str, str]) -> subprocess.Popen | None:
+    """Optionally spawn delta_release.py --prefetch in background while cargo build runs."""
+    if env.get("DELTA_PREFETCH_ENABLED", "").strip().lower() != "true":
+        return None
+    prefetch_dir = env.get("DELTA_PREFETCH_DIR", "").strip()
+    if not prefetch_dir:
+        return None
+    delta_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "delta_release.py")
+    if not os.path.isfile(delta_script):
+        return None
+    try:
+        print(f"==> Starting background delta baseline prefetch into {prefetch_dir}", flush=True)
+        return subprocess.Popen(
+            [sys.executable, delta_script, "--prefetch", target_id, "--prefetch-dir", prefetch_dir],
+            cwd=cwd,
+            env=env,
+        )
+    except Exception as exc:
+        print(f"Warn: failed to start background delta prefetch ({exc}); continuing.", file=sys.stderr)
+        return None
+
+
+def _finish_delta_prefetch(proc: subprocess.Popen | None, *, timeout: float = 15.0) -> None:
+    if proc is None:
+        return
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(
+            f"Warn: background delta prefetch still running after {timeout:.0f}s; terminating cleanly.",
+            file=sys.stderr,
+        )
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception:
+        pass
 
 
 def main():
@@ -179,16 +271,26 @@ def main():
         print(f"Release target '{target_id}' has no commands configured.", file=sys.stderr)
         sys.exit(1)
 
-    for cmd in commands:
-        run_shell_cmd(cmd, env)
+    prefetch_proc = _start_delta_prefetch(target_id, cwd, env)
+    try:
+        for cmd in commands:
+            run_shell_cmd(cmd, env)
 
-    out_dir = env.get("RELEASE_OUT_DIR", "").strip()
-    if not out_dir:
-        out_dir = os.path.join(cwd, "..", "release-out", target_id)
-    assets = [str(a).strip() for a in (target.get("assets") or []) if str(a).strip()]
-    print(f"\n==> Collecting release assets into {out_dir}", flush=True)
-    collected = collect_assets(cwd, assets, out_dir)
-    print(f"==> Collected {len(collected)} release asset(s).", flush=True)
+        parallel_commands = [
+            str(c).strip() for c in (target.get("parallel_commands") or []) if str(c).strip()
+        ]
+        if parallel_commands:
+            run_parallel_shell_cmds(parallel_commands, env)
+
+        out_dir = env.get("RELEASE_OUT_DIR", "").strip()
+        if not out_dir:
+            out_dir = os.path.join(cwd, "..", "release-out", target_id)
+        assets = [str(a).strip() for a in (target.get("assets") or []) if str(a).strip()]
+        print(f"\n==> Collecting release assets into {out_dir}", flush=True)
+        collected = collect_assets(cwd, assets, out_dir)
+        print(f"==> Collected {len(collected)} release asset(s).", flush=True)
+    finally:
+        _finish_delta_prefetch(prefetch_proc)
 
 
 if __name__ == "__main__":

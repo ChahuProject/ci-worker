@@ -732,6 +732,238 @@ def ensure_updater_cli(updater_repo: str, updater_rev: str, install_root: str) -
     return bin_path
 
 
+
+def _link_or_copy_file(src: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        if os.path.exists(dst):
+            os.remove(dst)
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+    shutil.copy2(src, dst)
+
+
+def _load_prefetch_state(
+    prefetch_dir: str | None,
+    *,
+    release_repo: str,
+    manifest_filename: str,
+    tag: str,
+    window: int,
+) -> dict | None:
+    if not prefetch_dir or not os.path.isdir(prefetch_dir):
+        return None
+    meta_path = os.path.join(prefetch_dir, "prefetch_meta.json")
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    if (
+        meta.get("release_repo") != release_repo
+        or meta.get("manifest_filename") != manifest_filename
+        or meta.get("tag") != tag
+        or int(meta.get("window", -1)) != int(window)
+    ):
+        return None
+    return meta
+
+
+def prefetch_historical_baselines(
+    *,
+    target_id: str,
+    tag: str,
+    delta_cfg: dict,
+    target_repo: str,
+    public_release_repo: str,
+    token: str | None,
+    prefetch_dir: str,
+    updater_bin: str = "pengj-updater",
+    releases_fetcher=fetch_releases_list,
+    asset_downloader=_download_historical_asset,
+) -> dict:
+    """Concurrently prefetch historical manifests and delta-eligible baselines during cargo build."""
+    release_repo = (public_release_repo or "").strip() or target_repo.strip()
+    manifest_filename = f"{delta_cfg['manifest_prefix']}-{target_id}.json"
+    window = int(delta_cfg.get("window", 0))
+    if not release_repo or window <= 0:
+        return {"manifests": 0, "baselines": 0}
+
+    manifests_dir = os.path.join(prefetch_dir, "manifests")
+    baselines_dir = os.path.join(prefetch_dir, "baselines")
+    os.makedirs(manifests_dir, exist_ok=True)
+    os.makedirs(baselines_dir, exist_ok=True)
+
+    releases = releases_fetcher(release_repo, token)
+    selected = select_historical_releases(
+        releases,
+        manifest_filename=manifest_filename,
+        current_tag=tag,
+        window=window,
+    )
+    if not selected:
+        meta = {
+            "release_repo": release_repo,
+            "manifest_filename": manifest_filename,
+            "tag": tag,
+            "window": window,
+            "entries": [],
+        }
+        tmp_meta = os.path.join(prefetch_dir, "prefetch_meta.json.tmp")
+        with open(tmp_meta, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.replace(tmp_meta, os.path.join(prefetch_dir, "prefetch_meta.json"))
+        return {"manifests": 0, "baselines": 0}
+
+    use_native_decompress = probe_native_decompress(updater_bin)
+
+    def _fetch_manifest(item: tuple[int, dict, dict]):
+        idx, rel_obj, manifest_asset = item
+        rel_tag = str(rel_obj.get("tag_name") or f"prev-{idx}")
+        fallback_manifest_url = str(manifest_asset.get("browser_download_url") or "")
+        try:
+            m_bytes = asset_downloader(rel_obj, manifest_filename, fallback_manifest_url, token)
+            doc = json.loads(m_bytes.decode("utf-8"))
+            return idx, rel_tag, rel_obj, m_bytes, doc, None
+        except Exception as exc:
+            return idx, rel_tag, rel_obj, None, None, exc
+
+    manifest_results: dict[int, tuple] = {}
+    with ThreadPoolExecutor(max_workers=min(DELTA_DOWNLOAD_WORKERS, len(selected))) as pool:
+        futures = [
+            pool.submit(_fetch_manifest, (idx, rel_obj, manifest_asset))
+            for idx, (rel_obj, manifest_asset) in enumerate(selected)
+        ]
+        for fut in as_completed(futures):
+            idx, rel_tag, rel_obj, m_bytes, doc, exc = fut.result()
+            manifest_results[idx] = (rel_tag, rel_obj, m_bytes, doc, exc)
+
+    entries: list[dict] = []
+    seen_shas: set[str] = set()
+    baseline_tasks: list[dict] = []
+
+    for idx in range(len(selected)):
+        rel_tag, rel_obj, manifest_bytes, hist_doc, exc = manifest_results[idx]
+        if exc is not None or manifest_bytes is None or hist_doc is None:
+            continue
+        m_file = f"prev_{idx}.json"
+        m_path = os.path.join(manifests_dir, m_file)
+        with open(m_path, "wb") as f:
+            f.write(manifest_bytes)
+        entries.append({"idx": idx, "tag": rel_tag, "manifest_file": m_file, "release": rel_obj})
+
+        for hist_file in hist_doc.get("files") or []:
+            if not isinstance(hist_file, dict):
+                continue
+            try:
+                rel_path = normalize_safe_relpath(str(hist_file.get("path") or ""))
+            except ValueError:
+                continue
+            from_sha = str(hist_file.get("sha256") or "").strip().lower()
+            if not from_sha or from_sha in seen_shas:
+                continue
+            component = str(hist_file.get("component") or "").strip() or infer_component(rel_path)
+            if not is_delta_eligible(
+                rel_path,
+                component,
+                delta_cfg["immutable_components"],
+                delta_cfg["delta_targets"],
+            ):
+                continue
+            archive_url = str(hist_file.get("archive_url") or "").strip()
+            if not archive_url:
+                continue
+            archive_sha = str(hist_file.get("archive_sha256") or "").strip().lower()
+            compression = str(hist_file.get("compression") or "none").strip().lower()
+            asset_name = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(archive_url).path))
+            seen_shas.add(from_sha)
+            baseline_tasks.append({
+                "rel_tag": rel_tag,
+                "rel_obj": rel_obj,
+                "rel_path": rel_path,
+                "from_sha": from_sha,
+                "asset_name": asset_name,
+                "archive_url": archive_url,
+                "archive_sha": archive_sha,
+                "compression": compression,
+                "dest_path": os.path.join(baselines_dir, from_sha),
+            })
+
+    def _fetch_baseline(task: dict) -> bool:
+        dest_path = task["dest_path"]
+        tmp_path = f"{dest_path}.tmp"
+        try:
+            archive_bytes = asset_downloader(
+                task["rel_obj"],
+                task["asset_name"],
+                task["archive_url"],
+                token,
+            )
+            archive_sha = task["archive_sha"]
+            if archive_sha and compute_sha256_bytes(archive_bytes) != archive_sha:
+                raise ValueError(f"archive sha256 mismatch for {task['asset_name']}")
+            compression = task["compression"]
+            if compression == "lz":
+                decompress_pjlz1_to_file(
+                    archive_bytes,
+                    tmp_path,
+                    updater_bin=updater_bin,
+                    use_native=use_native_decompress,
+                )
+            elif compression == "none":
+                with open(tmp_path, "wb") as f:
+                    f.write(archive_bytes)
+            else:
+                raise ValueError(f"unsupported historical compression '{compression}'")
+            if compute_sha256_file(tmp_path) != task["from_sha"]:
+                raise ValueError(f"decompressed sha256 mismatch for {task['rel_path']}")
+            os.replace(tmp_path, dest_path)
+            return True
+        except Exception as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            print(
+                f"Warn: prefetch baseline '{task['rel_path']}' from {task['rel_tag']} failed ({exc}).",
+                file=sys.stderr,
+            )
+            return False
+
+    prefetched_count = 0
+    if baseline_tasks:
+        with ThreadPoolExecutor(max_workers=min(DELTA_DOWNLOAD_WORKERS, len(baseline_tasks))) as pool:
+            futures = [pool.submit(_fetch_baseline, t) for t in baseline_tasks]
+            for fut in as_completed(futures):
+                if fut.result():
+                    prefetched_count += 1
+
+    meta = {
+        "release_repo": release_repo,
+        "manifest_filename": manifest_filename,
+        "tag": tag,
+        "window": window,
+        "entries": entries,
+    }
+    tmp_meta = os.path.join(prefetch_dir, "prefetch_meta.json.tmp")
+    with open(tmp_meta, "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    os.replace(tmp_meta, os.path.join(prefetch_dir, "prefetch_meta.json"))
+    print(
+        f"==> Prefetched {len(entries)} historical manifest(s) and {prefetched_count} baseline(s) "
+        f"into {prefetch_dir}",
+        flush=True,
+    )
+    return {"manifests": len(entries), "baselines": prefetched_count}
+
+
 def run_delta_pack(
     *,
     target_id: str,
@@ -751,6 +983,7 @@ def run_delta_pack(
     releases_fetcher=fetch_releases_list,
     asset_downloader=_download_historical_asset,
     command_runner=None,
+    prefetch_dir: str | None = None,
 ) -> dict:
     """Execute historical fetch, `pack-manifest`, `verify-manifest`, and copy outputs into `out_dir`."""
     if not os.path.isdir(delta_root):
@@ -786,29 +1019,76 @@ def run_delta_pack(
         downloaded_baselines: set[tuple[str, str]] = set()
 
         if delta_cfg["window"] > 0:
-            try:
-                releases = releases_fetcher(release_repo, token)
-            except Exception as exc:
-                print(
-                    f"Warn: failed to query historical releases from {release_repo} ({exc}); "
-                    "continuing with baseline manifest only.",
-                    file=sys.stderr,
-                )
-                releases = []
-
-            selected = select_historical_releases(
-                releases,
+            prefetch_meta = _load_prefetch_state(
+                prefetch_dir,
+                release_repo=release_repo,
                 manifest_filename=manifest_filename,
-                current_tag=tag,
+                tag=tag,
                 window=delta_cfg["window"],
             )
-            print(
-                f"==> Found {len(selected)} historical release(s) with '{manifest_filename}' "
-                f"(window={delta_cfg['window']})",
-                flush=True,
-            )
+            manifest_results: dict[int, tuple[str, dict, bytes | None, dict | None, Exception | None]] = {}
+            selected_count = 0
+            if prefetch_meta is not None:
+                entries = prefetch_meta.get("entries") or []
+                selected_count = len(entries)
+                print(
+                    f"==> Reusing {selected_count} prefetched historical manifest(s) from {prefetch_dir}",
+                    flush=True,
+                )
+                for idx, entry in enumerate(entries):
+                    rel_tag = str(entry.get("tag") or f"prev-{idx}")
+                    rel_obj = entry.get("release") or {}
+                    m_path = os.path.join(prefetch_dir, "manifests", str(entry.get("manifest_file") or ""))
+                    try:
+                        with open(m_path, "rb") as f:
+                            m_bytes = f.read()
+                        doc = json.loads(m_bytes.decode("utf-8"))
+                        manifest_results[idx] = (rel_tag, rel_obj, m_bytes, doc, None)
+                    except Exception as exc:
+                        manifest_results[idx] = (rel_tag, rel_obj, None, None, exc)
+            else:
+                try:
+                    releases = releases_fetcher(release_repo, token)
+                except Exception as exc:
+                    print(
+                        f"Warn: failed to query historical releases from {release_repo} ({exc}); "
+                        "continuing with baseline manifest only.",
+                        file=sys.stderr,
+                    )
+                    releases = []
 
-            if selected:
+                selected = select_historical_releases(
+                    releases,
+                    manifest_filename=manifest_filename,
+                    current_tag=tag,
+                    window=delta_cfg["window"],
+                )
+                selected_count = len(selected)
+                print(
+                    f"==> Found {selected_count} historical release(s) with '{manifest_filename}' "
+                    f"(window={delta_cfg['window']})",
+                    flush=True,
+                )
+
+                if selected:
+                    def _fetch_manifest(item: tuple[int, dict, dict]) -> tuple[int, str, dict, bytes | None, dict | None, Exception | None]:
+                        idx, rel_obj, manifest_asset = item
+                        rel_tag = str(rel_obj.get("tag_name") or f"prev-{idx}")
+                        fallback_manifest_url = str(manifest_asset.get("browser_download_url") or "")
+                        try:
+                            m_bytes = asset_downloader(rel_obj, manifest_filename, fallback_manifest_url, token)
+                            doc = json.loads(m_bytes.decode("utf-8"))
+                            return idx, rel_tag, rel_obj, m_bytes, doc, None
+                        except Exception as exc:
+                            return idx, rel_tag, rel_obj, None, None, exc
+
+                    with ThreadPoolExecutor(max_workers=min(DELTA_DOWNLOAD_WORKERS, len(selected))) as pool:
+                        futures = [pool.submit(_fetch_manifest, (idx, rel_obj, manifest_asset)) for idx, (rel_obj, manifest_asset) in enumerate(selected)]
+                        for fut in as_completed(futures):
+                            idx, rel_tag, rel_obj, m_bytes, doc, exc = fut.result()
+                            manifest_results[idx] = (rel_tag, rel_obj, m_bytes, doc, exc)
+
+            if selected_count > 0:
                 use_native_decompress = probe_native_decompress(updater_bin)
                 print(
                     f"==> Historical PJLZ1 decoder: {'native pengj-updater decompress' if use_native_decompress else 'pure-Python fallback'} "
@@ -816,29 +1096,11 @@ def run_delta_pack(
                     flush=True,
                 )
 
-                def _fetch_manifest(item: tuple[int, dict, dict]) -> tuple[int, str, dict, bytes | None, dict | None, Exception | None]:
-                    idx, rel_obj, manifest_asset = item
-                    rel_tag = str(rel_obj.get("tag_name") or f"prev-{idx}")
-                    fallback_manifest_url = str(manifest_asset.get("browser_download_url") or "")
-                    try:
-                        m_bytes = asset_downloader(rel_obj, manifest_filename, fallback_manifest_url, token)
-                        doc = json.loads(m_bytes.decode("utf-8"))
-                        return idx, rel_tag, rel_obj, m_bytes, doc, None
-                    except Exception as exc:
-                        return idx, rel_tag, rel_obj, None, None, exc
-
-                manifest_results: dict[int, tuple[str, dict, bytes | None, dict | None, Exception | None]] = {}
-                with ThreadPoolExecutor(max_workers=min(DELTA_DOWNLOAD_WORKERS, len(selected))) as pool:
-                    futures = [pool.submit(_fetch_manifest, (idx, rel_obj, manifest_asset)) for idx, (rel_obj, manifest_asset) in enumerate(selected)]
-                    for fut in as_completed(futures):
-                        idx, rel_tag, rel_obj, m_bytes, doc, exc = fut.result()
-                        manifest_results[idx] = (rel_tag, rel_obj, m_bytes, doc, exc)
-
                 planned_keys: set[tuple[str, str]] = set()
                 prev_dirs_by_idx: dict[int, str] = {}
                 baseline_tasks: list[dict] = []
 
-                for idx in range(len(selected)):
+                for idx in range(selected_count):
                     rel_tag, rel_obj, manifest_bytes, hist_doc, exc = manifest_results[idx]
                     if exc is not None or manifest_bytes is None or hist_doc is None:
                         print(
@@ -916,6 +1178,17 @@ def run_delta_pack(
                     from_sha = task["from_sha"]
                     dest_path = task["dest_path"]
                     compression = task["compression"]
+                    if prefetch_dir:
+                        cached_baseline = os.path.join(prefetch_dir, "baselines", from_sha)
+                        if os.path.isfile(cached_baseline):
+                            try:
+                                _link_or_copy_file(cached_baseline, dest_path)
+                                return idx, (rel_path, from_sha), True
+                            except Exception as link_exc:
+                                print(
+                                    f"Warn: failed to reuse prefetched baseline '{rel_path}' ({link_exc}); downloading.",
+                                    file=sys.stderr,
+                                )
                     archive_bytes: bytes | None = None
                     try:
                         archive_bytes = asset_downloader(
@@ -1066,11 +1339,32 @@ def main():
                 f.write(bin_dir + "\n")
         return
 
-    if len(sys.argv) < 2:
-        print("Usage: delta_release.py <target_id> | --install-only", file=sys.stderr)
+    prefetch_mode = False
+    prefetch_dir_arg = ""
+    positional: list[str] = []
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg == "--prefetch":
+            prefetch_mode = True
+        elif arg == "--prefetch-dir" and i + 1 < len(sys.argv):
+            prefetch_dir_arg = sys.argv[i + 1].strip()
+            i += 1
+        elif arg.startswith("--prefetch-dir="):
+            prefetch_dir_arg = arg.split("=", 1)[1].strip()
+        else:
+            positional.append(arg)
+        i += 1
+
+    if not positional:
+        print(
+            "Usage: delta_release.py [--prefetch] [--prefetch-dir <dir>] <target_id> | --install-only",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
-    target_id = sys.argv[1].strip()
+    target_id = positional[0].strip()
+    prefetch_dir = prefetch_dir_arg or os.environ.get("DELTA_PREFETCH_DIR", "").strip()
     cwd = os.getcwd()
     manifest_path = os.path.join(cwd, ".pengj-templates", "ci-worker.toml")
     if not os.path.isfile(manifest_path):
@@ -1124,6 +1418,25 @@ def main():
     token = os.environ.get("TARGET_TOKEN", "").strip() or None
     updater_bin = os.environ.get("UNBOUND_UPDATER_BIN", "").strip() or os.environ.get("PENGJ_UPDATER_BIN", "").strip() or shutil.which("unbound-updater") or shutil.which("pengj-updater") or "unbound-updater"
 
+    if prefetch_mode:
+        if not prefetch_dir:
+            print("Warn: --prefetch requested without --prefetch-dir or DELTA_PREFETCH_DIR; skipping.", file=sys.stderr)
+            return
+        try:
+            prefetch_historical_baselines(
+                target_id=target_id,
+                tag=tag,
+                delta_cfg=delta_cfg,
+                target_repo=target_repo,
+                public_release_repo=public_release_repo,
+                token=token,
+                prefetch_dir=prefetch_dir,
+                updater_bin=updater_bin,
+            )
+        except Exception as exc:
+            print(f"Warn: background delta prefetch failed ({exc}); pack step will fall back.", file=sys.stderr)
+        return
+
     run_delta_pack(
         target_id=target_id,
         delta_root=delta_root,
@@ -1139,6 +1452,7 @@ def main():
         updater_bin=updater_bin,
         explicit_full_package=explicit_full_pkg,
         private_key_hex=os.environ.get(ENV_RELEASE_ED25519_PRIVATE_KEY_HEX, "").strip(),
+        prefetch_dir=prefetch_dir or None,
     )
 
 
