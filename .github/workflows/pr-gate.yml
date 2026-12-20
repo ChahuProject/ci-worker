@@ -69,9 +69,14 @@ jobs:
           owner: ${{ github.repository_owner }}
 
       - name: Install pengj-templates-cli
-        if: secrets.TARGET_REPO != ''
         shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
         run: |
+          if [ -z "$TARGET_REPO" ]; then
+            echo "TARGET_REPO not configured; skipping CLI install."
+            exit 0
+          fi
           curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
           echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
 
