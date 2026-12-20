@@ -2321,6 +2321,13 @@ def _apply_cargo_lock_diff_gz_b64(workdir: str, diff_gz_b64: str) -> tuple[bool,
         check=False,
     )
     if proc.returncode != 0:
+        proc = subprocess.run(
+            ["git", "-C", workdir, "apply", "--ignore-space-change", "--ignore-whitespace", "--whitespace=nowarn", "-"],
+            input=diff_bytes,
+            capture_output=True,
+            check=False,
+        )
+    if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
         return False, err or f"git apply exited with {proc.returncode}"
     return True, ""

@@ -297,7 +297,7 @@ def resolve_delta_config(raw_delta: object) -> dict:
 RELEASE_BUILD_PRESETS: dict[str, dict[str, str]] = {
     "fast-incremental": {
         "CARGO_PROFILE_RELEASE_LTO": "off",
-        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "256",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "32",
         "CARGO_PROFILE_RELEASE_INCREMENTAL": "true",
         "CARGO_PROFILE_RELEASE_STRIP": "true",
     },

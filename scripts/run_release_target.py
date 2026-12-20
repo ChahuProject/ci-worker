@@ -104,9 +104,98 @@ def _exec_shell(cmd: str, env: dict[str, str], *, capture_output: bool = False) 
     return subprocess.run(cmd, shell=True, **kwargs)
 
 
+_CARGO_LOCKED_RE = re.compile(r"(?:^|[;&|]\s*)cargo\b.*\s--locked(?:\s|$)")
+_CARGO_LOCK_DRIFT_RE = re.compile(
+    r"(?:cannot update the lock file\b.*--locked|lock file\b.*needs to be updated\b.*--locked|needs to be updated but --locked was passed)",
+    re.IGNORECASE,
+)
+
+
+def is_cargo_locked_cmd(cmd: str) -> bool:
+    return bool(_CARGO_LOCKED_RE.search(cmd or ""))
+
+
+def is_cargo_lock_drift_output(output: str) -> bool:
+    return bool(_CARGO_LOCK_DRIFT_RE.search(output or ""))
+
+
+def _exec_shell_streaming_with_tail(cmd: str, env: dict[str, str], *, tail_chars: int = 32768) -> tuple[int, str]:
+    child_env = env.copy()
+    child_env.setdefault("PYTHONIOENCODING", "utf-8")
+    child_env.setdefault("PYTHONUTF8", "1")
+    popen_kwargs: dict = {
+        "env": child_env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt" and shutil.which("pwsh"):
+        proc = subprocess.Popen(["pwsh", "-NoProfile", "-Command", cmd], **popen_kwargs)
+    else:
+        proc = subprocess.Popen(cmd, shell=True, **popen_kwargs)
+    tail = ""
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        _safe_print(line.rstrip("\r\n"))
+        tail = (tail + line)[-tail_chars:]
+    rc = proc.wait()
+    return rc, tail
+
+
+def repair_cargo_lockfile(env: dict[str, str]) -> bool:
+    """Attempt to bring Cargo.lock in sync with Cargo.toml/submodules before retrying a --locked build."""
+    repair_cmds = [
+        "cargo update --workspace --offline",
+        "cargo generate-lockfile --offline",
+        "cargo generate-lockfile",
+    ]
+    for rcmd in repair_cmds:
+        print(f"==> [lock-repair] {rcmd}", flush=True)
+        res = _exec_shell(rcmd, env, capture_output=True)
+        if res.stdout:
+            _safe_print(res.stdout.rstrip())
+        if res.returncode == 0:
+            print("==> [lock-repair] Cargo.lock refreshed successfully.", flush=True)
+            return True
+        print(f"==> [lock-repair] command exited {res.returncode}, trying next fallback...", flush=True)
+    return False
+
+
 def run_shell_cmd(cmd: str, env: dict[str, str]):
+    auto_repair = (
+        env.get("RELEASE_AUTO_REPAIR_LOCKFILE", "true").strip().lower() not in ("false", "0", "no")
+        and is_cargo_locked_cmd(cmd)
+    )
     print(f"\n==> {cmd}", flush=True)
     t0 = time.monotonic()
+    if auto_repair:
+        rc, tail = _exec_shell_streaming_with_tail(cmd, env)
+        elapsed = time.monotonic() - t0
+        if rc != 0 and is_cargo_lock_drift_output(tail):
+            print(
+                "::warning::Cargo.lock is out of sync with Cargo.toml/submodules; "
+                "auto-repairing Cargo.lock and retrying release build "
+                "(scheduled-full-sweep still enforces --locked).",
+                flush=True,
+            )
+            if repair_cargo_lockfile(env):
+                print(f"\n==> [retry] {cmd}", flush=True)
+                t_retry = time.monotonic()
+                res_retry = _exec_shell(cmd, env)
+                retry_elapsed = time.monotonic() - t_retry
+                if res_retry.returncode != 0:
+                    print(f"==> [failed] exit={res_retry.returncode} ({retry_elapsed:.1f}s)", file=sys.stderr, flush=True)
+                    sys.exit(res_retry.returncode)
+                print(f"==> [ok] ({retry_elapsed:.1f}s after lock-repair)", flush=True)
+                return
+        if rc != 0:
+            print(f"==> [failed] exit={rc} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
+            sys.exit(rc)
+        print(f"==> [ok] ({elapsed:.1f}s)", flush=True)
+        return
+
     res = _exec_shell(cmd, env)
     elapsed = time.monotonic() - t0
     if res.returncode != 0:

@@ -1139,5 +1139,20 @@ class TestCargoLockDriftGuard(unittest.TestCase):
             self.assertIs(out_json2.get("cargo_lock_auto_synced"), True)
             self.assertNotIn("cargo_lock_diff_gz_b64", out_json2)
 
+
+    def test_cargo_lock_crlf_diff_applies_cleanly_to_lf_local_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "init", tmp], check=True, capture_output=True)
+            lock_file = Path(tmp) / "Cargo.lock"
+            lock_file.write_bytes(b"version = 4\n\n[[package]]\nname = \"a\"\n")
+            pre_crlf = b"version = 4\r\n\r\n[[package]]\r\nname = \"a\"\r\n"
+            post_crlf = b"version = 4\r\n\r\n[[package]]\r\nname = \"a\"\r\n\r\n[[package]]\r\nname = \"b\"\r\n"
+            diff_b64 = bridge._build_cargo_lock_diff_gz_b64(pre_crlf, post_crlf)
+            self.assertIsNotNone(diff_b64)
+            ok, err = client._apply_cargo_lock_diff_gz_b64(tmp, diff_b64)
+            self.assertTrue(ok, msg=err)
+            self.assertIn('name = "b"', lock_file.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

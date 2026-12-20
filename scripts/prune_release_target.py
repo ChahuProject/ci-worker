@@ -318,9 +318,10 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
             m = _INC_CRATE_RE.match(entry.name)
             if m:
                 crate_name = m.group(1)
-                # Third-party and submodule crates rarely change between releases; drop their incremental caches
-                # so the release-target archive stays lean and fast to restore/save.
-                if ws_crates and crate_name not in ws_crates:
+                # Keep incremental caches for both workspace and local submodule crates (e.g. unbound-ui/unbound-3d)
+                # so submodule bumps do not trigger a full cold recompile; drop only third-party crate incremental caches.
+                keep_inc_crates = local_crates or ws_crates
+                if keep_inc_crates and crate_name not in keep_inc_crates:
                     sz = _path_size(entry)
                     try:
                         shutil.rmtree(entry)
@@ -365,6 +366,29 @@ def prune_release_target(release_dir: Path, workspace_root: Path | None = None) 
                     sz = _path_size(old_sess)
                     try:
                         shutil.rmtree(old_sess)
+                        removed += 1
+                        freed += sz
+                    except OSError:
+                        pass
+
+    # 4. Prune orphaned build/<crate>-<hash> dirs that have no matching .fingerprint/<crate>-<hash> entry.
+    build_root = release_dir / "build"
+    if build_root.is_dir() and fp_root.is_dir():
+        active_fp_names: set[str] = set()
+        try:
+            for entry in fp_root.iterdir():
+                if entry.is_dir() and _FP_DIR_RE.match(entry.name):
+                    active_fp_names.add(entry.name)
+        except OSError:
+            pass
+        if active_fp_names:
+            for entry in list(build_root.iterdir()):
+                if not entry.is_dir():
+                    continue
+                if _FP_DIR_RE.match(entry.name) and entry.name not in active_fp_names:
+                    sz = _path_size(entry)
+                    try:
+                        shutil.rmtree(entry)
                         removed += 1
                         freed += sz
                     except OSError:

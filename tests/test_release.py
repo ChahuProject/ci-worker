@@ -1879,7 +1879,7 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
         )
         self.assertTrue(auto_cf)
         self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_LTO"], "off")
-        self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "256")
+        self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"], "32")
         self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_INCREMENTAL"], "true")
         self.assertEqual(env_fast["CARGO_PROFILE_RELEASE_STRIP"], "true")
 
@@ -1888,7 +1888,7 @@ class TestReleaseTargetCacheOptimization(unittest.TestCase):
             None,
             {
                 "CARGO_PROFILE_RELEASE_LTO": "off",
-                "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "256",
+                "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "32",
                 "CARGO_PROFILE_RELEASE_INCREMENTAL": "true",
                 "CARGO_PROFILE_RELEASE_STRIP": "true",
             },
@@ -2013,6 +2013,84 @@ class TestReleasePipelineSpeedOptimizations(unittest.TestCase):
             self.assertFalse(os.path.exists(dead_exe))
             self.assertFalse(os.path.exists(dead_exp))
             self.assertTrue(os.path.exists(third_party))
+
+
+    def test_prune_release_target_keeps_submodule_incremental_and_drops_orphaned_build_dirs(self):
+        import prune_release_target
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            sub = ws / "submodules" / "unbound-ui"
+            sub.mkdir(parents=True)
+            (ws / "Cargo.toml").write_text('[package]\nname = "dunting"\nversion = "0.1.0"\n', encoding="utf-8")
+            (sub / "Cargo.toml").write_text('[package]\nname = "unbound-ui"\nversion = "0.1.0"\n', encoding="utf-8")
+
+            rel = Path(td) / "target" / "release"
+            fp = rel / ".fingerprint"
+            inc = rel / "incremental"
+            bld = rel / "build"
+            (fp / "ring-1111111111111111").mkdir(parents=True)
+            (bld / "ring-1111111111111111" / "out").mkdir(parents=True)
+            (bld / "ring-1111111111111111" / "out" / "active.a").write_bytes(b"ok")
+            (bld / "ring-2222222222222222" / "out").mkdir(parents=True)
+            (bld / "ring-2222222222222222" / "out" / "stale.a").write_bytes(b"stale" * 20)
+
+            inc_sub = inc / "unbound_ui-1z9k3m4p8q2a"
+            inc_3p = inc / "serde-3z9k3m4p8q2c"
+            (inc_sub / "s-001-keep").mkdir(parents=True)
+            (inc_3p / "s-001-drop").mkdir(parents=True)
+
+            removed, freed = prune_release_target.prune_release_target(rel, ws)
+            self.assertGreaterEqual(removed, 2)
+            self.assertGreater(freed, 0)
+            self.assertTrue((inc_sub / "s-001-keep").exists())
+            self.assertFalse(inc_3p.exists())
+            self.assertTrue((bld / "ring-1111111111111111").exists())
+            self.assertFalse((bld / "ring-2222222222222222").exists())
+
+    def test_run_release_target_auto_repairs_cargo_lock_drift_on_locked_build(self):
+        import run_release_target
+
+        self.assertTrue(run_release_target.is_cargo_locked_cmd("cargo build --release --locked --bin dunting"))
+        self.assertFalse(run_release_target.is_cargo_locked_cmd("cargo build --release --bin dunting"))
+        self.assertTrue(
+            run_release_target.is_cargo_lock_drift_output(
+                "error: cannot update the lock file /work/Cargo.lock because --locked was passed to prevent this"
+            )
+        )
+        self.assertFalse(run_release_target.is_cargo_lock_drift_output("error[E0308]: mismatched types"))
+
+        retry_calls = []
+        with mock.patch.object(
+            run_release_target,
+            "_exec_shell_streaming_with_tail",
+            return_value=(101, "error: cannot update the lock file Cargo.lock because --locked was passed to prevent this"),
+        ), mock.patch.object(
+            run_release_target,
+            "repair_cargo_lockfile",
+            return_value=True,
+        ) as mock_repair, mock.patch.object(
+            run_release_target,
+            "_exec_shell",
+            side_effect=lambda cmd, env, **kw: (retry_calls.append(cmd) or mock.Mock(returncode=0)),
+        ):
+            run_release_target.run_shell_cmd("cargo build --release --locked --bin dunting", {})
+            mock_repair.assert_called_once()
+            self.assertEqual(retry_calls, ["cargo build --release --locked --bin dunting"])
+
+        # Does NOT repair when error is unrelated to Cargo.lock
+        with mock.patch.object(
+            run_release_target,
+            "_exec_shell_streaming_with_tail",
+            return_value=(101, "error[E0425]: cannot find value `foo`"),
+        ), mock.patch.object(
+            run_release_target,
+            "repair_cargo_lockfile",
+        ) as mock_repair:
+            with self.assertRaises(SystemExit) as ctx:
+                run_release_target.run_shell_cmd("cargo build --release --locked --bin dunting", {})
+            self.assertEqual(ctx.exception.code, 101)
+            mock_repair.assert_not_called()
 
     def test_prune_caches_queries_by_prefix_when_only_prefixes_set(self):
         import prune_caches

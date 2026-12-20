@@ -150,8 +150,12 @@ def _build_cargo_lock_diff_gz_b64(
     if pre_bytes is None or post_bytes is None or pre_bytes == post_bytes:
         return None
     try:
-        pre_lines = pre_bytes.decode("utf-8").splitlines(keepends=True)
-        post_lines = post_bytes.decode("utf-8").splitlines(keepends=True)
+        pre_norm = pre_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        post_norm = post_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        if pre_norm == post_norm:
+            return None
+        pre_lines = pre_norm.splitlines(keepends=True)
+        post_lines = post_norm.splitlines(keepends=True)
     except UnicodeDecodeError:
         return None
     diff_text = "".join(
