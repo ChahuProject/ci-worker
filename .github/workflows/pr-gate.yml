@@ -1,0 +1,86 @@
+name: PR Lightweight Gate (Private Repo Proxy)
+
+# Private-repo lightweight PR gate proxy (runs on each org's zero-diff public `<org>/ci-worker` fork):
+# - Runs every 5 minutes (or on-demand via `workflow_dispatch` / `repository_dispatch: pr-gate`).
+# - Skips cleanly in ~5s when `TARGET_REPO` is unset or no unchecked open PR head commits exist.
+# - For each unchecked open PR, performs a shallow checkout (including submodules), runs zero-compile
+#   offline checks via `pengj-templates-cli` (`gate check-cargo-lock`, `gate check-adr`), and posts a
+#   native Commit Status (`ci/pr-gate`) back to the target private repository.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  repository_dispatch:
+    types: [pr-gate]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number to check (leave empty to scan all unchecked open PRs)"
+        required: false
+        type: string
+        default: ""
+      force:
+        description: "Re-run gate even if `ci/pr-gate` status already exists for the PR head SHA"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: pr-gate-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pr-gate:
+    name: pr-gate
+    if: vars.PR_GATE_PAUSED != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Install pengj-templates-cli
+        if: secrets.TARGET_REPO != ''
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
+          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
+
+      - name: Run lightweight PR gate
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.client_payload.pr_number || '' }}
+          FORCE: ${{ inputs.force || github.event.client_payload.force || false }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 worker/scripts/run_pr_gate.py
