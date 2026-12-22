@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Lightweight sentinel for scheduled-auto-release.yml.
 
+Note: The live workflow `.github/workflows/scheduled-auto-release.yml` now delegates
+to `pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main`
+(source of truth unified in `pengj-templates`). This script is kept intact for
+zero-regression compatibility with existing tests.
+
 Reads `.pengj-templates/ci-worker.toml` (`[release]` & `[release.auto]`) from
 `TARGET_REPO` and decides whether `release-run.yml` should be dispatched.
 """

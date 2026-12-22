@@ -1,11 +1,11 @@
 name: 定时自动发版（私有仓代理）
 
-# Private-repo fixed-cadence auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork):
-# - Runs on a reliable 30-minute rolling cadence via shared `scripts/scheduled_cadence.py` self-chaining
-#   (avoids GitHub Actions `on.schedule` multi-hour delays/drops; `schedule` remains only as a bootstrap fallback).
-# - Fixed-interval throttle (NOT idle-time debounce): new commits do NOT reset the countdown.
-# - When a new commit exists past cooldown, dispatches `release-run.yml` with `version=auto` and exact `ref=<candidate_sha>`.
-# - Cleans up stale completed runs automatically (keeps latest 10 runs and 3 recent failures).
+# Private-repo fixed-cadence auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork).
+# Thin wrapper delegating implementation to:
+#   pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main
+#
+# - Keeps schedule ("*/30 * * * *"), repository_dispatch ([auto-release-check, main-pushed]),
+#   and workflow_dispatch (force, dry_run, delay_seconds, chain) triggers.
 # - Emergency kill switch: set proxy repo variable `AUTO_RELEASE_PAUSED=true`.
 
 on:
@@ -47,110 +47,18 @@ permissions:
 jobs:
   check-and-dispatch:
     name: check-auto-release
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    steps:
-      - name: Checkout worker scripts
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: scripts
-          persist-credentials: false
-
-      - name: Wait for fixed cadence interval
-        if: inputs.delay_seconds != '' && inputs.delay_seconds != '0'
-        shell: bash
-        env:
-          DELAY_SECONDS: ${{ inputs.delay_seconds || '0' }}
-        run: python3 scripts/scheduled_cadence.py sleep
-
-      - name: Check GitHub App credentials
-        id: app_check
-        shell: bash
-        env:
-          APP_ID: ${{ secrets.TARGET_APP_ID }}
-          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
-        run: |
-          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Mint GitHub App installation token
-        id: app_token
-        if: steps.app_check.outputs.enabled == 'true'
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ secrets.TARGET_APP_ID }}
-          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-
-      - name: Evaluate auto-release policy
-        id: check
-        shell: bash
-        env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
-          PROXY_REPO: ${{ github.repository }}
-          PROXY_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
-          CI_FULL_GREEN_SHA: ${{ vars.CI_FULL_GREEN_SHA }}
-          AUTO_RELEASE_FAILED_SHA: ${{ vars.AUTO_RELEASE_FAILED_SHA }}
-          AUTO_RELEASE_PAUSED: ${{ vars.AUTO_RELEASE_PAUSED }}
-          FORCE: ${{ inputs.force || false }}
-        run: python3 scripts/check_auto_release.py
-
-      - name: Dispatch Cloud Release Runner (release-run.yml)
-        if: steps.check.outputs.should_release == 'true'
-        shell: bash
-        env:
-          PROXY_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN || github.token }}
-          CANDIDATE_SHA: ${{ steps.check.outputs.candidate_sha }}
-          PRERELEASE: ${{ steps.check.outputs.prerelease }}
-          TARGETS: ${{ steps.check.outputs.targets }}
-          DRY_RUN: ${{ inputs.dry_run || false }}
-          REASON: ${{ steps.check.outputs.reason }}
-        run: |
-          set -euo pipefail
-          echo "Dispatching release-run.yml for ${CANDIDATE_SHA} (${REASON})..."
-          args=(
-            workflow run release-run.yml
-            --repo "$PROXY_REPO"
-            -f version=auto
-            -f "ref=${CANDIDATE_SHA}"
-            -f "prerelease=${PRERELEASE}"
-            -f draft=false
-            -f "dry_run=${DRY_RUN}"
-          )
-          if [ -n "$TARGETS" ]; then
-            args+=(-f "targets=${TARGETS}")
-          fi
-          gh "${args[@]}"
-
-      - name: Clean up old workflow runs
-        if: always()
-        shell: bash
-        env:
-          PROXY_REPO: ${{ github.repository }}
-          PROXY_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
-        run: |
-          python3 scripts/scheduled_cadence.py cleanup \
-            --workflow scheduled-auto-release.yml \
-            --keep-recent 10 \
-            --keep-failures 3
-
-      - name: Chain next fixed-cadence check
-        if: always() && (github.event_name != 'workflow_dispatch' || inputs.chain != false)
-        shell: bash
-        env:
-          PROXY_REPO: ${{ github.repository }}
-          PROXY_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
-          DEFAULT_REF: ${{ github.event.repository.default_branch || 'main' }}
-          PAUSED: ${{ vars.AUTO_RELEASE_PAUSED || 'false' }}
-          CHAIN_ENABLED: ${{ inputs.chain || 'true' }}
-          INTERVAL_SECONDS: ${{ vars.AUTO_RELEASE_INTERVAL_SECONDS || '1800' }}
-        run: |
-          python3 scripts/scheduled_cadence.py chain \
-            --workflow scheduled-auto-release.yml \
-            --interval-seconds "${INTERVAL_SECONDS}"
+    uses: pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main
+    with:
+      dispatch_mode: "ci-worker"
+      target_repo: ${{ secrets.TARGET_REPO }}
+      release_workflow: "release-run.yml"
+      workflow_file: "scheduled-auto-release.yml"
+      force: ${{ inputs.force || false }}
+      dry_run: ${{ inputs.dry_run || false }}
+      delay_seconds: ${{ inputs.delay_seconds || '0' }}
+      chain: ${{ inputs.chain != false }}
+      interval_seconds: ${{ vars.AUTO_RELEASE_INTERVAL_SECONDS || '1800' }}
+      paused: ${{ vars.AUTO_RELEASE_PAUSED == 'true' }}
+      ci_full_green_sha: ${{ vars.CI_FULL_GREEN_SHA || '' }}
+      failed_sha: ${{ vars.AUTO_RELEASE_FAILED_SHA || '' }}
+    secrets: inherit

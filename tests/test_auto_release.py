@@ -230,10 +230,16 @@ class AutoReleasePolicyTest(unittest.TestCase):
     def test_workflow_contracts(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "scheduled-auto-release.yml").read_text(encoding="utf-8")
         self.assertIn('cron: "*/30 * * * *"', wf)
-        self.assertIn("check_auto_release.py", wf)
+        self.assertIn(
+            "pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main",
+            wf,
+        )
+        self.assertIn('dispatch_mode: "ci-worker"', wf)
+        self.assertIn('release_workflow: "release-run.yml"', wf)
+        self.assertIn('workflow_file: "scheduled-auto-release.yml"', wf)
         self.assertIn("AUTO_RELEASE_PAUSED", wf)
         self.assertIn("AUTO_RELEASE_FAILED_SHA", wf)
-        self.assertIn("workflow run release-run.yml", wf)
+        self.assertIn("secrets: inherit", wf)
 
         rr = (ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
         self.assertIn("group: release-run-${{ github.repository }}", rr)
