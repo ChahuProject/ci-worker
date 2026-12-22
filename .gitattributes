@@ -1,0 +1,68 @@
+# PENGJ_TEMPLATE_START
+# --- common 层 ---
+
+# ==============================================================================
+# 1. 换行符与规范化（自动换行符与规范化）
+# ==============================================================================
+# 仓库内所有文本文件默认以 LF 存储，检出时自动适配
+* text=auto eol=lf
+
+# 为常见文本格式显式声明 LF
+*.md text eol=lf
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.txt text eol=lf
+*.env* text eol=lf
+
+# 脚本文件的换行符控制
+*.sh text eol=lf
+*.bash text eol=lf
+*.zsh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 托管的 agent 资产：引擎以 LF 渲染并对精确字节做指纹，因此检出后必须保持 LF。
+# 否则仓库级的 `*.ps1 eol=crlf` 会让每次更新都误判技能脚本被改动过。
+.agents/** text eol=lf
+
+# ==============================================================================
+# 2. 常见二进制资产（二进制文件）
+# ==============================================================================
+# 避免 Git 对二进制文件做文本合并或换行符转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.svg text eol=lf
+
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
+*.otf binary
+
+*.zip binary
+*.tar.gz binary
+*.tgz binary
+*.7z binary
+*.pdf binary
+*.wasm binary
+
+# ==============================================================================
+# 3. GitHub Linguist 与 diff 控制
+# ==============================================================================
+# 把包管理器的锁文件标记为生成物，保持 PR diff 干净
+pnpm-lock.yaml linguist-generated=true
+package-lock.json linguist-generated=true
+yarn.lock linguist-generated=true
+Cargo.lock linguist-generated=true
+
+# 刻意不设 export-ignore 规则：源码归档（git archive、GitHub ZIP）必须保留仓库规则
+#（.gitignore、.gitattributes）与 AI/编辑器上下文（.agents/、.github/、.vscode/）。
+# 需要精简 tarball 的项目可以在本托管块之外自行添加 export-ignore 条目。
+# PENGJ_TEMPLATE_END

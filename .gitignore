@@ -1,2 +1,14 @@
 __pycache__/
 *.py[cod]
+
+# PENGJ_TEMPLATE_START
+# --- common 层 ---
+
+/node_modules
+.env
+.env.*
+!.env.example
+*.log
+
+/.omo/run-continuation
+# PENGJ_TEMPLATE_END

@@ -1,0 +1,37 @@
+{
+  "tool": "pengj-templates",
+  "version": "0.99.2",
+  "project_name": "ci-worker",
+  "layers": [
+    "common",
+    "gate",
+    "ci"
+  ],
+  "options": {
+    "channel": "nightly-2026-12-15",
+    "chinese_programming": false,
+    "commit_and_push": false,
+    "edition": "2024",
+    "repo_lang": "zh",
+    "use_lld": true,
+    "use_sccache": false
+  },
+  "generated_at": "2026-12-22T03:44:53Z",
+  "files": {
+    ".gitattributes": "a9dccf6d2265dfc6213af7202303ee90533c3f267a8e5bff81b0bca8811b8600",
+    ".githooks/commit-msg": "027bf5eafe8b8a82858ffe2a1aad391f783c5cb0fc804df221c77ee03ca7f8a5",
+    ".githooks/pre-commit": "acb8e071a605c912092c1d77c4f82f9beb3784f1ce6cbe008e976bbb42014b0b",
+    ".githooks/pre-push": "aaea4f71f7d57dcb88163b605f81ea0310a97184bb3d445d2ffc3f20c0cccf9f",
+    ".github/pull_request_template.md": "4ec5f0128547053746e63cad29a2d8cfe92c73f96a851d01989457c4f16270cf",
+    ".github/rulesets/gate.json": "2bb6ffbe9d29e527986b86ec139f8ed6138711b594a43240e4e1954a450d67e8",
+    ".github/workflows/gate.yml": "fc131f04c840cb3d675e607fd7b5876276e63d783002f1199b28d46125fbfc3a",
+    ".gitignore": "8f2010f9411512d8934c66ae355da0d08c6d50a060fb2679fb34d90d402b1e3e",
+    ".pengj-templates/just/gate.just": "2a4e876e0c38c2b9624c351f3d5dd126d0e91e3941270af68f990c41d19f8c50",
+    ".pengj-templates/scripts/doctor.cmd": "3498d22336badc2843d5b57792d58c18771d805e9fc081e20108fae53b04ee00",
+    ".pengj-templates/scripts/doctor.d/README.md": "fb7a29477e7f6216cf076a4344e6f97cda4b7aa48efc1f0e00209339acceb64f",
+    ".pengj-templates/scripts/doctor.sh": "130f84f2957adc7fcc0c4a86a1bd639768dc0523d7a4e9bc4c73dbe9964e6637",
+    ".pengj-templates/scripts/setup.cmd": "dfce2f82d354b734e52f46f0832a3ca11b59db0d2fc97e4f85a0a8a9d4a44cdd",
+    ".pengj-templates/scripts/setup.sh": "2ee4595e3e63ad97ca92db78e3ef5930629ee9a6deed535c9ee9361cec938ad6",
+    "CONTRIBUTING.md": "8a571a56a1ec29f9b374fabf7413b37d7ac725d715687c8134aa92fdb13101e6"
+  }
+}
