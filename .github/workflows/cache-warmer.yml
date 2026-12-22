@@ -1,4 +1,4 @@
-name: Cache Warmer (Private Repo Proxy)
+name: 依赖基线预热（私有仓代理）
 
 # Private-repo dependency baseline cache warmer proxy workflow (runs on each org's public `<org>/ci-worker`):
 # - Checks `Cargo.lock` + `rust-toolchain.toml` hash on `secrets.TARGET_REPO`'s default branch every 6 hours.

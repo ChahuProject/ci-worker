@@ -1,4 +1,4 @@
-name: Self Test
+name: 自测校验
 
 on:
   pull_request:

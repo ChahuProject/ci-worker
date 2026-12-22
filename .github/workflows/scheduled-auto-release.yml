@@ -1,4 +1,4 @@
-name: Scheduled Auto Release (Private Repo Proxy)
+name: 定时自动发版（私有仓代理）
 
 # Private-repo fixed-cadence auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork):
 # - Runs on a reliable 30-minute rolling cadence via shared `scripts/scheduled_cadence.py` self-chaining

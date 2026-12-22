@@ -1,4 +1,4 @@
-name: PR Lightweight Gate (Private Repo Proxy)
+name: PR 轻量提交门禁（私有仓代理）
 
 # Private-repo lightweight PR gate proxy (runs on each org's zero-diff public `<org>/ci-worker` fork):
 # - Runs every 5 minutes (or on-demand via `workflow_dispatch` / `repository_dispatch: pr-gate`).

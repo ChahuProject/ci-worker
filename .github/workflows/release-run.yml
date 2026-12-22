@@ -1,4 +1,4 @@
-name: Cloud Release Runner
+name: 云端发版执行器
 
 on:
   workflow_dispatch:

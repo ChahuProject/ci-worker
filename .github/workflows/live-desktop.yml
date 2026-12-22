@@ -1,4 +1,4 @@
-name: Live DevBox & Interactive Desktop Session
+name: 云端热机池与交互桌面
 
 on:
   workflow_dispatch:

@@ -1,4 +1,4 @@
-name: Sync Downstream Forks
+name: 同步下游组织分叉
 
 on:
   push:

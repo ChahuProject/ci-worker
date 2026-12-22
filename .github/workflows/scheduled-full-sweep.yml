@@ -1,4 +1,4 @@
-name: Scheduled Full Sweep (Private Repo Proxy)
+name: 定时全量巡检（私有仓代理）
 
 # Private-repo scheduled full-sweep proxy workflow (runs on each org's zero-diff public `<org>/ci-worker` fork):
 # - Polls `secrets.TARGET_REPO`'s default branch every 30 minutes; skips cleanly when `TARGET_REPO` is unset (e.g. upstream template repo).
