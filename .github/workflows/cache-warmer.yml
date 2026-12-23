@@ -84,6 +84,12 @@ jobs:
           fi
           DEFAULT_BRANCH="$(gh api "repos/${TARGET_REPO}" --jq '.default_branch')"
           HEAD_SHA="$(gh api "repos/${TARGET_REPO}/commits/${DEFAULT_BRANCH}" --jq '.sha')"
+          CARGO_TOML_SHA="$(gh api "repos/${TARGET_REPO}/contents/Cargo.toml?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || echo 'none')"
+          if [ "$CARGO_TOML_SHA" = "none" ]; then
+            echo "Target repo ${TARGET_REPO} has no root Cargo.toml; skipping Rust cache warmer."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           LOCK_SHA="$(gh api "repos/${TARGET_REPO}/contents/Cargo.lock?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || echo 'none')"
           TC_SHA="$(gh api "repos/${TARGET_REPO}/contents/rust-toolchain.toml?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || echo 'none')"
           COMBINED="${LOCK_SHA}:${TC_SHA}"
