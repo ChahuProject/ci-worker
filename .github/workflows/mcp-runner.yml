@@ -1,4 +1,4 @@
-name: MCP CI Warm Runner
+name: MCP CI 热机节点
 
 on:
   workflow_dispatch:

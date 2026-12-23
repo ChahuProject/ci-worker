@@ -1,4 +1,4 @@
-name: Verify & Deploy Cloudflare Pages
+name: 校验并部署 Cloudflare Pages
 
 on:
   workflow_dispatch:
