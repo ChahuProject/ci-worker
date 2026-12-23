@@ -60,4 +60,8 @@ jobs:
       paused: ${{ vars.AUTO_RELEASE_PAUSED == 'true' }}
       ci_full_green_sha: ${{ vars.CI_FULL_GREEN_SHA || '' }}
       failed_sha: ${{ vars.AUTO_RELEASE_FAILED_SHA || '' }}
-    secrets: inherit
+    secrets:
+      TARGET_REPO: ${{ secrets.TARGET_REPO }}
+      TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+      TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+      TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}

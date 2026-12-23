@@ -239,8 +239,11 @@ class AutoReleasePolicyTest(unittest.TestCase):
         self.assertIn('workflow_file: "scheduled-auto-release.yml"', wf)
         self.assertIn("AUTO_RELEASE_PAUSED", wf)
         self.assertIn("AUTO_RELEASE_FAILED_SHA", wf)
-        self.assertIn("secrets: inherit", wf)
-        self.assertNotIn("secrets.TARGET_REPO", wf)
+        self.assertNotIn("secrets: inherit", wf)
+        self.assertIn("TARGET_REPO: ${{ secrets.TARGET_REPO }}", wf)
+        self.assertIn("TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}", wf)
+        self.assertIn("TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}", wf)
+        self.assertIn("TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}", wf)
 
         rr = (ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
         self.assertIn("group: release-run-${{ github.repository }}", rr)
