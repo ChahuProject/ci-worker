@@ -240,6 +240,7 @@ class AutoReleasePolicyTest(unittest.TestCase):
         self.assertIn("AUTO_RELEASE_PAUSED", wf)
         self.assertIn("AUTO_RELEASE_FAILED_SHA", wf)
         self.assertIn("secrets: inherit", wf)
+        self.assertNotIn("secrets.TARGET_REPO", wf)
 
         rr = (ROOT / ".github" / "workflows" / "release-run.yml").read_text(encoding="utf-8")
         self.assertIn("group: release-run-${{ github.repository }}", rr)
