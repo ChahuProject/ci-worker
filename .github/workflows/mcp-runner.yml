@@ -1,0 +1,147 @@
+name: MCP CI Warm Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "Runner OS (linux or windows)"
+        required: false
+        default: "linux"
+        type: choice
+        options:
+          - linux
+          - windows
+      gateway_repo:
+        description: "Private owner/repo hosting runner/mcp_worker_agent.mjs (falls back to secrets.MCP_GATEWAY_REPO)"
+        required: false
+        default: ""
+        type: string
+      snapshot_repo:
+        description: "Private owner/repo for handoff-cache snapshots (defaults to gateway_repo)"
+        required: false
+        default: ""
+        type: string
+      preload_repo:
+        description: "Optional owner/repo to pre-clone into ~/workspace"
+        required: false
+        default: ""
+        type: string
+      idle_timeout_minutes:
+        description: "Idle auto-shutdown timeout in minutes"
+        required: false
+        default: "45"
+        type: string
+      max_minutes:
+        description: "Max wall-clock runtime before graceful relay/exit (<= 350)"
+        required: false
+        default: "340"
+        type: string
+      auto_relay:
+        description: "Automatically spawn a replacement runner with workspace snapshot before max_minutes"
+        required: false
+        default: "true"
+        type: string
+      handoff_asset:
+        description: "Optional release asset name in handoff-cache to restore into ~/workspace"
+        required: false
+        default: ""
+        type: string
+      replaces_worker_id:
+        description: "Optional old worker_id to drain & alias to this runner upon registration"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  warm-runner:
+    runs-on: ${{ inputs.os == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
+    timeout-minutes: 355
+    steps:
+      - name: Resolve and mask configuration
+        id: cfg
+        shell: bash
+        env:
+          INPUT_GATEWAY_REPO: ${{ inputs.gateway_repo }}
+          FALLBACK_GATEWAY_REPO: ${{ secrets.MCP_GATEWAY_REPO }}
+          INPUT_SNAPSHOT_REPO: ${{ inputs.snapshot_repo }}
+          INPUT_PRELOAD_REPO: ${{ inputs.preload_repo }}
+          GATEWAY_URL: ${{ secrets.MCP_GATEWAY_URL }}
+          WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+        run: |
+          GW_REPO="${INPUT_GATEWAY_REPO:-$FALLBACK_GATEWAY_REPO}"
+          SNAP_REPO="${INPUT_SNAPSHOT_REPO:-$GW_REPO}"
+          if [ -z "$GW_REPO" ]; then
+            echo "::error::Missing gateway_repo input (and secrets.MCP_GATEWAY_REPO is not set)."
+            exit 1
+          fi
+          if [ -z "$GATEWAY_URL" ] || [ -z "$WORKER_SECRET" ] || [ -z "$TARGET_TOKEN" ]; then
+            echo "::error::Missing required secrets (MCP_GATEWAY_URL, MCP_WORKER_SECRET, or TARGET_TOKEN)."
+            exit 1
+          fi
+          echo "::add-mask::$GW_REPO"
+          echo "::add-mask::$SNAP_REPO"
+          if [ -n "$INPUT_PRELOAD_REPO" ]; then
+            echo "::add-mask::$INPUT_PRELOAD_REPO"
+          fi
+          echo "gateway_repo=$GW_REPO" >> "$GITHUB_OUTPUT"
+          echo "snapshot_repo=$SNAP_REPO" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout gateway runner script
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.cfg.outputs.gateway_repo }}
+          token: ${{ secrets.TARGET_TOKEN }}
+          path: gateway-runner
+          sparse-checkout: runner
+
+      - name: Configure git, gh auth, and restore workspace
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          SNAPSHOT_REPO: ${{ steps.cfg.outputs.snapshot_repo }}
+          HANDOFF_ASSET: ${{ inputs.handoff_asset }}
+          PRELOAD_REPO: ${{ inputs.preload_repo }}
+        run: |
+          mkdir -p "$HOME/workspace"
+          git config --global user.name "彭嘉旭"
+          git config --global user.email "pengjiaxu.sz@gmail.com"
+          if [ -n "$GH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+            gh auth status >/dev/null 2>&1 || true
+          fi
+          if [ -n "$HANDOFF_ASSET" ] && [ -n "$SNAPSHOT_REPO" ]; then
+            IS_PRIVATE="$(gh repo view "$SNAPSHOT_REPO" --json isPrivate -q .isPrivate 2>/dev/null || echo "false")"
+            if [ "$IS_PRIVATE" = "true" ]; then
+              echo "Restoring workspace snapshot: $HANDOFF_ASSET"
+              if gh release download "handoff-cache" --repo "$SNAPSHOT_REPO" --pattern "$HANDOFF_ASSET" --dir /tmp; then
+                tar -xzf "/tmp/$HANDOFF_ASSET" -C "$HOME/workspace" || true
+                rm -f "/tmp/$HANDOFF_ASSET"
+              else
+                echo "Warning: failed to download snapshot $HANDOFF_ASSET; continuing with fresh workspace"
+              fi
+            else
+              echo "Warning: skipping snapshot restore because snapshot_repo is not private."
+            fi
+          fi
+          if [ -n "$PRELOAD_REPO" ]; then
+            REPO_NAME="$(basename "$PRELOAD_REPO")"
+            if [ ! -d "$HOME/workspace/$REPO_NAME" ]; then
+              git clone "https://github.com/${PRELOAD_REPO}.git" "$HOME/workspace/${REPO_NAME}" || true
+            fi
+          fi
+
+      - name: Start MCP Warm Runner Agent
+        shell: bash
+        env:
+          GATEWAY_URL: ${{ secrets.MCP_GATEWAY_URL }}
+          WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
+          GH_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          GATEWAY_REPO: ${{ steps.cfg.outputs.gateway_repo }}
+          SNAPSHOT_REPO: ${{ steps.cfg.outputs.snapshot_repo }}
+          PRELOAD_REPO: ${{ inputs.preload_repo }}
+          IDLE_TIMEOUT_MINUTES: ${{ inputs.idle_timeout_minutes }}
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+          AUTO_RELAY: ${{ inputs.auto_relay }}
+          REPLACES_WORKER_ID: ${{ inputs.replaces_worker_id }}
+        run: node gateway-runner/runner/mcp_worker_agent.mjs
