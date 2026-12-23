@@ -1,0 +1,130 @@
+name: Verify & Deploy Cloudflare Pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "Target owner/repo to verify and deploy (falls back to secrets.MCP_GATEWAY_REPO)"
+        required: false
+        default: ""
+        type: string
+      ref:
+        description: "Git branch or ref to checkout"
+        required: false
+        default: "main"
+        type: string
+      project_name:
+        description: "Cloudflare Pages project name (defaults to repository name)"
+        required: false
+        default: ""
+        type: string
+      deploy_branch:
+        description: "Cloudflare Pages branch name (default: main)"
+        required: false
+        default: "main"
+        type: string
+      pages_dir:
+        description: "Directory containing Cloudflare Pages files"
+        required: false
+        default: "pages"
+        type: string
+
+jobs:
+  verify-and-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Resolve and mask configuration
+        id: cfg
+        shell: bash
+        env:
+          INPUT_REPO: ${{ inputs.target_repo }}
+          FALLBACK_REPO: ${{ secrets.MCP_GATEWAY_REPO }}
+          INPUT_PROJECT: ${{ inputs.project_name }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          REPO="${INPUT_REPO:-$FALLBACK_REPO}"
+          if [ -z "$REPO" ]; then
+            echo "::error::Missing target_repo input (and secrets.MCP_GATEWAY_REPO is not set)."
+            exit 1
+          fi
+          if [ -z "$TARGET_TOKEN" ]; then
+            echo "::error::Missing secrets.TARGET_TOKEN."
+            exit 1
+          fi
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            echo "::error::Missing secrets.CLOUDFLARE_API_TOKEN or secrets.CLOUDFLARE_ACCOUNT_ID."
+            exit 1
+          fi
+          PROJECT="${INPUT_PROJECT:-${REPO##*/}}"
+          echo "::add-mask::$REPO"
+          echo "::add-mask::$PROJECT"
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.cfg.outputs.repo }}
+          ref: ${{ inputs.ref || 'main' }}
+          token: ${{ secrets.TARGET_TOKEN }}
+          path: target-repo
+
+      - name: Syntax check & MCP protocol smoke test
+        shell: bash
+        working-directory: target-repo
+        run: |
+          if [ -f "pages/_worker.js" ]; then
+            node --check pages/_worker.js
+          fi
+          if [ -f "runner/mcp_worker_agent.mjs" ]; then
+            node --check runner/mcp_worker_agent.mjs
+          fi
+          if [ -f "pages/_worker.js" ]; then
+            node --input-type=module - <<'NODE_EOF'
+          import worker from "./pages/_worker.js";
+          const mockStmt = {
+            bind() { return this; },
+            async all() { return { results: [] }; },
+            async first() { return null; },
+            async run() { return { meta: { changes: 1 } }; },
+          };
+          const env = {
+            MCP_AUTH_TOKEN: "smoke-token",
+            WORKER_SECRET: "smoke-worker",
+            GH_TOKEN: "smoke-gh",
+            DB: { prepare() { return mockStmt; } },
+          };
+          const healthRes = await worker.fetch(new Request("https://example.com/health"), env);
+          if (healthRes.status !== 200) throw new Error(`health failed: ${healthRes.status}`);
+
+          const listReq = new Request("https://example.com/mcp", {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer smoke-token",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          });
+          const listRes = await worker.fetch(listReq, env);
+          if (listRes.status !== 200) throw new Error(`tools/list failed: ${listRes.status}`);
+          const payload = await listRes.json();
+          const count = payload?.result?.tools?.length || 0;
+          if (count !== 11) throw new Error(`Expected 11 tools, got ${count}`);
+          console.log(`Smoke test passed: /health OK, tools/list returned ${count} tools.`);
+          NODE_EOF
+          fi
+
+      - name: Deploy Cloudflare Pages
+        shell: bash
+        working-directory: target-repo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ steps.cfg.outputs.project }}
+          DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'main' }}
+          PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
+        run: |
+          npx --yes wrangler pages deploy "$PAGES_DIR" --project-name="$PROJECT_NAME" --branch="$DEPLOY_BRANCH"
