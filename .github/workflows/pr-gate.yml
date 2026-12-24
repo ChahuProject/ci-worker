@@ -14,6 +14,11 @@ on:
     types: [pr-gate]
   workflow_dispatch:
     inputs:
+      target_repo:
+        description: "Optional single owner/repo override (defaults to TARGET_REPO + vars.TARGET_REPOS)"
+        required: false
+        type: string
+        default: ""
       pr_number:
         description: "Optional PR number to check (leave empty to scan all unchecked open PRs)"
         required: false
@@ -72,9 +77,11 @@ jobs:
         shell: bash
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPOS: ${{ vars.TARGET_REPOS }}
+          TARGET_REPO_OVERRIDE: ${{ inputs.target_repo || github.event.client_payload.target_repo || '' }}
         run: |
-          if [ -z "$TARGET_REPO" ]; then
-            echo "TARGET_REPO not configured; skipping CLI install."
+          if [ -z "$TARGET_REPO" ] && [ -z "$TARGET_REPOS" ] && [ -z "$TARGET_REPO_OVERRIDE" ]; then
+            echo "TARGET_REPO and TARGET_REPOS not configured; skipping CLI install."
             exit 0
           fi
           curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
@@ -84,6 +91,8 @@ jobs:
         shell: bash
         env:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPOS: ${{ vars.TARGET_REPOS }}
+          TARGET_REPO_OVERRIDE: ${{ inputs.target_repo || github.event.client_payload.target_repo || '' }}
           GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PR_NUMBER: ${{ inputs.pr_number || github.event.client_payload.pr_number || '' }}
           FORCE: ${{ inputs.force || github.event.client_payload.force || false }}

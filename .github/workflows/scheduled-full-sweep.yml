@@ -13,6 +13,11 @@ on:
     types: [full-sweep-check, main-pushed]
   workflow_dispatch:
     inputs:
+      target_repo:
+        description: "Optional single owner/repo override for multi-target sweep"
+        required: false
+        type: string
+        default: ""
       force:
         description: "Force full sweep even if default branch HEAD matches CI_FULL_GREEN_SHA"
         required: false
@@ -504,9 +509,185 @@ jobs:
           path: .ci-full-green-sha
           key: ci-full-green-${{ needs.check-watermark.outputs.head_sha }}
 
+  discover-extra-targets:
+    name: discover-extra-targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+      has_extra: ${{ steps.list.outputs.has_extra }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Resolve extra target repositories
+        id: list
+        shell: bash
+        env:
+          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPOS: ${{ vars.TARGET_REPOS }}
+          TARGET_REPO_OVERRIDE: ${{ inputs.target_repo || github.event.client_payload.target_repo || '' }}
+        run: |
+          set -euo pipefail
+          MATRIX="$(python3 worker/scripts/target_repos.py list --extra-only --format gha-matrix)"
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          COUNT="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1]).get("include",[])))' "$MATRIX")"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has_extra=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_extra=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  sweep-extra-targets:
+    name: sweep-${{ matrix.slug }}
+    needs: discover-extra-targets
+    if: needs.discover-extra-targets.outputs.has_extra == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover-extra-targets.outputs.matrix) }}
+    steps:
+      - name: Checkout worker scripts
+        uses: actions/checkout@v7
+        with:
+          path: worker
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Check GitHub App credentials
+        id: app_check
+        shell: bash
+        env:
+          APP_ID: ${{ secrets.TARGET_APP_ID }}
+          APP_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token
+        id: app_token
+        if: steps.app_check.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.TARGET_APP_ID }}
+          private-key: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Check per-repo green watermark
+        id: wm
+        shell: bash
+        env:
+          TARGET_REPO: ${{ matrix.repo }}
+          SLUG: ${{ matrix.slug }}
+          PROXY_REPO: ${{ github.repository }}
+          PROXY_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "No target token available; skipping ${TARGET_REPO}."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          DEFAULT_BRANCH="$(gh api "repos/${TARGET_REPO}" --jq '.default_branch')"
+          HEAD_SHA="$(gh api "repos/${TARGET_REPO}/commits/${DEFAULT_BRANCH}" --jq '.sha')"
+          CACHE_KEY="ci-full-green-${SLUG}-${HEAD_SHA}"
+          EXACT_CACHE_COUNT="$(GH_TOKEN="$PROXY_TOKEN" gh api "repos/${PROXY_REPO}/actions/caches?key=${CACHE_KEY}" --jq '.total_count // 0' 2>/dev/null || echo 0)"
+          echo "default_branch=${DEFAULT_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && [ "$EXACT_CACHE_COUNT" -gt 0 ]; then
+            echo "${TARGET_REPO}@${DEFAULT_BRANCH} (${HEAD_SHA}) matches green watermark; skipping."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commits on ${TARGET_REPO}@${DEFAULT_BRANCH} (${HEAD_SHA}); running manifest sweep."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout target repo
+        if: steps.wm.outputs.should_run == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          ref: ${{ steps.wm.outputs.head_sha }}
+          submodules: recursive
+          path: target
+
+      - name: Scrub git credentials from target checkout
+        if: steps.wm.outputs.should_run == 'true'
+        shell: bash
+        run: python3 -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
+
+      - name: Install pengj-templates-cli
+        if: steps.wm.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh
+          echo "${XDG_DATA_HOME:-$HOME/.local/share}/pengj-templates/bin" >> "$GITHUB_PATH"
+
+      - name: Run manifest sweep
+        id: run_sweep
+        if: steps.wm.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set +e
+          python3 worker/scripts/run_manifest_sweep.py --target-dir target
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "${{ steps.wm.outputs.head_sha }}" > .ci-full-green-sha-${{ matrix.slug }}
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sync regression issue on target repo
+        if: steps.wm.outputs.should_run == 'true'
+        shell: bash
+        env:
+          TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
+          TARGET_REPO: ${{ matrix.repo }}
+          HEAD_SHA: ${{ steps.wm.outputs.head_sha }}
+          SWEEP_OK: ${{ steps.run_sweep.outputs.ok }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          EXISTING="$(GH_TOKEN="$TARGET_TOKEN" gh issue list --repo "$TARGET_REPO" --label "ci:main-red" --state open --json number --jq '.[0].number // empty' || true)"
+          if [ "$SWEEP_OK" = "true" ]; then
+            if [ -n "$EXISTING" ]; then
+              GH_TOKEN="$TARGET_TOKEN" gh issue close "$EXISTING" --repo "$TARGET_REPO" --comment "Scheduled Sweep passed at \`${HEAD_SHA:0:12}\` (${RUN_URL})."
+            fi
+            exit 0
+          fi
+          GH_TOKEN="$TARGET_TOKEN" gh label create "ci:main-red" --repo "$TARGET_REPO" --color "D93F0B" --description "Default branch failed scheduled full sweep" 2>/dev/null || true
+          BODY="Scheduled Manifest Sweep failed on default branch at \`${HEAD_SHA:0:12}\`.\n\n- **Run URL**: ${RUN_URL}"
+          if [ -n "$EXISTING" ]; then
+            GH_TOKEN="$TARGET_TOKEN" gh issue edit "$EXISTING" --repo "$TARGET_REPO" --body "$BODY"
+          else
+            GH_TOKEN="$TARGET_TOKEN" gh issue create --repo "$TARGET_REPO" --title "ci(sweep): default branch scheduled sweep failed" --label "ci:main-red" --body "$BODY" || true
+          fi
+          exit 1
+
+      - name: Persist per-repo green watermark cache
+        if: steps.wm.outputs.should_run == 'true' && steps.run_sweep.outputs.ok == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ci-full-green-sha-${{ matrix.slug }}
+          key: ${{ steps.wm.outputs.cache_key }}
+
   schedule-next:
     name: cleanup-and-chain-next
-    needs: [check-watermark, sweep-linux, sweep-windows, finalize]
+    needs: [check-watermark, sweep-linux, sweep-windows, finalize, discover-extra-targets, sweep-extra-targets]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
