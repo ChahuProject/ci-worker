@@ -44,6 +44,8 @@ jobs:
       slug: ${{ steps.gate.outputs.slug }}
       toolchain: ${{ steps.meta.outputs.toolchain }}
       has_submodules: ${{ steps.meta.outputs.has_submodules }}
+      linux_apt_packages: ${{ steps.meta.outputs.linux_apt_packages }}
+      linux_cargo_args: ${{ steps.meta.outputs.linux_cargo_args }}
     steps:
       - name: Check GitHub App credentials
         id: app_check
@@ -125,6 +127,29 @@ jobs:
           HAS_SUB="$(gh api "repos/${TARGET_REPO}/contents/.gitmodules?ref=${HEAD_SHA}" --jq '.sha' 2>/dev/null || true)"
           echo "toolchain=${TOOLCHAIN:-stable}" >> "$GITHUB_OUTPUT"
           echo "has_submodules=$([ -n "$HAS_SUB" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          TP_RAW="$(gh api "repos/${TARGET_REPO}/contents/.pengj-templates/test-partitions.toml?ref=${HEAD_SHA}" --jq '.content' 2>/dev/null | base64 -d || true)"
+          python3 - << 'PY' <<< "$TP_RAW" >> "$GITHUB_OUTPUT"
+import sys, tomllib
+raw = sys.stdin.read()
+apt_pkgs, part_pkgs = [], []
+has_excludes = False
+if raw.strip():
+    try:
+        doc = tomllib.loads(raw)
+        has_excludes = bool(doc.get("exclude_from_tests"))
+        for part in doc.get("partition", []):
+            for p in part.get("apt_packages", []):
+                if p not in apt_pkgs:
+                    apt_pkgs.append(p)
+            for pkg in part.get("packages", []):
+                if pkg not in part_pkgs:
+                    part_pkgs.append(pkg)
+    except Exception:
+        pass
+cargo_args = " ".join(f"-p {p}" for p in part_pkgs) if (has_excludes and part_pkgs) else "--workspace"
+print(f"linux_apt_packages={' '.join(apt_pkgs)}")
+print(f"linux_cargo_args={cargo_args}")
+PY
 
   warm:
     name: warm-${{ matrix.os }}
@@ -183,6 +208,13 @@ jobs:
         shell: bash
         run: python3 -c "import sys; sys.path.insert(0, 'worker/scripts'); import run_adhoc; run_adhoc.sanitize_git_config('target/.git/config')"
 
+      - name: Install Linux system dependencies from test-partitions.toml
+        if: matrix.os == 'linux' && needs.check-lock.outputs.linux_apt_packages != ''
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ${{ needs.check-lock.outputs.linux_apt_packages }}
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -203,7 +235,14 @@ jobs:
         shell: bash
         env:
           RUSTC_WRAPPER: sccache
-        run: cargo check --workspace --all-targets
+          LINUX_CARGO_ARGS: ${{ needs.check-lock.outputs.linux_cargo_args }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          if [ "$MATRIX_OS" = "linux" ] && [ -n "$LINUX_CARGO_ARGS" ]; then
+            cargo check $LINUX_CARGO_ARGS --all-targets
+          else
+            cargo check --workspace --all-targets
+          fi
 
   record-hash:
     name: record-lock-hash
