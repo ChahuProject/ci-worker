@@ -1,18 +1,18 @@
 name: 定时自动发版（私有仓代理）
 
-# Private-repo fixed-cadence auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork).
+# Private-repo stateless auto-release sentinel (runs on each org's zero-diff public `<org>/ci-worker` fork).
 # Thin wrapper delegating implementation to:
 #   pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main
 #
-# - Keeps schedule ("*/30 * * * *"), repository_dispatch ([auto-release-check, main-pushed]),
-#   and workflow_dispatch (force, dry_run, delay_seconds, chain) triggers.
+# - Uses native `on.schedule` ("*/30 * * * *"), explicit `repository_dispatch` ([auto-release-check]),
+#   and manual `workflow_dispatch` (force, dry_run) triggers with zero runner sleep or self-chaining.
 # - Emergency kill switch: set proxy repo variable `AUTO_RELEASE_PAUSED=true`.
 
 on:
   schedule:
     - cron: "*/30 * * * *"
   repository_dispatch:
-    types: [auto-release-check, main-pushed]
+    types: [auto-release-check]
   workflow_dispatch:
     inputs:
       force:
@@ -25,16 +25,6 @@ on:
         required: false
         type: boolean
         default: false
-      delay_seconds:
-        description: "Fixed-cadence wait before checking (seconds; used by self-chain, 0 = immediate)"
-        required: false
-        type: string
-        default: "0"
-      chain:
-        description: "Chain the next fixed-cadence check after this run completes"
-        required: false
-        type: boolean
-        default: true
 
 concurrency:
   group: scheduled-auto-release-${{ github.repository }}
@@ -54,9 +44,6 @@ jobs:
       workflow_file: "scheduled-auto-release.yml"
       force: ${{ inputs.force || false }}
       dry_run: ${{ inputs.dry_run || false }}
-      delay_seconds: ${{ inputs.delay_seconds || '0' }}
-      chain: ${{ inputs.chain == true || github.event_name != 'workflow_dispatch' }}
-      interval_seconds: ${{ vars.AUTO_RELEASE_INTERVAL_SECONDS || '1800' }}
       paused: ${{ vars.AUTO_RELEASE_PAUSED == 'true' }}
       ci_full_green_sha: ${{ vars.CI_FULL_GREEN_SHA || '' }}
       failed_sha: ${{ vars.AUTO_RELEASE_FAILED_SHA || '' }}
