@@ -129,27 +129,27 @@ jobs:
           echo "has_submodules=$([ -n "$HAS_SUB" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           TP_RAW="$(gh api "repos/${TARGET_REPO}/contents/.pengj-templates/test-partitions.toml?ref=${HEAD_SHA}" --jq '.content' 2>/dev/null | base64 -d || true)"
           python3 - << 'PY' <<< "$TP_RAW" >> "$GITHUB_OUTPUT"
-import sys, tomllib
-raw = sys.stdin.read()
-apt_pkgs, part_pkgs = [], []
-has_excludes = False
-if raw.strip():
-    try:
-        doc = tomllib.loads(raw)
-        has_excludes = bool(doc.get("exclude_from_tests"))
-        for part in doc.get("partition", []):
+          import sys, tomllib
+          raw = sys.stdin.read()
+          apt_pkgs, part_pkgs = [], []
+          has_excludes = False
+          if raw.strip():
+              try:
+                  doc = tomllib.loads(raw)
+                  has_excludes = bool(doc.get("exclude_from_tests"))
+                  for part in doc.get("partition", []):
             for p in part.get("apt_packages", []):
                 if p not in apt_pkgs:
                     apt_pkgs.append(p)
             for pkg in part.get("packages", []):
                 if pkg not in part_pkgs:
                     part_pkgs.append(pkg)
-    except Exception:
-        pass
-cargo_args = " ".join(f"-p {p}" for p in part_pkgs) if (has_excludes and part_pkgs) else "--workspace"
-print(f"linux_apt_packages={' '.join(apt_pkgs)}")
-print(f"linux_cargo_args={cargo_args}")
-PY
+              except Exception:
+                  pass
+          cargo_args = " ".join(f"-p {p}" for p in part_pkgs) if (has_excludes and part_pkgs) else "--workspace"
+          print(f"linux_apt_packages={' '.join(apt_pkgs)}")
+          print(f"linux_cargo_args={cargo_args}")
+          PY
 
   warm:
     name: warm-${{ matrix.os }}
