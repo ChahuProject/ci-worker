@@ -138,12 +138,12 @@ jobs:
                   doc = tomllib.loads(raw)
                   has_excludes = bool(doc.get("exclude_from_tests"))
                   for part in doc.get("partition", []):
-            for p in part.get("apt_packages", []):
-                if p not in apt_pkgs:
-                    apt_pkgs.append(p)
-            for pkg in part.get("packages", []):
-                if pkg not in part_pkgs:
-                    part_pkgs.append(pkg)
+                      for p in part.get("apt_packages", []):
+                          if p not in apt_pkgs:
+                              apt_pkgs.append(p)
+                      for pkg in part.get("packages", []):
+                          if pkg not in part_pkgs:
+                              part_pkgs.append(pkg)
               except Exception:
                   pass
           cargo_args = " ".join(f"-p {p}" for p in part_pkgs) if (has_excludes and part_pkgs) else "--workspace"
