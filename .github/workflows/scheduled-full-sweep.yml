@@ -74,6 +74,7 @@ jobs:
       has_submodules: ${{ steps.meta.outputs.has_submodules }}
       matrix: ${{ steps.plan.outputs.matrix }}
       has_matrix: ${{ steps.plan.outputs.has_matrix }}
+      has_rust_sweep: ${{ steps.plan.outputs.has_rust_sweep }}
     steps:
       - name: Checkout worker scripts
         uses: actions/checkout@v7
@@ -188,10 +189,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ ! -f target/Cargo.toml ] || [ ! -f target/.pengj-templates/test-partitions.toml ]; then
+            echo "Target repo lacks Cargo.toml or .pengj-templates/test-partitions.toml; skipping Rust partition sweep."
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            echo "has_matrix=false" >> "$GITHUB_OUTPUT"
+            echo "has_rust_sweep=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           curl -fsSL https://raw.githubusercontent.com/pengjiaxusz/pengj-templates/main/tools/install.sh | bash
           export PATH="$HOME/.local/bin:$PATH"
           MATRIX="$(pengj-templates-cli test-part plan --dir target --force-all --format gha-matrix)"
           echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+          echo "has_rust_sweep=true" >> "$GITHUB_OUTPUT"
           COUNT="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1]).get("include",[])))' "$MATRIX")"
           if [ "$COUNT" -gt 0 ]; then
             echo "has_matrix=true" >> "$GITHUB_OUTPUT"
@@ -307,7 +316,7 @@ jobs:
   sweep-windows:
     name: sweep-windows-full
     needs: check-watermark
-    if: needs.check-watermark.outputs.should_run == 'true' && inputs.run_windows != false
+    if: needs.check-watermark.outputs.should_run == 'true' && needs.check-watermark.outputs.has_rust_sweep == 'true' && inputs.run_windows != false
     runs-on: windows-2025
     timeout-minutes: 35
     steps:
@@ -406,7 +415,7 @@ jobs:
   finalize:
     name: finalize-watermark-and-issue
     needs: [check-watermark, sweep-linux, sweep-windows]
-    if: always() && needs.check-watermark.outputs.should_run == 'true'
+    if: always() && needs.check-watermark.outputs.should_run == 'true' && needs.check-watermark.outputs.has_rust_sweep == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
