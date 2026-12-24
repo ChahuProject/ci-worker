@@ -128,9 +128,9 @@ jobs:
           echo "toolchain=${TOOLCHAIN:-stable}" >> "$GITHUB_OUTPUT"
           echo "has_submodules=$([ -n "$HAS_SUB" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           TP_RAW="$(gh api "repos/${TARGET_REPO}/contents/.pengj-templates/test-partitions.toml?ref=${HEAD_SHA}" --jq '.content' 2>/dev/null | base64 -d || true)"
-          python3 - << 'PY' <<< "$TP_RAW" >> "$GITHUB_OUTPUT"
-          import sys, tomllib
-          raw = sys.stdin.read()
+          TP_RAW="$TP_RAW" python3 - << 'PY' >> "$GITHUB_OUTPUT"
+          import os, tomllib
+          raw = os.environ.get("TP_RAW", "")
           apt_pkgs, part_pkgs = [], []
           has_excludes = False
           if raw.strip():
