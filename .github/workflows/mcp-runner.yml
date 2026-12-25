@@ -16,6 +16,11 @@ on:
         required: false
         default: ""
         type: string
+      gateway_url:
+        description: "Optional Cloudflare Pages gateway base URL (https://*.pages.dev, falls back to secrets.MCP_GATEWAY_URL)"
+        required: false
+        default: ""
+        type: string
       snapshot_repo:
         description: "Private owner/repo for handoff-cache snapshots (defaults to gateway_repo)"
         required: false
@@ -63,28 +68,36 @@ jobs:
         env:
           INPUT_GATEWAY_REPO: ${{ inputs.gateway_repo }}
           FALLBACK_GATEWAY_REPO: ${{ secrets.MCP_GATEWAY_REPO }}
+          INPUT_GATEWAY_URL: ${{ inputs.gateway_url }}
+          FALLBACK_GATEWAY_URL: ${{ secrets.MCP_GATEWAY_URL }}
           INPUT_SNAPSHOT_REPO: ${{ inputs.snapshot_repo }}
           INPUT_PRELOAD_REPO: ${{ inputs.preload_repo }}
-          GATEWAY_URL: ${{ secrets.MCP_GATEWAY_URL }}
           WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
         run: |
           GW_REPO="${INPUT_GATEWAY_REPO:-$FALLBACK_GATEWAY_REPO}"
+          GW_URL="${INPUT_GATEWAY_URL:-$FALLBACK_GATEWAY_URL}"
           SNAP_REPO="${INPUT_SNAPSHOT_REPO:-$GW_REPO}"
           if [ -z "$GW_REPO" ]; then
             echo "::error::Missing gateway_repo input (and secrets.MCP_GATEWAY_REPO is not set)."
             exit 1
           fi
-          if [ -z "$GATEWAY_URL" ] || [ -z "$WORKER_SECRET" ] || [ -z "$TARGET_TOKEN" ]; then
+          if [ -z "$GW_URL" ] || [ -z "$WORKER_SECRET" ] || [ -z "$TARGET_TOKEN" ]; then
             echo "::error::Missing required secrets (MCP_GATEWAY_URL, MCP_WORKER_SECRET, or TARGET_TOKEN)."
             exit 1
           fi
+          if ! [[ "$GW_URL" =~ ^https://[a-zA-Z0-9.-]+\.pages\.dev$ ]]; then
+            echo "::error::Invalid gateway_url (must match https://<subdomain>.pages.dev)."
+            exit 1
+          fi
           echo "::add-mask::$GW_REPO"
+          echo "::add-mask::$GW_URL"
           echo "::add-mask::$SNAP_REPO"
           if [ -n "$INPUT_PRELOAD_REPO" ]; then
             echo "::add-mask::$INPUT_PRELOAD_REPO"
           fi
           echo "gateway_repo=$GW_REPO" >> "$GITHUB_OUTPUT"
+          echo "gateway_url=$GW_URL" >> "$GITHUB_OUTPUT"
           echo "snapshot_repo=$SNAP_REPO" >> "$GITHUB_OUTPUT"
 
       - name: Checkout gateway runner script
@@ -134,7 +147,7 @@ jobs:
       - name: Start MCP Warm Runner Agent
         shell: bash
         env:
-          GATEWAY_URL: ${{ secrets.MCP_GATEWAY_URL }}
+          GATEWAY_URL: ${{ steps.cfg.outputs.gateway_url }}
           WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
           GH_TOKEN: ${{ secrets.TARGET_TOKEN }}
           GATEWAY_REPO: ${{ steps.cfg.outputs.gateway_repo }}

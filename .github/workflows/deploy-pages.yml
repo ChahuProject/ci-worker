@@ -117,7 +117,7 @@ jobs:
           NODE_EOF
           fi
 
-      - name: Deploy Cloudflare Pages
+      - name: Deploy Cloudflare Pages (Node 1)
         shell: bash
         working-directory: target-repo
         env:
@@ -128,3 +128,19 @@ jobs:
           PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
         run: |
           npx --yes wrangler pages deploy "$PAGES_DIR" --project-name="$PROJECT_NAME" --branch="$DEPLOY_BRANCH"
+
+      - name: Deploy Cloudflare Pages (Node 2 mirror, if configured)
+        shell: bash
+        working-directory: target-repo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
+          PROJECT_NAME: ${{ steps.cfg.outputs.project }}
+          DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'main' }}
+          PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
+        run: |
+          if [ "$PROJECT_NAME" = "pengj-mcp-gateway" ] && [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            npx --yes wrangler pages deploy "$PAGES_DIR" --project-name="pengj-mcp-gateway-2" --branch="$DEPLOY_BRANCH"
+          else
+            echo "Skipping Node 2 deploy (not pengj-mcp-gateway or Node 2 secrets not set)."
+          fi
