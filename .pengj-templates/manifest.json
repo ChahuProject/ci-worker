@@ -1,6 +1,6 @@
 {
   "tool": "pengj-templates",
-  "version": "0.99.2",
+  "version": "0.1.0",
   "project_name": "ci-worker",
   "layers": [
     "common",
@@ -24,8 +24,9 @@
     ".githooks/pre-push": "aaea4f71f7d57dcb88163b605f81ea0310a97184bb3d445d2ffc3f20c0cccf9f",
     ".github/pull_request_template.md": "4ec5f0128547053746e63cad29a2d8cfe92c73f96a851d01989457c4f16270cf",
     ".github/rulesets/gate.json": "2bb6ffbe9d29e527986b86ec139f8ed6138711b594a43240e4e1954a450d67e8",
-    ".github/workflows/gate.yml": "fc131f04c840cb3d675e607fd7b5876276e63d783002f1199b28d46125fbfc3a",
+    ".github/workflows/gate.yml": "d3fb8e06e76a8e7fcf873c9acd8aaab93303ef31061add47f4788bb2245b3e60",
     ".gitignore": "8f2010f9411512d8934c66ae355da0d08c6d50a060fb2679fb34d90d402b1e3e",
+    ".pengj-templates/gate.toml": "9199fbecc7bef78b01df5945306cd7b37aa6e6fd9edb22069714db94a4210312",
     ".pengj-templates/just/gate.just": "2a4e876e0c38c2b9624c351f3d5dd126d0e91e3941270af68f990c41d19f8c50",
     ".pengj-templates/scripts/doctor.cmd": "3498d22336badc2843d5b57792d58c18771d805e9fc081e20108fae53b04ee00",
     ".pengj-templates/scripts/doctor.d/README.md": "fb7a29477e7f6216cf076a4344e6f97cda4b7aa48efc1f0e00209339acceb64f",

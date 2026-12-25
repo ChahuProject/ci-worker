@@ -236,6 +236,9 @@ jobs:
       - name: 校验视觉清单防漏门禁
         env:
           GATE_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           if ! pengj-templates-cli gate --help 2>/dev/null | grep -q 'check-visual'; then
@@ -257,7 +260,45 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" != "true" ] && [ -n "$base" ]; then
             args+=(--base "$base")
             pr_body_file="$(mktemp)"
-            printf '%s' "${PENGJ_GATE_PR_BODY:-}" > "$pr_body_file"
+            python3 - "$pr_body_file" << 'PY'
+          import json, os, sys, urllib.request
+          out_path = sys.argv[1]
+          pr_body = os.environ.get("PENGJ_GATE_PR_BODY") or ""
+          texts = [pr_body]
+          repo = os.environ.get("GITHUB_REPO", "")
+          pr_num = os.environ.get("PR_NUMBER", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if repo and pr_num and token:
+              headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+              try:
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/issues/{pr_num}", headers=headers)
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      live = json.loads(resp.read().decode("utf-8")).get("body")
+                      if isinstance(live, str):
+                          texts[0] = live
+              except Exception:
+                  pass
+              try:
+                  page = 1
+                  while page <= 10:
+                      req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}",
+                          headers=headers,
+                      )
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          items = json.loads(resp.read().decode("utf-8"))
+                      if not items:
+                          break
+                      for item in items:
+                          texts.append(item.get("body") or "")
+                      if len(items) < 100:
+                          break
+                      page += 1
+              except Exception:
+                  pass
+          with open(out_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(texts))
+          PY
             args+=(--pr-body-file "$pr_body_file")
           fi
           set +e
