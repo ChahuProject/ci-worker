@@ -4,7 +4,7 @@
 ## 1. 克隆仓库
 
 ```sh
-git clone https://github.com/pengjiaxusz/ci-worker.git
+git clone https://github.com/ChahuProject/ci-worker.git
 ```
 
 ## 2. 环境准备与自检
