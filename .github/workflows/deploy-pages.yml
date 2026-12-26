@@ -28,6 +28,11 @@ on:
         required: false
         default: "pages"
         type: string
+      require_cron_worker:
+        description: "Fail deployment if Node 1 cron-worker cannot be deployed due to missing Workers Scripts: Edit permission"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   verify-and-deploy:
@@ -77,7 +82,7 @@ jobs:
         working-directory: target-repo
         run: |
           if [ -f "pages/_worker.js" ]; then
-            node --check pages/_worker.js
+            node --input-type=module --check < pages/_worker.js
           fi
           if [ -f "runner/mcp_worker_agent.mjs" ]; then
             node --check runner/mcp_worker_agent.mjs
@@ -187,4 +192,85 @@ jobs:
             npx --yes wrangler pages deploy "$PAGES_DIR" --project-name="pengj-mcp-gateway-2" --branch="$DEPLOY_BRANCH"
           else
             echo "Skipping Node 2 deploy (not pengj-mcp-gateway or Node 2 secrets not set)."
+          fi
+
+      - name: Sync GITHUB_WEBHOOK_SECRET to Pages (Node 1 only, optional)
+        shell: bash
+        working-directory: target-repo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ steps.cfg.outputs.project }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+        run: |
+          if [ "$PROJECT_NAME" != "pengj-mcp-gateway" ]; then
+            echo "Skipping GITHUB_WEBHOOK_SECRET sync (not pengj-mcp-gateway Node 1)."
+            exit 0
+          fi
+          if [ -z "${GITHUB_WEBHOOK_SECRET:-}" ]; then
+            echo "::warning::secrets.GITHUB_WEBHOOK_SECRET is not set; skipping Pages Node 1 webhook secret sync (Pages deploy remains green)."
+            exit 0
+          fi
+          printf '%s' "$GITHUB_WEBHOOK_SECRET" | npx --yes wrangler pages secret put GITHUB_WEBHOOK_SECRET --project-name="$PROJECT_NAME"
+          echo "Synced GITHUB_WEBHOOK_SECRET to Pages project ${PROJECT_NAME} (Node 1)."
+
+      - name: Deploy Thin Clock Worker pengj-ci-cron (Node 1 only)
+        shell: bash
+        working-directory: target-repo
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ steps.cfg.outputs.project }}
+          MCP_WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
+          REQUIRE_CRON_WORKER: ${{ inputs.require_cron_worker }}
+        run: |
+          set -euo pipefail
+          if [ "$PROJECT_NAME" != "pengj-mcp-gateway" ]; then
+            echo "Skipping cron-worker deploy (not pengj-mcp-gateway Node 1)."
+            exit 0
+          fi
+          if [ ! -f "cron-worker/wrangler.toml" ]; then
+            echo "No cron-worker/wrangler.toml found in target-repo; skipping Thin Clock Worker deploy."
+            exit 0
+          fi
+
+          if [ -f "cron-worker/src/index.js" ]; then
+            node --check cron-worker/src/index.js
+          fi
+          if compgen -G "cron-worker/tests/*.test.mjs" > /dev/null; then
+            node --test cron-worker/tests/*.test.mjs
+          fi
+
+          HTTP_CODE="$(curl -sS -o /tmp/cf-workers-check.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts")"
+          if [ "$HTTP_CODE" != "200" ]; then
+            ERR_MSG="Cloudflare API token check GET /accounts/.../workers/scripts returned HTTP ${HTTP_CODE}. Missing required permission: Account > Workers Scripts > Edit."
+            if [ "${REQUIRE_CRON_WORKER:-false}" = "true" ]; then
+              echo "::error::${ERR_MSG}"
+              cat /tmp/cf-workers-check.json || true
+              exit 1
+            fi
+            echo "::warning::${ERR_MSG} Skipping cron-worker deploy without failing Pages deployment (set require_cron_worker=true to enforce)."
+            exit 0
+          fi
+
+          DEPLOY_LOG="/tmp/cf-wrangler-deploy.log"
+          if ! npx --yes wrangler deploy --config cron-worker/wrangler.toml 2>&1 | tee "$DEPLOY_LOG"; then
+            if [ "${REQUIRE_CRON_WORKER:-false}" = "true" ]; then
+              echo "::error::Failed to deploy pengj-ci-cron while require_cron_worker=true."
+              exit 1
+            fi
+            if grep -Eqi "Workers Scripts|Authentication error|code: 10000|403|Forbidden|permission|not authorized" "$DEPLOY_LOG"; then
+              echo "::warning::wrangler deploy for pengj-ci-cron failed due to insufficient Cloudflare API token permission (required: Account > Workers Scripts > Edit). Node 1/2 Pages deployments remain green. Grant 'Workers Scripts: Edit' to CLOUDFLARE_API_TOKEN and re-run (or set require_cron_worker=true to enforce)."
+              exit 0
+            fi
+            echo "::error::wrangler deploy for pengj-ci-cron failed for a non-permission reason."
+            exit 1
+          fi
+          if [ -n "${MCP_WORKER_SECRET:-}" ]; then
+            printf '%s' "$MCP_WORKER_SECRET" | npx --yes wrangler secret put WORKER_SECRET --config cron-worker/wrangler.toml
+            echo "Deployed pengj-ci-cron and synced WORKER_SECRET on Node 1."
+          else
+            echo "::warning::secrets.MCP_WORKER_SECRET is not set; pengj-ci-cron deployed without updating WORKER_SECRET."
           fi
