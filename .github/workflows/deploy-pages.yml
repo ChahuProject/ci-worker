@@ -261,7 +261,7 @@ jobs:
               echo "::error::Failed to deploy pengj-ci-cron while require_cron_worker=true."
               exit 1
             fi
-            if grep -Eqi "Workers Scripts|Authentication error|code: 10000|403|Forbidden|permission|not authorized" "$DEPLOY_LOG"; then
+            if grep -Eqi "Workers Scripts|Authentication error|code: 10000|403|Forbidden|permission|not authorized|No access to the specified resource" "$DEPLOY_LOG"; then
               echo "::warning::wrangler deploy for pengj-ci-cron failed due to insufficient Cloudflare API token permission (required: Account > Workers Scripts > Edit). Node 1/2 Pages deployments remain green. Grant 'Workers Scripts: Edit' to CLOUDFLARE_API_TOKEN and re-run (or set require_cron_worker=true to enforce)."
               exit 0
             fi
