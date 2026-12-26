@@ -310,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "chain":
-        chain_raw = os.environ.get("CHAIN_ENABLED", "true").strip().lower()
+        chain_raw = os.environ.get("CHAIN_ENABLED", "false").strip().lower()
         paused_raw = os.environ.get("PAUSED", "false").strip().lower()
         dispatch_next_run(
             proxy_repo=args.proxy_repo.strip(),
@@ -320,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             interval_seconds=args.interval_seconds,
             ref=args.ref.strip() or "main",
             paused=paused_raw == "true",
-            chain_enabled=chain_raw not in ("false", "0", "no"),
+            chain_enabled=chain_raw in ("true", "1", "yes"),
         )
         return 0
 

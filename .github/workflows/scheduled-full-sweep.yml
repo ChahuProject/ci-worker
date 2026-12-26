@@ -37,7 +37,7 @@ on:
         description: "Chain the next fixed-cadence check after this run completes"
         required: false
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: scheduled-full-sweep-${{ github.repository }}
@@ -742,7 +742,7 @@ jobs:
             --keep-failures 3
 
       - name: Chain next fixed-cadence check
-        if: always() && github.event_name != 'repository_dispatch' && (github.event_name != 'workflow_dispatch' || inputs.chain != false)
+        if: always() && github.event_name != 'repository_dispatch' && inputs.chain == true
         shell: bash
         env:
           PROXY_REPO: ${{ github.repository }}
@@ -750,7 +750,7 @@ jobs:
           TARGET_REPO: ${{ secrets.TARGET_REPO }}
           DEFAULT_REF: ${{ github.event.repository.default_branch || 'main' }}
           PAUSED: ${{ vars.FULL_SWEEP_PAUSED || 'false' }}
-          CHAIN_ENABLED: ${{ inputs.chain || 'true' }}
+          CHAIN_ENABLED: ${{ inputs.chain == true && 'true' || 'false' }}
           INTERVAL_SECONDS: ${{ vars.FULL_SWEEP_INTERVAL_SECONDS || '1800' }}
         run: |
           python3 scripts/scheduled_cadence.py chain \

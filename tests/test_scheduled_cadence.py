@@ -206,5 +206,50 @@ class ScheduledCadenceTests(unittest.TestCase):
         self.assertTrue(any("ignoring stale queued run" in line for line in logs))
 
 
+    def test_main_chain_defaults_false_and_accepts_explicit_true(self) -> None:
+        import os
+        from unittest import mock
+
+        captured: list[dict] = []
+
+        def fake_dispatch(**kwargs):
+            captured.append(kwargs)
+            return False
+
+        for env in (
+            {"PROXY_REPO": "org/ci-worker", "PROXY_TOKEN": "tok", "TARGET_REPO": "org/app"},
+            {
+                "PROXY_REPO": "org/ci-worker",
+                "PROXY_TOKEN": "tok",
+                "TARGET_REPO": "org/app",
+                "CHAIN_ENABLED": "false",
+            },
+        ):
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(sc, "dispatch_next_run", side_effect=fake_dispatch),
+            ):
+                rc = sc.main(["chain", "--workflow", "scheduled-auto-release.yml"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(captured[-1]["chain_enabled"])
+            self.assertFalse(captured[-1]["paused"])
+
+        for val in ("true", "1", "yes"):
+            env_true = {
+                "PROXY_REPO": "org/ci-worker",
+                "PROXY_TOKEN": "tok",
+                "TARGET_REPO": "org/app",
+                "CHAIN_ENABLED": val,
+            }
+            with (
+                mock.patch.dict(os.environ, env_true, clear=True),
+                mock.patch.object(sc, "dispatch_next_run", side_effect=fake_dispatch),
+            ):
+                rc = sc.main(["chain", "--workflow", "scheduled-auto-release.yml"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(captured[-1]["chain_enabled"])
+            self.assertFalse(captured[-1]["paused"])
+
+
 if __name__ == "__main__":
     unittest.main()
