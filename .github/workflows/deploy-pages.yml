@@ -220,6 +220,8 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_GLOBAL_KEY: ${{ secrets.CLOUDFLARE_GLOBAL_KEY }}
+          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
           CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
           CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
           PROJECT_NAME: ${{ steps.cfg.outputs.project }}
@@ -305,9 +307,9 @@ jobs:
               ]
               return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
-          def cf_request(method, url, token, body=None, content_type="application/json", secrets=()):
+          def cf_request(method, url, auth_headers, body=None, content_type="application/json", secrets=()):
               headers = {
-                  "Authorization": f"Bearer {token}",
+                  **auth_headers,
                   "User-Agent": "pengj-ci-cron-deploy/1.0",
               }
               if content_type:
@@ -325,15 +327,15 @@ jobs:
               summary, parsed = sanitize_cf_response(raw, secrets)
               return status, summary, parsed
 
-          def deploy_to_node(label, account_id, token):
-              secrets = [token, WORKER_SECRET]
-              print(f"=== Attempting REST API deploy of {SCRIPT_NAME} to {label} ===")
+          def deploy_to_node(label, account_id, auth_headers, auth_mode, extra_secrets=()):
+              secrets = [WORKER_SECRET, *extra_secrets, *auth_headers.values()]
+              print(f"=== Attempting REST API deploy of {SCRIPT_NAME} to {label} (auth={auth_mode}) ===")
 
               # Optional quick check (diagnostic only)
               chk_status, chk_summary, _ = cf_request(
                   "GET",
                   f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts",
-                  token,
+                  auth_headers,
                   content_type=None,
                   secrets=secrets,
               )
@@ -358,7 +360,7 @@ jobs:
               put_status, put_summary, put_json = cf_request(
                   "PUT",
                   f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts/{SCRIPT_NAME}",
-                  token,
+                  auth_headers,
                   body=mp_body,
                   content_type=mp_ct,
                   secrets=secrets,
@@ -372,7 +374,7 @@ jobs:
               sched_status, sched_summary, sched_json = cf_request(
                   "PUT",
                   f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts/{SCRIPT_NAME}/schedules",
-                  token,
+                  auth_headers,
                   body=sched_body,
                   content_type="application/json",
                   secrets=secrets,
@@ -386,7 +388,7 @@ jobs:
               sub_status, sub_summary, _ = cf_request(
                   "POST",
                   f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts/{SCRIPT_NAME}/subdomain",
-                  token,
+                  auth_headers,
                   body=sub_body,
                   content_type="application/json",
                   secrets=secrets,
@@ -400,10 +402,26 @@ jobs:
 
           node1_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
           node1_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+          node1_global_key = os.environ.get("CLOUDFLARE_GLOBAL_KEY", "").strip()
+          node1_email = os.environ.get("CLOUDFLARE_EMAIL", "").strip()
           node2_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
           node2_token = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
 
-          ok, err = deploy_to_node("Node 1", node1_id, node1_token)
+          if node1_global_key and node1_email:
+              node1_auth = {
+                  "X-Auth-Email": node1_email,
+                  "X-Auth-Key": node1_global_key,
+              }
+              node1_auth_mode = "global_key"
+              node1_extra_secrets = (node1_token, node1_global_key, node1_email)
+          else:
+              node1_auth = {
+                  "Authorization": f"Bearer {node1_token}",
+              }
+              node1_auth_mode = "api_token"
+              node1_extra_secrets = (node1_token,)
+
+          ok, err = deploy_to_node("Node 1", node1_id, node1_auth, node1_auth_mode, node1_extra_secrets)
           if ok:
               print("Node 1 succeeded; skipping Node 2 strictly to prevent double cron triggers.")
               sys.exit(0)
@@ -411,7 +429,7 @@ jobs:
           print(f"::warning::Node 1 REST API deploy failed: {err}")
           if node2_id and node2_token:
               print("Node 2 credentials detected; falling back to single-node deploy on Node 2...")
-              ok2, err2 = deploy_to_node("Node 2", node2_id, node2_token)
+              ok2, err2 = deploy_to_node("Node 2", node2_id, {"Authorization": f"Bearer {node2_token}"}, "api_token", (node2_token,))
               if ok2:
                   sys.exit(0)
               final_err = f"Node 1 failed ({err}); Node 2 fallback also failed ({err2})"
