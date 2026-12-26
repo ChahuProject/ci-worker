@@ -201,14 +201,14 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PROJECT_NAME: ${{ steps.cfg.outputs.project }}
-          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
         run: |
           if [ "$PROJECT_NAME" != "pengj-mcp-gateway" ]; then
             echo "Skipping GITHUB_WEBHOOK_SECRET sync (not pengj-mcp-gateway Node 1)."
             exit 0
           fi
           if [ -z "${GITHUB_WEBHOOK_SECRET:-}" ]; then
-            echo "::warning::secrets.GITHUB_WEBHOOK_SECRET is not set; skipping Pages Node 1 webhook secret sync (Pages deploy remains green)."
+            echo "::warning::secrets.GH_WEBHOOK_SECRET is not set; skipping Pages Node 1 webhook secret sync (Pages deploy remains green)."
             exit 0
           fi
           printf '%s' "$GITHUB_WEBHOOK_SECRET" | npx --yes wrangler pages secret put GITHUB_WEBHOOK_SECRET --project-name="$PROJECT_NAME"
