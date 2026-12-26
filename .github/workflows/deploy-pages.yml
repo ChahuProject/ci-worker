@@ -98,7 +98,16 @@ jobs:
             DB: { prepare() { return mockStmt; } },
           };
           const healthRes = await worker.fetch(new Request("https://example.com/health"), env);
-          if (healthRes.status !== 200) throw new Error(`health failed: ${healthRes.status}`);
+          const healthJson = await healthRes.json();
+          const healthOk = healthRes.status === 200 && healthJson?.ok === true;
+          const healthDegradedOk =
+            healthRes.status === 503 &&
+            healthJson?.d1_degraded === true &&
+            typeof healthJson?.version === "string" &&
+            typeof healthJson?.code === "string";
+          if (!healthOk && !healthDegradedOk) {
+            throw new Error(`health failed: status=${healthRes.status} body=${JSON.stringify(healthJson)}`);
+          }
 
           const listReq = new Request("https://example.com/mcp", {
             method: "POST",
@@ -113,7 +122,42 @@ jobs:
           const payload = await listRes.json();
           const count = payload?.result?.tools?.length || 0;
           if (count !== 11) throw new Error(`Expected 11 tools, got ${count}`);
-          console.log(`Smoke test passed: /health OK, tools/list returned ${count} tools.`);
+
+          // Also verify D1 quota degradation contract
+          const quotaErr = new Error("D1_ERROR: daily read quota exceeded");
+          const degradedEnv = {
+            ...env,
+            DB: {
+              prepare() {
+                return {
+                  bind() { return this; },
+                  async all() { throw quotaErr; },
+                  async first() { throw quotaErr; },
+                  async run() { throw quotaErr; },
+                };
+              },
+            },
+          };
+          const degHealth = await worker.fetch(new Request("https://example.com/health"), degradedEnv);
+          const degHealthJson = await degHealth.json();
+          if (degHealth.status !== 503 || degHealthJson?.d1_degraded !== true || degHealthJson?.code !== "GATEWAY_D1_QUOTA_EXCEEDED") {
+            throw new Error(`degraded /health mismatch: status=${degHealth.status} body=${JSON.stringify(degHealthJson)}`);
+          }
+          const degListRes = await worker.fetch(
+            new Request("https://example.com/mcp", {
+              method: "POST",
+              headers: { Authorization: "Bearer smoke-token", "Content-Type": "application/json" },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "worker_list", arguments: {} } }),
+            }),
+            degradedEnv
+          );
+          if (degListRes.status !== 200) throw new Error(`degraded worker_list HTTP status=${degListRes.status}`);
+          const degListJson = await degListRes.json();
+          const degErrBody = JSON.parse(degListJson?.result?.content?.[0]?.text || "{}");
+          if (degListJson?.result?.isError !== true || degErrBody.code !== "GATEWAY_D1_QUOTA_EXCEEDED" || degErrBody.fallback_recommended !== true) {
+            throw new Error(`degraded worker_list mismatch: ${JSON.stringify(degListJson)}`);
+          }
+          console.log(`Smoke test passed: /health OK (200 & 503 degraded), tools/list=${count}, D1 quota signal OK.`);
           NODE_EOF
           fi
 
