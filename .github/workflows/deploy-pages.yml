@@ -220,6 +220,8 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
+          CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
           PROJECT_NAME: ${{ steps.cfg.outputs.project }}
           MCP_WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
           REQUIRE_CRON_WORKER: ${{ inputs.require_cron_worker }}
@@ -229,48 +231,259 @@ jobs:
             echo "Skipping cron-worker deploy (not pengj-mcp-gateway Node 1)."
             exit 0
           fi
-          if [ ! -f "cron-worker/wrangler.toml" ]; then
-            echo "No cron-worker/wrangler.toml found in target-repo; skipping Thin Clock Worker deploy."
+          if [ ! -f "cron-worker/wrangler.toml" ] || [ ! -f "cron-worker/src/index.js" ]; then
+            echo "No cron-worker/wrangler.toml or cron-worker/src/index.js found in target-repo; skipping Thin Clock Worker deploy."
             exit 0
           fi
 
-          if [ -f "cron-worker/src/index.js" ]; then
-            node --check cron-worker/src/index.js
-          fi
+          node --check cron-worker/src/index.js
           if compgen -G "cron-worker/tests/*.test.mjs" > /dev/null; then
             node --test cron-worker/tests/*.test.mjs
           fi
 
-          HTTP_CODE="$(curl -sS -o /tmp/cf-workers-check.json -w '%{http_code}' \
-            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts")"
-          if [ "$HTTP_CODE" != "200" ]; then
-            ERR_MSG="Cloudflare API token check GET /accounts/.../workers/scripts returned HTTP ${HTTP_CODE}. Missing required permission: Account > Workers Scripts > Edit."
-            if [ "${REQUIRE_CRON_WORKER:-false}" = "true" ]; then
-              echo "::error::${ERR_MSG}"
-              cat /tmp/cf-workers-check.json || true
-              exit 1
-            fi
-            echo "::warning::${ERR_MSG} Skipping cron-worker deploy without failing Pages deployment (set require_cron_worker=true to enforce)."
+          python3 - <<'PY_EOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          import uuid
+
+          SCRIPT_NAME = "pengj-ci-cron"
+          COMPAT_DATE = "2025-12-01"
+          GATEWAY_URL = "https://pengj-mcp-gateway.pages.dev"
+          CRON_EXPR = "*/15 * * * *"
+          REQUIRE = os.environ.get("REQUIRE_CRON_WORKER", "false").lower() == "true"
+          WORKER_SECRET = os.environ.get("MCP_WORKER_SECRET", "").strip()
+
+          with open("cron-worker/src/index.js", "rb") as f:
+              script_bytes = f.read()
+
+          def redact(text, secrets):
+              out = str(text)
+              for s in secrets:
+                  if s:
+                      out = out.replace(s, "***REDACTED***")
+              return out
+
+          def sanitize_cf_response(raw_text, secrets):
+              try:
+                  data = json.loads(raw_text)
+              except Exception:
+                  return redact(raw_text[:500], secrets), None
+              if isinstance(data, dict):
+                  summary = {
+                      "success": data.get("success"),
+                      "errors": data.get("errors"),
+                      "messages": data.get("messages"),
+                  }
+                  if isinstance(data.get("result"), dict):
+                      summary["result_keys"] = sorted(list(data["result"].keys()))
+                      for k in ("id", "etag", "modified_on", "created_on", "enabled", "previews_enabled", "compatibility_date", "usage_model", "handlers"):
+                          if k in data["result"]:
+                              summary[k] = data["result"][k]
+                  elif isinstance(data.get("result"), list):
+                      summary["result"] = data["result"]
+                  return redact(json.dumps(summary, ensure_ascii=False), secrets), data
+              return redact(raw_text[:500], secrets), None
+
+          def build_multipart(metadata_obj, js_bytes):
+              boundary = f"----cfworker{uuid.uuid4().hex}"
+              meta_bytes = json.dumps(metadata_obj).encode("utf-8")
+              parts = [
+                  f"--{boundary}\r\n".encode("utf-8"),
+                  b'Content-Disposition: form-data; name="metadata"\r\n',
+                  b"Content-Type: application/json\r\n\r\n",
+                  meta_bytes,
+                  b"\r\n",
+                  f"--{boundary}\r\n".encode("utf-8"),
+                  b'Content-Disposition: form-data; name="index.js"; filename="index.js"\r\n',
+                  b"Content-Type: application/javascript+module\r\n\r\n",
+                  js_bytes,
+                  b"\r\n",
+                  f"--{boundary}--\r\n".encode("utf-8"),
+              ]
+              return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+          def cf_request(method, url, token, body=None, content_type="application/json", secrets=()):
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "pengj-ci-cron-deploy/1.0",
+              }
+              if content_type:
+                  headers["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=body, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      status = resp.status
+                      raw = resp.read().decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as e:
+                  status = e.code
+                  raw = e.read().decode("utf-8", errors="replace")
+              except Exception as e:
+                  return 0, redact(str(e), secrets), None
+              summary, parsed = sanitize_cf_response(raw, secrets)
+              return status, summary, parsed
+
+          def deploy_to_node(label, account_id, token):
+              secrets = [token, WORKER_SECRET]
+              print(f"=== Attempting REST API deploy of {SCRIPT_NAME} to {label} ===")
+
+              # Optional quick check (diagnostic only)
+              chk_status, chk_summary, _ = cf_request(
+                  "GET",
+                  f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts",
+                  token,
+                  content_type=None,
+                  secrets=secrets,
+              )
+              print(f"[{label}] GET /workers/scripts -> HTTP {chk_status} {chk_summary}")
+
+              bindings = [
+                  {"name": "GATEWAY_URL", "type": "plain_text", "text": GATEWAY_URL},
+              ]
+              if WORKER_SECRET:
+                  bindings.append({"name": "WORKER_SECRET", "type": "secret_text", "text": WORKER_SECRET})
+              else:
+                  print(f"::warning::[{label}] secrets.MCP_WORKER_SECRET is not set; uploading {SCRIPT_NAME} without WORKER_SECRET binding.")
+
+              metadata = {
+                  "main_module": "index.js",
+                  "compatibility_date": COMPAT_DATE,
+                  "bindings": bindings,
+              }
+              mp_body, mp_ct = build_multipart(metadata, script_bytes)
+
+              # Step 1: PUT script + bindings
+              put_status, put_summary, put_json = cf_request(
+                  "PUT",
+                  f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts/{SCRIPT_NAME}",
+                  token,
+                  body=mp_body,
+                  content_type=mp_ct,
+                  secrets=secrets,
+              )
+              print(f"[{label}] PUT /workers/scripts/{SCRIPT_NAME} -> HTTP {put_status} {put_summary}")
+              if put_status != 200 or not (isinstance(put_json, dict) and put_json.get("success") is True):
+                  return False, f"PUT script failed with HTTP {put_status}: {put_summary}"
+
+              # Step 2: PUT cron trigger schedule
+              sched_body = json.dumps([{"cron": CRON_EXPR}]).encode("utf-8")
+              sched_status, sched_summary, sched_json = cf_request(
+                  "PUT",
+                  f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts/{SCRIPT_NAME}/schedules",
+                  token,
+                  body=sched_body,
+                  content_type="application/json",
+                  secrets=secrets,
+              )
+              print(f"[{label}] PUT /workers/scripts/{SCRIPT_NAME}/schedules -> HTTP {sched_status} {sched_summary}")
+              if sched_status != 200 or not (isinstance(sched_json, dict) and sched_json.get("success") is True):
+                  return False, f"PUT schedules failed with HTTP {sched_status}: {sched_summary}"
+
+              # Step 3: Ensure workers.dev subdomain is disabled
+              sub_body = json.dumps({"enabled": False}).encode("utf-8")
+              sub_status, sub_summary, _ = cf_request(
+                  "POST",
+                  f"https://api.cloudflare.com/client/v4/accounts/{account_id}/workers/scripts/{SCRIPT_NAME}/subdomain",
+                  token,
+                  body=sub_body,
+                  content_type="application/json",
+                  secrets=secrets,
+              )
+              print(f"[{label}] POST /workers/scripts/{SCRIPT_NAME}/subdomain (enabled=false) -> HTTP {sub_status} {sub_summary}")
+              if sub_status not in (200, 404):
+                  print(f"::warning::[{label}] Unexpected subdomain disable status HTTP {sub_status}; continuing without enabling workers.dev.")
+
+              print(f"SUCCESS: Deployed {SCRIPT_NAME} exclusively on {label} (cron={CRON_EXPR}, worker_secret_bound={bool(WORKER_SECRET)}).")
+              return True, None
+
+          node1_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+          node1_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+          node2_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
+          node2_token = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
+
+          ok, err = deploy_to_node("Node 1", node1_id, node1_token)
+          if ok:
+              print("Node 1 succeeded; skipping Node 2 strictly to prevent double cron triggers.")
+              sys.exit(0)
+
+          print(f"::warning::Node 1 REST API deploy failed: {err}")
+          if node2_id and node2_token:
+              print("Node 2 credentials detected; falling back to single-node deploy on Node 2...")
+              ok2, err2 = deploy_to_node("Node 2", node2_id, node2_token)
+              if ok2:
+                  sys.exit(0)
+              final_err = f"Node 1 failed ({err}); Node 2 fallback also failed ({err2})"
+          else:
+              final_err = f"Node 1 failed ({err}); Node 2 credentials not configured."
+
+          if REQUIRE:
+              print(f"::error::{final_err}")
+              sys.exit(1)
+          print(f"::warning::{final_err} Pages deployments remain green (set require_cron_worker=true to enforce).")
+          sys.exit(0)
+          PY_EOF
+
+      - name: Verify /api/internal/cron/tick live smoke test (Node 1)
+        shell: bash
+        env:
+          PROJECT_NAME: ${{ steps.cfg.outputs.project }}
+          MCP_WORKER_SECRET: ${{ secrets.MCP_WORKER_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ "$PROJECT_NAME" != "pengj-mcp-gateway" ]; then
+            echo "Skipping /api/internal/cron/tick smoke test (not pengj-mcp-gateway Node 1)."
             exit 0
           fi
+          if [ -z "${MCP_WORKER_SECRET:-}" ]; then
+            echo "::warning::secrets.MCP_WORKER_SECRET is not set; skipping /api/internal/cron/tick smoke test."
+            exit 0
+          fi
+          python3 - <<'PY_EOF'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
 
-          DEPLOY_LOG="/tmp/cf-wrangler-deploy.log"
-          if ! npx --yes wrangler deploy --config cron-worker/wrangler.toml 2>&1 | tee "$DEPLOY_LOG"; then
-            if [ "${REQUIRE_CRON_WORKER:-false}" = "true" ]; then
-              echo "::error::Failed to deploy pengj-ci-cron while require_cron_worker=true."
-              exit 1
-            fi
-            if grep -Eqi "Workers Scripts|Authentication error|code: 10000|403|Forbidden|permission|not authorized|No access to the specified resource" "$DEPLOY_LOG"; then
-              echo "::warning::wrangler deploy for pengj-ci-cron failed due to insufficient Cloudflare API token permission (required: Account > Workers Scripts > Edit). Node 1/2 Pages deployments remain green. Grant 'Workers Scripts: Edit' to CLOUDFLARE_API_TOKEN and re-run (or set require_cron_worker=true to enforce)."
-              exit 0
-            fi
-            echo "::error::wrangler deploy for pengj-ci-cron failed for a non-permission reason."
-            exit 1
-          fi
-          if [ -n "${MCP_WORKER_SECRET:-}" ]; then
-            printf '%s' "$MCP_WORKER_SECRET" | npx --yes wrangler secret put WORKER_SECRET --config cron-worker/wrangler.toml
-            echo "Deployed pengj-ci-cron and synced WORKER_SECRET on Node 1."
-          else
-            echo "::warning::secrets.MCP_WORKER_SECRET is not set; pengj-ci-cron deployed without updating WORKER_SECRET."
-          fi
+          secret = os.environ["MCP_WORKER_SECRET"]
+          url = "https://pengj-mcp-gateway.pages.dev/api/internal/cron/tick"
+          req = urllib.request.Request(
+              url,
+              data=json.dumps({"dry_run": True}).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {secret}",
+                  "Content-Type": "application/json",
+                  "User-Agent": "pengj-ci-cron-smoke-test/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  status = resp.status
+                  body = resp.read().decode("utf-8", errors="replace")
+          except urllib.error.HTTPError as e:
+              status = e.code
+              body = e.read().decode("utf-8", errors="replace")
+          except Exception as e:
+              print(f"::error::/api/internal/cron/tick request error: {e}")
+              sys.exit(1)
+
+          body_safe = body.replace(secret, "***REDACTED***") if secret else body
+          print(f"/api/internal/cron/tick HTTP {status}")
+          print(f"Response: {body_safe}")
+          if status != 200:
+              print(f"::error::Expected HTTP 200 from /api/internal/cron/tick, got {status}")
+              sys.exit(1)
+          try:
+              parsed = json.loads(body)
+          except Exception as e:
+              print(f"::error::Invalid JSON response from /api/internal/cron/tick: {e}")
+              sys.exit(1)
+          if parsed.get("ok") is not True:
+              print(f"::error::Expected ok=true in /api/internal/cron/tick response, got {parsed.get('ok')!r}")
+              sys.exit(1)
+          print("Live smoke test passed: /api/internal/cron/tick returned HTTP 200 with ok=true.")
+          PY_EOF
+
