@@ -153,6 +153,58 @@ class ScheduledCadenceTests(unittest.TestCase):
             {"ref": "main", "inputs": {"delay_seconds": "1800", "chain": "true"}},
         )
 
+    def test_dispatch_next_run_skips_when_chain_disabled(self) -> None:
+        calls = []
+
+        def fake_req(method, path, token, payload=None):
+            calls.append((method, path, payload))
+            return 204, None
+
+        self.assertFalse(
+            sc.dispatch_next_run(
+                proxy_repo="org/ci-worker",
+                workflow="scheduled-auto-release.yml",
+                token="tok",
+                target_repo="org/app",
+                interval_seconds=1800,
+                chain_enabled=False,
+                request_fn=fake_req,
+                log_fn=lambda _: None,
+            )
+        )
+        self.assertEqual(calls, [])
+
+    def test_dispatch_next_run_ignores_stale_zombie_queued_run(self) -> None:
+        def fake_req(method, path, token, payload=None):
+            if method == "GET" and "status=queued" in path:
+                return 200, {
+                    "total_count": 1,
+                    "workflow_runs": [
+                        {
+                            "id": 999,
+                            "status": "queued",
+                            "created_at": "2020-01-01T00:00:00Z",
+                            "updated_at": "2020-01-01T00:00:00Z",
+                        }
+                    ],
+                }
+            if method == "GET":
+                return 200, {"total_count": 0, "workflow_runs": []}
+            return 204, None
+
+        logs: list[str] = []
+        ok = sc.dispatch_next_run(
+            proxy_repo="org/ci-worker",
+            workflow="scheduled-auto-release.yml",
+            token="tok",
+            target_repo="org/app",
+            interval_seconds=1800,
+            request_fn=fake_req,
+            log_fn=logs.append,
+        )
+        self.assertTrue(ok)
+        self.assertTrue(any("ignoring stale queued run" in line for line in logs))
+
 
 if __name__ == "__main__":
     unittest.main()
