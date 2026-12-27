@@ -3,6 +3,11 @@ name: 云端发版执行器
 on:
   workflow_dispatch:
     inputs:
+      target_repo:
+        description: 'Optional single owner/repo override (defaults to secrets.TARGET_REPO)'
+        required: false
+        default: ''
+        type: string
       version:
         description: 'Release version (e.g. 0.2.0, v0.2.0, 0.2.0-beta.1, or auto to compute next patch X.Y.(Z+1))'
         required: true
@@ -124,7 +129,7 @@ jobs:
       - name: Resolve release manifest & version
         id: meta
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           IN_VERSION: ${{ inputs.version || github.event.client_payload.version || 'auto' }}
           IN_REF: ${{ inputs.ref || github.event.client_payload.ref || '' }}
@@ -139,7 +144,7 @@ jobs:
       - name: Open GitHub Release (private & mirror)
         id: open_release
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ steps.meta.outputs.public_release_repo_b64 }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
@@ -192,7 +197,7 @@ jobs:
       - name: Checkout target repo
         uses: actions/checkout@v7
         with:
-          repository: ${{ secrets.TARGET_REPO }}
+          repository: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
@@ -327,7 +332,7 @@ jobs:
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}/release-out/${{ matrix.target.id }}
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
@@ -336,7 +341,7 @@ jobs:
         run: python3 ../worker/scripts/run_release_target.py "${{ matrix.target.id }}"
       - name: Upload primary release assets immediately (before delta & post-cache)
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
@@ -351,7 +356,7 @@ jobs:
         if: matrix.target.delta_enabled == true
         working-directory: target
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
@@ -365,7 +370,7 @@ jobs:
       - name: Upload delta release assets immediately (before post-cache)
         if: matrix.target.delta_enabled == true
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
@@ -379,7 +384,7 @@ jobs:
       - name: Promote release from Draft to Preview (first completed platform)
         if: needs.resolve.outputs.dry_run != 'true' && needs.resolve.outputs.draft != 'true'
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -462,7 +467,7 @@ jobs:
       - name: Checkout target repo
         uses: actions/checkout@v7
         with:
-          repository: ${{ secrets.TARGET_REPO }}
+          repository: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           token: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           ref: ${{ needs.resolve.outputs.sha }}
           submodules: ${{ needs.resolve.outputs.submodules }}
@@ -579,7 +584,7 @@ jobs:
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           STAMP_CARGO_VERSION: ${{ needs.resolve.outputs.stamp_cargo_version }}
           RELEASE_OUT_DIR: ${{ github.workspace }}\release-out\${{ matrix.target.id }}
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           DELTA_CONFIG_JSON: ${{ needs.resolve.outputs.delta_config }}
@@ -589,7 +594,7 @@ jobs:
       - name: Upload primary release assets immediately (before delta & post-cache)
         shell: pwsh
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
@@ -605,7 +610,7 @@ jobs:
         working-directory: target
         shell: pwsh
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
@@ -620,7 +625,7 @@ jobs:
         if: matrix.target.delta_enabled == true
         shell: pwsh
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_ID: ${{ needs.resolve.outputs.release_id }}
@@ -635,7 +640,7 @@ jobs:
         if: needs.resolve.outputs.dry_run != 'true' && needs.resolve.outputs.draft != 'true'
         shell: pwsh
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -711,7 +716,7 @@ jobs:
       - name: Merge SHA256SUMS.txt & finalize release
         id: finalize_release
         env:
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           PUBLIC_RELEASE_REPO_B64: ${{ needs.resolve.outputs.public_release_repo_b64 }}
           RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
@@ -737,7 +742,7 @@ jobs:
         env:
           PROXY_REPO: ${{ github.repository }}
           PROXY_TOKEN: ${{ github.token }}
-          TARGET_REPO: ${{ secrets.TARGET_REPO }}
+          TARGET_REPO: ${{ inputs.target_repo || github.event.client_payload.target_repo || secrets.TARGET_REPO }}
           TARGET_TOKEN: ${{ steps.app_token.outputs.token || secrets.TARGET_TOKEN }}
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
