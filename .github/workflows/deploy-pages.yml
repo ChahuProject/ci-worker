@@ -126,7 +126,17 @@ jobs:
           if (listRes.status !== 200) throw new Error(`tools/list failed: ${listRes.status}`);
           const payload = await listRes.json();
           const count = payload?.result?.tools?.length || 0;
-          if (count !== 11) throw new Error(`Expected 11 tools, got ${count}`);
+          if (count !== 8) throw new Error(`Expected 8 tools on /mcp, got ${count}`);
+
+          const pcListReq = new Request("https://example.com/mcp/pc/smoke-token", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" }),
+          });
+          const pcListRes = await worker.fetch(pcListReq, env);
+          if (pcListRes.status !== 200) throw new Error(`/mcp/pc tools/list failed: ${pcListRes.status}`);
+          const pcCount = (await pcListRes.json())?.result?.tools?.length || 0;
+          if (pcCount !== 10) throw new Error(`Expected 10 tools on /mcp/pc, got ${pcCount}`);
 
           // Also verify D1 quota degradation contract
           const quotaErr = new Error("D1_ERROR: daily read quota exceeded");
@@ -152,17 +162,17 @@ jobs:
             new Request("https://example.com/mcp", {
               method: "POST",
               headers: { Authorization: "Bearer smoke-token", "Content-Type": "application/json" },
-              body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "worker_list", arguments: {} } }),
+              body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "shell_exec", arguments: { command: "echo hi" } } }),
             }),
             degradedEnv
           );
-          if (degListRes.status !== 200) throw new Error(`degraded worker_list HTTP status=${degListRes.status}`);
+          if (degListRes.status !== 200) throw new Error(`degraded shell_exec HTTP status=${degListRes.status}`);
           const degListJson = await degListRes.json();
           const degErrBody = JSON.parse(degListJson?.result?.content?.[0]?.text || "{}");
           if (degListJson?.result?.isError !== true || degErrBody.code !== "GATEWAY_D1_QUOTA_EXCEEDED" || degErrBody.fallback_recommended !== true) {
-            throw new Error(`degraded worker_list mismatch: ${JSON.stringify(degListJson)}`);
+            throw new Error(`degraded shell_exec mismatch: ${JSON.stringify(degListJson)}`);
           }
-          console.log(`Smoke test passed: /health OK (200 & 503 degraded), tools/list=${count}, D1 quota signal OK.`);
+          console.log(`Smoke test passed: /health OK (200 & 503 degraded), /mcp=${count}, /mcp/pc=${pcCount}, D1 quota signal OK.`);
           NODE_EOF
           fi
 
