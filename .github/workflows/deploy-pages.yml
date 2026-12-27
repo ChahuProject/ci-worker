@@ -194,6 +194,46 @@ jobs:
             echo "Skipping Node 2 deploy (not pengj-mcp-gateway or Node 2 secrets not set)."
           fi
 
+      - name: Deploy Cloudflare Pages (Extra nodes via CF_GATEWAY_NODES_JSON)
+        shell: bash
+        working-directory: target-repo
+        env:
+          CF_GATEWAY_NODES_JSON: ${{ secrets.CF_GATEWAY_NODES_JSON }}
+          PROJECT_NAME: ${{ steps.cfg.outputs.project }}
+          DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'main' }}
+          PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
+        run: |
+          set -euo pipefail
+          if [ "$PROJECT_NAME" != "pengj-mcp-gateway" ] || [ -z "${CF_GATEWAY_NODES_JSON:-}" ]; then
+            echo "Skipping extra nodes deploy (not pengj-mcp-gateway or CF_GATEWAY_NODES_JSON not set)."
+            exit 0
+          fi
+          python3 - <<'PY_NODES'
+          import json, os, subprocess, sys
+          nodes = json.loads(os.environ["CF_GATEWAY_NODES_JSON"])
+          pages_dir = os.environ["PAGES_DIR"]
+          branch = os.environ["DEPLOY_BRANCH"]
+          for n in nodes:
+              proj = n["project"]
+              acct = n["account_id"]
+              print(f"=== Deploying extra node {n.get('node', proj)} -> {proj} ===", flush=True)
+              env = os.environ.copy()
+              env["CLOUDFLARE_ACCOUNT_ID"] = acct
+              env.pop("CLOUDFLARE_API_TOKEN", None)
+              env.pop("CLOUDFLARE_EMAIL", None)
+              env.pop("CLOUDFLARE_API_KEY", None)
+              if n.get("api_token"):
+                  env["CLOUDFLARE_API_TOKEN"] = n["api_token"]
+              else:
+                  env["CLOUDFLARE_EMAIL"] = n["email"]
+                  env["CLOUDFLARE_API_KEY"] = n["api_key"]
+              subprocess.run(
+                  ["npx", "--yes", "wrangler", "pages", "deploy", pages_dir, f"--project-name={proj}", f"--branch={branch}"],
+                  env=env,
+                  check=True,
+              )
+          PY_NODES
+
       - name: Sync GITHUB_WEBHOOK_SECRET to Pages (Node 1 only, optional)
         shell: bash
         working-directory: target-repo
