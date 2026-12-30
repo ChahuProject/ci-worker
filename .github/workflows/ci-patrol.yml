@@ -1,0 +1,47 @@
+name: "全生态 CI 与 Issue 巡检（公开仓代理）"
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "仅扫描并输出摘要，不创建/更新/关闭 Issue"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-patrol-scanner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  patrol:
+    name: "巡检全生态活跃仓库"
+    if: github.repository == 'pengjiaxusz/ci-worker'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout pengjiaxusz/ci-patrol
+        uses: actions/checkout@v4
+        with:
+          repository: pengjiaxusz/ci-patrol
+          token: ${{ secrets.TARGET_TOKEN }}
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python3 -m pip install --quiet requests pyyaml
+
+      - name: Run CI & Issue Patrol Scanner
+        env:
+          PATROL_GITHUB_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          PATROL_REPO: pengjiaxusz/ci-patrol
+          PATROL_DRY_RUN: ${{ inputs.dry_run || false }}
+        run: python3 scripts/patrol.py
