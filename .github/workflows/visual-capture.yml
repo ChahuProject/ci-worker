@@ -1,0 +1,73 @@
+name: 实况视觉采集
+
+# 委托 pengj-templates 通用免编译多平台实况视觉采集工作流（ADR 0016）。
+# - 统一托管于公开 ci-worker 仓库（含下游 org fork），通过仓库 Actions Variables 按需启用，免除私有仓 2000 分钟计费。
+# - 未配置 vars.VISUAL_CAPTURE_ENABLED == 'true' 的仓库会自动跳过，零开销不误跑。
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: "目标代码与看板仓库（owner/repo；留空读取 vars.VISUAL_CAPTURE_TARGET_REPO）"
+        required: false
+        type: string
+        default: ""
+      release_repo:
+        description: "Release 资产来源仓库（owner/repo；留空读取 vars.VISUAL_CAPTURE_RELEASE_REPO）"
+        required: false
+        type: string
+        default: ""
+      target_boards:
+        description: "目标模块画廊 ID（逗号分隔；留空或 all 表示全量）"
+        required: false
+        type: string
+        default: "all"
+      platforms:
+        description: "目标平台覆盖（逗号分隔，如 windows,linux；留空读取 vars.VISUAL_CAPTURE_PLATFORMS 或清单）"
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: "目标 Release 标签（默认 latest）"
+        required: false
+        type: string
+        default: "latest"
+      force_full:
+        description: "强制跳过水位线早退并执行全量矩阵"
+        required: false
+        type: boolean
+        default: true
+  schedule:
+    # 低频水位线兜底：每 6 小时检查目标 release_repo 最新标签变化，无新发布时秒退。
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: write
+  issues: write
+  discussions: write
+  actions: read
+
+jobs:
+  visual-capture:
+    name: 调用实况视觉采集
+    if: ${{ vars.VISUAL_CAPTURE_ENABLED == 'true' }}
+    uses: pengjiaxusz/pengj-templates/.github/workflows/visual-capture-reusable.yml@main
+    with:
+      manifest_path: ".github/visual-manifest.toml"
+      trigger_mode: ${{ github.event_name == 'schedule' && 'watermark' || 'manual' }}
+      target_repo: ${{ inputs.target_repo || vars.VISUAL_CAPTURE_TARGET_REPO || '' }}
+      target_boards: ${{ inputs.target_boards || 'all' }}
+      platforms: ${{ inputs.platforms || vars.VISUAL_CAPTURE_PLATFORMS || '' }}
+      force_full: ${{ github.event_name == 'workflow_dispatch' && inputs.force_full == true }}
+      release_repo: ${{ inputs.release_repo || vars.VISUAL_CAPTURE_RELEASE_REPO || '' }}
+      release_tag: ${{ inputs.release_tag || 'latest' }}
+      asset_patterns_json: ${{ vars.VISUAL_CAPTURE_ASSET_PATTERNS_JSON || '{}' }}
+      install_mode: ${{ vars.VISUAL_CAPTURE_INSTALL_MODE || 'auto' }}
+      watermark_var: "VISUAL_CAPTURE_WATERMARK"
+      sync_script: ".agents/skills/visual-boards/scripts/sync-visual-board.mjs"
+      enable_lavapipe: true
+      enable_vdd: true
+      regression_issue_title: "[Visual Regression]"
+      submodules: "false"
+    secrets:
+      release_token: ${{ secrets.TARGET_TOKEN }}
+      attach_token: ${{ secrets.TARGET_TOKEN }}
