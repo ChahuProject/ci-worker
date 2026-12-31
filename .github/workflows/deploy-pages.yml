@@ -177,6 +177,37 @@ jobs:
           NODE_EOF
           fi
 
+      - name: Build target repository if needed
+        shell: bash
+        working-directory: target-repo
+        env:
+          PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
+        run: |
+          set -euo pipefail
+          if [ -f "pages/_worker.js" ] || [ ! -f "package.json" ]; then
+            echo "Skipping frontend build (prebuilt pages/_worker.js or no package.json)."
+            exit 0
+          fi
+          HAS_BUILD=$(node -e "const p=require('./package.json'); console.log(p.scripts && p.scripts.build ? '1' : '0')")
+          if [ "$HAS_BUILD" != "1" ]; then
+            echo "No build script in package.json; skipping build."
+            exit 0
+          fi
+          if [ -f "pnpm-lock.yaml" ]; then
+            npx --yes pnpm@10 install --frozen-lockfile
+            npx --yes pnpm@10 run build
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+            npm run build
+          else
+            npm install
+            npm run build
+          fi
+          if [ ! -d "$PAGES_DIR" ]; then
+            echo "::error::Build completed but pages_dir '$PAGES_DIR' does not exist."
+            exit 1
+          fi
+
       - name: Deploy Cloudflare Pages (Node 1)
         shell: bash
         working-directory: target-repo
