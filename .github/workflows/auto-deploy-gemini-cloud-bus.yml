@@ -1,0 +1,88 @@
+name: 自动部署 gemini-cloud-bus（合入 main 自动上线）
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild and deploy even if main SHA matches last deployed SHA"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: auto-deploy-gemini-cloud-bus
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  check-and-deploy:
+    if: github.repository == 'pengjiaxusz/ci-worker'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check latest main commit SHA
+        id: check
+        shell: bash
+        env:
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          LAST_SHA: ${{ vars.GEMINI_CLOUD_BUS_DEPLOYED_SHA || '' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_TOKEN" ]; then
+            echo "::error::Missing secrets.TARGET_TOKEN."
+            exit 1
+          fi
+          HEAD_SHA=$(curl -fsSL \
+            -H "Authorization: Bearer $TARGET_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/pengjiaxusz/gemini-cloud-bus/commits/main" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" = "true" ] || [ "$HEAD_SHA" != "$LAST_SHA" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            echo "New commit detected: ${LAST_SHA:-none} -> ${HEAD_SHA}"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Up to date at ${HEAD_SHA}; skipping deploy."
+          fi
+
+      - name: Dispatch deploy-pages.yml for gemini-cloud-bus
+        if: steps.check.outputs.deploy == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+          HEAD_SHA: ${{ steps.check.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/pengjiaxusz/ci-worker/actions/workflows/deploy-pages.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"target_repo":"pengjiaxusz/gemini-cloud-bus","ref":"main","project_name":"gemini-cloud-bus","deploy_branch":"main","pages_dir":"dist"}}'
+          echo "Dispatched deploy-pages.yml for gemini-cloud-bus @ ${HEAD_SHA}."
+
+          PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"name":"GEMINI_CLOUD_BUS_DEPLOYED_SHA","value":os.environ["HEAD_SHA"]}))')
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -X PATCH \
+            -H "Authorization: Bearer $TARGET_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/pengjiaxusz/ci-worker/actions/variables/GEMINI_CLOUD_BUS_DEPLOYED_SHA" \
+            -d "$PAYLOAD")
+          if [ "$STATUS" = "404" ]; then
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $TARGET_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/pengjiaxusz/ci-worker/actions/variables" \
+              -d "$PAYLOAD"
+            echo "Created GEMINI_CLOUD_BUS_DEPLOYED_SHA=${HEAD_SHA}"
+          elif [ "$STATUS" = "204" ] || [ "$STATUS" = "200" ]; then
+            echo "Updated GEMINI_CLOUD_BUS_DEPLOYED_SHA=${HEAD_SHA}"
+          else
+            echo "::warning::Failed to update GEMINI_CLOUD_BUS_DEPLOYED_SHA (HTTP $STATUS)."
+          fi
