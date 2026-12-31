@@ -214,11 +214,93 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
+          CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
+          CF_GATEWAY_NODES_JSON: ${{ secrets.CF_GATEWAY_NODES_JSON }}
           PROJECT_NAME: ${{ steps.cfg.outputs.project }}
           DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'main' }}
           PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
         run: |
-          npx --yes wrangler pages deploy "$PAGES_DIR" --project-name="$PROJECT_NAME" --branch="$DEPLOY_BRANCH"
+          set -euo pipefail
+          if [ "$PROJECT_NAME" = "pengj-mcp-gateway" ]; then
+            npx --yes wrangler pages deploy "$PAGES_DIR" --project-name="$PROJECT_NAME" --branch="$DEPLOY_BRANCH"
+            exit 0
+          fi
+          python3 - <<'PY_FIND'
+          import json, os, subprocess, sys, urllib.error, urllib.request
+
+          project = os.environ["PROJECT_NAME"]
+          pages_dir = os.environ["PAGES_DIR"]
+          branch = os.environ["DEPLOY_BRANCH"]
+
+          candidates = []
+          n1_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+          n1_tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+          if n1_acct and n1_tok:
+              candidates.append(("Node 1", n1_acct, {"api_token": n1_tok}))
+
+          n2_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
+          n2_tok = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
+          if n2_acct and n2_tok:
+              candidates.append(("Node 2", n2_acct, {"api_token": n2_tok}))
+
+          extra_raw = os.environ.get("CF_GATEWAY_NODES_JSON", "").strip()
+          if extra_raw:
+              try:
+                  for n in json.loads(extra_raw):
+                      acct = (n.get("account_id") or "").strip()
+                      if not acct:
+                          continue
+                      if n.get("api_token"):
+                          candidates.append((n.get("node", n.get("project", "extra")), acct, {"api_token": n["api_token"]}))
+                      elif n.get("email") and n.get("api_key"):
+                          candidates.append((n.get("node", n.get("project", "extra")), acct, {"email": n["email"], "api_key": n["api_key"]}))
+              except Exception as e:
+                  print(f"::warning::Failed to parse CF_GATEWAY_NODES_JSON: {e}")
+
+          seen = set()
+          for label, acct, auth in candidates:
+              if acct in seen:
+                  continue
+              seen.add(acct)
+              url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/pages/projects/{project}"
+              headers = {"User-Agent": "ci-worker-pages-deploy/1.0"}
+              if auth.get("api_token"):
+                  headers["Authorization"] = f"Bearer {auth['api_token']}"
+              else:
+                  headers["X-Auth-Email"] = auth["email"]
+                  headers["X-Auth-Key"] = auth["api_key"]
+              req = urllib.request.Request(url, headers=headers, method="GET")
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      ok = resp.status == 200
+              except urllib.error.HTTPError as e:
+                  print(f"Probe {label} -> HTTP {e.code}")
+                  ok = False
+              except Exception as e:
+                  print(f"Probe {label} -> error: {e}")
+                  ok = False
+              if ok:
+                  print(f"Found Pages project on {label}; deploying {pages_dir} (branch={branch})...")
+                  env = os.environ.copy()
+                  env["CLOUDFLARE_ACCOUNT_ID"] = acct
+                  for k in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_EMAIL", "CLOUDFLARE_API_KEY", "CLOUDFLARE_API_TOKEN_2", "CLOUDFLARE_ACCOUNT_ID_2", "CF_GATEWAY_NODES_JSON"):
+                      env.pop(k, None)
+                  if auth.get("api_token"):
+                      env["CLOUDFLARE_API_TOKEN"] = auth["api_token"]
+                  else:
+                      env["CLOUDFLARE_EMAIL"] = auth["email"]
+                      env["CLOUDFLARE_API_KEY"] = auth["api_key"]
+                  subprocess.run(
+                      ["npx", "--yes", "wrangler", "pages", "deploy", pages_dir, f"--project-name={project}", f"--branch={branch}"],
+                      env=env,
+                      check=True,
+                  )
+                  sys.exit(0)
+
+          print(f"::error::Pages project not found in any configured Cloudflare account ({len(seen)} checked).")
+          sys.exit(1)
+          PY_FIND
 
       - name: Deploy Cloudflare Pages (Node 2 mirror, if configured)
         shell: bash
