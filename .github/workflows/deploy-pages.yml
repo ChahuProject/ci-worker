@@ -296,6 +296,16 @@ jobs:
                       env=env,
                       check=True,
                   )
+                  if os.path.isfile("cron-worker/wrangler.toml") and os.path.isfile("cron-worker/src/index.ts"):
+                      print(f"Found cron-worker in {project}; deploying cron-worker on {label}...", flush=True)
+                      cw = subprocess.run(
+                          ["npx", "--yes", "wrangler", "deploy"],
+                          cwd="cron-worker",
+                          env=env,
+                          check=False,
+                      )
+                      if cw.returncode != 0:
+                          print(f"::warning::cron-worker deploy on {label} exited with code {cw.returncode}; Pages deploy remains green.")
                   sys.exit(0)
 
           print(f"::error::Pages project not found in any configured Cloudflare account ({len(seen)} checked).")
