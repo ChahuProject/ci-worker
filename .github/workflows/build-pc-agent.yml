@@ -34,33 +34,33 @@ permissions:
 jobs:
   build-and-publish:
     if: github.repository == 'pengjiaxusz/ci-worker'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - name: Resolve and mask configuration
         id: cfg
-        shell: bash
+        shell: pwsh
         env:
           INPUT_REPO: ${{ inputs.target_repo }}
           FALLBACK_REPO: ${{ secrets.MCP_GATEWAY_REPO }}
           TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag || 'pc-agent-latest' }}
         run: |
-          set -euo pipefail
-          REPO="${INPUT_REPO:-$FALLBACK_REPO}"
-          if [ -z "$REPO" ]; then
-            echo "::error::Missing target_repo input (and secrets.MCP_GATEWAY_REPO is not set)."
+          $ErrorActionPreference = "Stop"
+          $repo = if ($env:INPUT_REPO) { $env:INPUT_REPO } else { $env:FALLBACK_REPO }
+          if (-not $repo) {
+            Write-Host "::error::Missing target_repo input (and secrets.MCP_GATEWAY_REPO is not set)."
             exit 1
-          fi
-          if [ -z "$TARGET_TOKEN" ]; then
-            echo "::error::Missing secrets.TARGET_TOKEN."
+          }
+          if (-not $env:TARGET_TOKEN) {
+            Write-Host "::error::Missing secrets.TARGET_TOKEN."
             exit 1
-          fi
-          REPO_NAME="${REPO##*/}"
-          echo "::add-mask::$REPO"
-          echo "::add-mask::$REPO_NAME"
-          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          }
+          $repoName = ($repo -split "/")[-1]
+          Write-Host "::add-mask::$repo"
+          Write-Host "::add-mask::$repoName"
+          "repo=$repo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_tag=$($env:RELEASE_TAG)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Checkout target repository
         uses: actions/checkout@v4
@@ -71,55 +71,68 @@ jobs:
           path: target-repo
           persist-credentials: false
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: target-repo/pc-agent/go.mod
-          cache-dependency-path: target-repo/pc-agent/go.sum
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
 
-      - name: Test static token handler
-        shell: bash
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: target-repo/pc-agent
+
+      - name: Check, lint, and test Rust pc-agent
+        shell: pwsh
         working-directory: target-repo/pc-agent
         run: |
-          set -euo pipefail
-          go test ./internal/server -run TestStaticTokenHTTPHandler
-          go test ./internal/config ./internal/policy
+          $ErrorActionPreference = "Stop"
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Cross-compile Windows binaries
-        shell: bash
+      - name: Build Windows release binary
+        shell: pwsh
         working-directory: target-repo/pc-agent
         run: |
-          set -euo pipefail
-          mkdir -p dist
-          TARGET_SHORT_SHA="$(git rev-parse --short=7 HEAD)"
-          VER="1.8.0-${TARGET_SHORT_SHA}"
-          echo "Building pc-agent version ${VER}..."
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
-            -ldflags="-s -w -X github.com/Waddah0-0/gemini-pc-mcp/internal/server.Version=${VER}" \
-            -o dist/pengj-pc-mcp-windows-amd64.exe ./cmd/gemini-pc-mcp
-          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build \
-            -ldflags="-s -w -X github.com/Waddah0-0/gemini-pc-mcp/internal/server.Version=${VER}" \
-            -o dist/pengj-pc-mcp-windows-arm64.exe ./cmd/gemini-pc-mcp
-          sha256sum dist/*.exe > dist/SHA256SUMS.txt
-          ls -lh dist/
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $shortSha = (git rev-parse --short=7 HEAD).Trim()
+          $env:PC_AGENT_VERSION = "2.0.0-$shortSha"
+          Write-Host "Building Rust pc-agent version $($env:PC_AGENT_VERSION)..."
+          cargo build --profile dist --bin pengj-pc-mcp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/x86_64-pc-windows-msvc/dist/pengj-pc-mcp.exe dist/pengj-pc-mcp-windows-amd64.exe
+          $hashes = Get-ChildItem dist/*.exe | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+            "$h  dist/$($_.Name)"
+          }
+          $hashes -join "`n" | Set-Content -NoNewline -Encoding utf8 dist/SHA256SUMS.txt
+          Get-ChildItem dist/ | Format-Table Name, Length
 
       - name: Publish to rolling pc-agent-latest release
         if: ${{ inputs.dry_run != true }}
-        shell: bash
+        shell: pwsh
         working-directory: target-repo/pc-agent
         env:
           GH_TOKEN: ${{ secrets.TARGET_TOKEN }}
           TARGET_REPO: ${{ steps.cfg.outputs.repo }}
           RELEASE_TAG: ${{ steps.cfg.outputs.release_tag }}
         run: |
-          set -euo pipefail
-          TARGET_FULL_SHA="$(git rev-parse HEAD)"
-          if ! gh release view "$RELEASE_TAG" -R "$TARGET_REPO" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" \
-              -R "$TARGET_REPO" \
-              --target "$TARGET_FULL_SHA" \
-              --title "Pengj PC Agent (Static Token MCP)" \
-              --notes "Rolling Windows builds of pc-agent (direct static-token MCP, no OAuth 2.1)." >/dev/null
-          fi
-          gh release upload "$RELEASE_TAG" dist/* -R "$TARGET_REPO" --clobber >/dev/null
-          echo "Published pc-agent release assets to tag ${RELEASE_TAG} (commit ${TARGET_FULL_SHA:0:7})."
+          $ErrorActionPreference = "Stop"
+          $fullSha = (git rev-parse HEAD).Trim()
+          gh release view $env:RELEASE_TAG -R $env:TARGET_REPO *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:RELEASE_TAG `
+              -R $env:TARGET_REPO `
+              --target $fullSha `
+              --title "Pengj PC Agent (Static Token MCP)" `
+              --notes "Rolling Windows Rust builds of pc-agent (direct static-token MCP + Clash/Mihomo network control)." | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          gh release upload $env:RELEASE_TAG dist/pengj-pc-mcp-windows-amd64.exe dist/SHA256SUMS.txt -R $env:TARGET_REPO --clobber | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Published Rust pc-agent release assets to tag $($env:RELEASE_TAG) (commit $($fullSha.Substring(0, 7)))."
