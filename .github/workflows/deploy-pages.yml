@@ -137,7 +137,7 @@ jobs:
           const pcListRes = await worker.fetch(pcListReq, env);
           if (pcListRes.status !== 200) throw new Error(`/mcp/pc tools/list failed: ${pcListRes.status}`);
           const pcCount = (await pcListRes.json())?.result?.tools?.length || 0;
-          if (pcCount !== 11) throw new Error(`Expected 11 tools on /mcp/pc, got ${pcCount}`);
+          if (pcCount !== 12) throw new Error(`Expected 12 tools on /mcp/pc, got ${pcCount}`);
 
           // Also verify D1 quota degradation contract
           const quotaErr = new Error("D1_ERROR: daily read quota exceeded");
