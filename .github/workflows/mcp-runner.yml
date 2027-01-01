@@ -157,4 +157,6 @@ jobs:
           MAX_MINUTES: ${{ inputs.max_minutes }}
           AUTO_RELAY: ${{ inputs.auto_relay }}
           REPLACES_WORKER_ID: ${{ inputs.replaces_worker_id }}
+          EGRESS_RELAY_TOKEN: ${{ secrets.EGRESS_RELAY_TOKEN }}
+          GEMINI_BUS_URL: ${{ secrets.GEMINI_BUS_URL }}
         run: node gateway-runner/runner/mcp_worker_agent.mjs
