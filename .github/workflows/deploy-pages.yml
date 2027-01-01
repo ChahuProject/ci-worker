@@ -127,7 +127,7 @@ jobs:
           if (listRes.status !== 200) throw new Error(`tools/list failed: ${listRes.status}`);
           const payload = await listRes.json();
           const count = payload?.result?.tools?.length || 0;
-          if (count !== 8) throw new Error(`Expected 8 tools on /mcp, got ${count}`);
+          if (count !== 9) throw new Error(`Expected 9 tools on /mcp, got ${count}`);
 
           const pcListReq = new Request("https://example.com/mcp/pc/smoke-token", {
             method: "POST",
@@ -137,7 +137,7 @@ jobs:
           const pcListRes = await worker.fetch(pcListReq, env);
           if (pcListRes.status !== 200) throw new Error(`/mcp/pc tools/list failed: ${pcListRes.status}`);
           const pcCount = (await pcListRes.json())?.result?.tools?.length || 0;
-          if (pcCount !== 10) throw new Error(`Expected 10 tools on /mcp/pc, got ${pcCount}`);
+          if (pcCount !== 11) throw new Error(`Expected 11 tools on /mcp/pc, got ${pcCount}`);
 
           // Also verify D1 quota degradation contract
           const quotaErr = new Error("D1_ERROR: daily read quota exceeded");
