@@ -219,6 +219,7 @@ jobs:
           CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
           CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
           CF_GATEWAY_NODES_JSON: ${{ secrets.CF_GATEWAY_NODES_JSON }}
+          EGRESS_RELAY_TOKEN: ${{ secrets.EGRESS_RELAY_TOKEN }}
           PROJECT_NAME: ${{ steps.cfg.outputs.project }}
           DEPLOY_BRANCH: ${{ inputs.deploy_branch || 'main' }}
           PAGES_DIR: ${{ inputs.pages_dir || 'pages' }}
@@ -272,8 +273,69 @@ jobs:
                   print("::warning::Could not parse worker name from cron-worker/wrangler.toml; skipping.")
                   return
               worker_name = m.group(1)
+              relay_token = os.environ.get("EGRESS_RELAY_TOKEN", "").strip()
+              m_auto_url = re.search(r'^\s*AUTO_ALLOW_URL\s*=\s*"([^"]+)"', toml_text, re.MULTILINE)
+              auto_allow_url = m_auto_url.group(1) if m_auto_url else ""
+
+              def run_deploy_on(w_label, w_acct, w_auth, sync_secret):
+                  w_env = make_wrangler_env(w_acct, w_auth)
+                  cw = subprocess.run(
+                      ["npx", "--yes", "wrangler", "deploy"],
+                      cwd="cron-worker",
+                      env=w_env,
+                      check=False,
+                  )
+                  if cw.returncode != 0:
+                      print(f"::warning::wrangler deploy for '{worker_name}' on {w_label} exited with code {cw.returncode}")
+                      return False
+                  if sync_secret and relay_token:
+                      sp = subprocess.run(
+                          ["npx", "--yes", "wrangler", "secret", "put", "CRON_SECRET"],
+                          cwd="cron-worker",
+                          env=w_env,
+                          input=relay_token.encode("utf-8"),
+                          check=False,
+                      )
+                      if sp.returncode != 0:
+                          print(f"::warning::wrangler secret put CRON_SECRET on {w_label} exited with code {sp.returncode}")
+                      else:
+                          print(f"Synced CRON_SECRET to worker '{worker_name}' on {w_label}.", flush=True)
+                  sched_url = f"https://api.cloudflare.com/client/v4/accounts/{w_acct}/workers/scripts/{worker_name}/schedules"
+                  req2 = urllib.request.Request(sched_url, headers=make_cf_headers(w_auth), method="GET")
+                  try:
+                      with urllib.request.urlopen(req2, timeout=20) as resp2:
+                          body2 = json.loads(resp2.read().decode("utf-8", errors="replace"))
+                          crons2 = [s.get("cron") for s in (body2.get("result") or {}).get("schedules", [])]
+                          print(f"Verified worker '{worker_name}' on {w_label} updated crons={crons2}", flush=True)
+                  except Exception as ve:
+                      print(f"::warning::Post-deploy schedule verify failed: {ve}")
+                  if auto_allow_url and relay_token:
+                      try:
+                          smoke_req = urllib.request.Request(
+                              auto_allow_url,
+                              data=b"{}",
+                              headers={
+                                  "x-cron-secret": relay_token,
+                                  "Content-Type": "application/json",
+                                  "User-Agent": "ci-worker-pages-deploy/1.0",
+                              },
+                              method="POST",
+                          )
+                          with urllib.request.urlopen(smoke_req, timeout=30) as sresp:
+                              sbody = json.loads(sresp.read().decode("utf-8", errors="replace"))
+                              print(
+                                  f"Verified {auto_allow_url} HTTP {sresp.status}: ok={sbody.get('ok')} checkedAccounts={sbody.get('checkedAccounts')} allowedCount={sbody.get('allowedCount')}",
+                                  flush=True,
+                              )
+                      except Exception as se:
+                          print(f"::warning::Smoke test for {auto_allow_url} failed: {se}")
+                  return True
+
               print(f"Probing existing cron-worker '{worker_name}' across {len(worker_candidates)} credential candidates...", flush=True)
+              fallback_global = None
               for w_label, w_acct, w_auth in worker_candidates:
+                  if fallback_global is None and w_auth.get("email") and w_auth.get("api_key"):
+                      fallback_global = (w_label, w_acct, w_auth)
                   sched_url = f"https://api.cloudflare.com/client/v4/accounts/{w_acct}/workers/scripts/{worker_name}/schedules"
                   req = urllib.request.Request(sched_url, headers=make_cf_headers(w_auth), method="GET")
                   try:
@@ -281,28 +343,18 @@ jobs:
                           body = json.loads(resp.read().decode("utf-8", errors="replace"))
                           crons = [s.get("cron") for s in (body.get("result") or {}).get("schedules", [])]
                           print(f"Found existing worker '{worker_name}' on {w_label} (current crons={crons}); deploying...", flush=True)
-                          w_env = make_wrangler_env(w_acct, w_auth)
-                          cw = subprocess.run(
-                              ["npx", "--yes", "wrangler", "deploy"],
-                              cwd="cron-worker",
-                              env=w_env,
-                              check=False,
-                          )
-                          if cw.returncode == 0:
-                              req2 = urllib.request.Request(sched_url, headers=make_cf_headers(w_auth), method="GET")
-                              try:
-                                  with urllib.request.urlopen(req2, timeout=20) as resp2:
-                                      body2 = json.loads(resp2.read().decode("utf-8", errors="replace"))
-                                      crons2 = [s.get("cron") for s in (body2.get("result") or {}).get("schedules", [])]
-                                      print(f"Verified worker '{worker_name}' on {w_label} updated crons={crons2}", flush=True)
-                              except Exception as ve:
-                                  print(f"::warning::Post-deploy schedule verify failed: {ve}")
+                          if run_deploy_on(w_label, w_acct, w_auth, sync_secret=True):
                               return
-                          print(f"::warning::wrangler deploy for '{worker_name}' on {w_label} exited with code {cw.returncode}")
                   except urllib.error.HTTPError as e:
                       print(f"Probe worker '{worker_name}' on {w_label} -> HTTP {e.code}")
                   except Exception as e:
                       print(f"Probe worker '{worker_name}' on {w_label} -> error: {e}")
+
+              if fallback_global is not None:
+                  fb_label, fb_acct, fb_auth = fallback_global
+                  print(f"No writable existing '{worker_name}' found; provisioning on {fb_label}...", flush=True)
+                  if run_deploy_on(fb_label, fb_acct, fb_auth, sync_secret=True):
+                      return
               print(f"::warning::Could not deploy cron-worker '{worker_name}' on any configured Cloudflare account; Pages deploy remains green.")
 
           candidates = []
