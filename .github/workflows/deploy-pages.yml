@@ -214,6 +214,8 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_GLOBAL_KEY: ${{ secrets.CLOUDFLARE_GLOBAL_KEY }}
+          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
           CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
           CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
           CF_GATEWAY_NODES_JSON: ${{ secrets.CF_GATEWAY_NODES_JSON }}
@@ -227,22 +229,99 @@ jobs:
             exit 0
           fi
           python3 - <<'PY_FIND'
-          import json, os, subprocess, sys, urllib.error, urllib.request
+          import json, os, re, subprocess, sys, urllib.error, urllib.request
 
           project = os.environ["PROJECT_NAME"]
           pages_dir = os.environ["PAGES_DIR"]
           branch = os.environ["DEPLOY_BRANCH"]
 
+          def make_cf_headers(auth):
+              headers = {"User-Agent": "ci-worker-pages-deploy/1.0"}
+              if auth.get("api_token"):
+                  headers["Authorization"] = f"Bearer {auth['api_token']}"
+              else:
+                  headers["X-Auth-Email"] = auth["email"]
+                  headers["X-Auth-Key"] = auth["api_key"]
+              return headers
+
+          def make_wrangler_env(acct, auth):
+              env = os.environ.copy()
+              env["CLOUDFLARE_ACCOUNT_ID"] = acct
+              for k in (
+                  "CLOUDFLARE_API_TOKEN",
+                  "CLOUDFLARE_EMAIL",
+                  "CLOUDFLARE_API_KEY",
+                  "CLOUDFLARE_GLOBAL_KEY",
+                  "CLOUDFLARE_API_TOKEN_2",
+                  "CLOUDFLARE_ACCOUNT_ID_2",
+                  "CF_GATEWAY_NODES_JSON",
+              ):
+                  env.pop(k, None)
+              if auth.get("api_token"):
+                  env["CLOUDFLARE_API_TOKEN"] = auth["api_token"]
+              else:
+                  env["CLOUDFLARE_EMAIL"] = auth["email"]
+                  env["CLOUDFLARE_API_KEY"] = auth["api_key"]
+              return env
+
+          def deploy_cron_worker(worker_candidates):
+              with open("cron-worker/wrangler.toml", "r", encoding="utf-8") as f:
+                  toml_text = f.read()
+              m = re.search(r'^\s*name\s*=\s*"([^"]+)"', toml_text, re.MULTILINE)
+              if not m:
+                  print("::warning::Could not parse worker name from cron-worker/wrangler.toml; skipping.")
+                  return
+              worker_name = m.group(1)
+              print(f"Probing existing cron-worker '{worker_name}' across {len(worker_candidates)} credential candidates...", flush=True)
+              for w_label, w_acct, w_auth in worker_candidates:
+                  sched_url = f"https://api.cloudflare.com/client/v4/accounts/{w_acct}/workers/scripts/{worker_name}/schedules"
+                  req = urllib.request.Request(sched_url, headers=make_cf_headers(w_auth), method="GET")
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                          crons = [s.get("cron") for s in (body.get("result") or {}).get("schedules", [])]
+                          print(f"Found existing worker '{worker_name}' on {w_label} (current crons={crons}); deploying...", flush=True)
+                          w_env = make_wrangler_env(w_acct, w_auth)
+                          cw = subprocess.run(
+                              ["npx", "--yes", "wrangler", "deploy"],
+                              cwd="cron-worker",
+                              env=w_env,
+                              check=False,
+                          )
+                          if cw.returncode == 0:
+                              req2 = urllib.request.Request(sched_url, headers=make_cf_headers(w_auth), method="GET")
+                              try:
+                                  with urllib.request.urlopen(req2, timeout=20) as resp2:
+                                      body2 = json.loads(resp2.read().decode("utf-8", errors="replace"))
+                                      crons2 = [s.get("cron") for s in (body2.get("result") or {}).get("schedules", [])]
+                                      print(f"Verified worker '{worker_name}' on {w_label} updated crons={crons2}", flush=True)
+                              except Exception as ve:
+                                  print(f"::warning::Post-deploy schedule verify failed: {ve}")
+                              return
+                          print(f"::warning::wrangler deploy for '{worker_name}' on {w_label} exited with code {cw.returncode}")
+                  except urllib.error.HTTPError as e:
+                      print(f"Probe worker '{worker_name}' on {w_label} -> HTTP {e.code}")
+                  except Exception as e:
+                      print(f"Probe worker '{worker_name}' on {w_label} -> error: {e}")
+              print(f"::warning::Could not deploy cron-worker '{worker_name}' on any configured Cloudflare account; Pages deploy remains green.")
+
           candidates = []
+          worker_candidates = []
           n1_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
           n1_tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+          n1_gkey = os.environ.get("CLOUDFLARE_GLOBAL_KEY", "").strip()
+          n1_email = os.environ.get("CLOUDFLARE_EMAIL", "").strip()
+          if n1_acct and n1_gkey and n1_email:
+              worker_candidates.append(("Node 1 (global_key)", n1_acct, {"email": n1_email, "api_key": n1_gkey}))
           if n1_acct and n1_tok:
               candidates.append(("Node 1", n1_acct, {"api_token": n1_tok}))
+              worker_candidates.append(("Node 1 (api_token)", n1_acct, {"api_token": n1_tok}))
 
           n2_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
           n2_tok = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
           if n2_acct and n2_tok:
               candidates.append(("Node 2", n2_acct, {"api_token": n2_tok}))
+              worker_candidates.append(("Node 2 (api_token)", n2_acct, {"api_token": n2_tok}))
 
           extra_raw = os.environ.get("CF_GATEWAY_NODES_JSON", "").strip()
           if extra_raw:
@@ -251,10 +330,15 @@ jobs:
                       acct = (n.get("account_id") or "").strip()
                       if not acct:
                           continue
+                      node_label = n.get("node", n.get("project", "extra"))
+                      if n.get("email") and n.get("api_key"):
+                          auth_gk = {"email": n["email"], "api_key": n["api_key"]}
+                          worker_candidates.append((f"{node_label} (global_key)", acct, auth_gk))
+                          candidates.append((node_label, acct, auth_gk))
                       if n.get("api_token"):
-                          candidates.append((n.get("node", n.get("project", "extra")), acct, {"api_token": n["api_token"]}))
-                      elif n.get("email") and n.get("api_key"):
-                          candidates.append((n.get("node", n.get("project", "extra")), acct, {"email": n["email"], "api_key": n["api_key"]}))
+                          auth_tk = {"api_token": n["api_token"]}
+                          worker_candidates.append((f"{node_label} (api_token)", acct, auth_tk))
+                          candidates.append((node_label, acct, auth_tk))
               except Exception as e:
                   print(f"::warning::Failed to parse CF_GATEWAY_NODES_JSON: {e}")
 
@@ -264,13 +348,7 @@ jobs:
                   continue
               seen.add(acct)
               url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/pages/projects/{project}"
-              headers = {"User-Agent": "ci-worker-pages-deploy/1.0"}
-              if auth.get("api_token"):
-                  headers["Authorization"] = f"Bearer {auth['api_token']}"
-              else:
-                  headers["X-Auth-Email"] = auth["email"]
-                  headers["X-Auth-Key"] = auth["api_key"]
-              req = urllib.request.Request(url, headers=headers, method="GET")
+              req = urllib.request.Request(url, headers=make_cf_headers(auth), method="GET")
               try:
                   with urllib.request.urlopen(req, timeout=20) as resp:
                       ok = resp.status == 200
@@ -282,30 +360,14 @@ jobs:
                   ok = False
               if ok:
                   print(f"Found Pages project on {label}; deploying {pages_dir} (branch={branch})...")
-                  env = os.environ.copy()
-                  env["CLOUDFLARE_ACCOUNT_ID"] = acct
-                  for k in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_EMAIL", "CLOUDFLARE_API_KEY", "CLOUDFLARE_API_TOKEN_2", "CLOUDFLARE_ACCOUNT_ID_2", "CF_GATEWAY_NODES_JSON"):
-                      env.pop(k, None)
-                  if auth.get("api_token"):
-                      env["CLOUDFLARE_API_TOKEN"] = auth["api_token"]
-                  else:
-                      env["CLOUDFLARE_EMAIL"] = auth["email"]
-                      env["CLOUDFLARE_API_KEY"] = auth["api_key"]
+                  env = make_wrangler_env(acct, auth)
                   subprocess.run(
                       ["npx", "--yes", "wrangler", "pages", "deploy", pages_dir, f"--project-name={project}", f"--branch={branch}"],
                       env=env,
                       check=True,
                   )
                   if os.path.isfile("cron-worker/wrangler.toml") and os.path.isfile("cron-worker/src/index.ts"):
-                      print(f"Found cron-worker in {project}; deploying cron-worker on {label}...", flush=True)
-                      cw = subprocess.run(
-                          ["npx", "--yes", "wrangler", "deploy"],
-                          cwd="cron-worker",
-                          env=env,
-                          check=False,
-                      )
-                      if cw.returncode != 0:
-                          print(f"::warning::cron-worker deploy on {label} exited with code {cw.returncode}; Pages deploy remains green.")
+                      deploy_cron_worker(worker_candidates)
                   sys.exit(0)
 
           print(f"::error::Pages project not found in any configured Cloudflare account ({len(seen)} checked).")
