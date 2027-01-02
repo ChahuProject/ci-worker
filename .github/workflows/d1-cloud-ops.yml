@@ -1,0 +1,362 @@
+name: 纯云端 D1 容灾迁移与密钥同步
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "执行动作：all(迁移+注入405直连密钥) / migrate_core / sync_rest_secret / audit_quota"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - migrate_core
+          - sync_rest_secret
+          - audit_quota
+      source_slot:
+        description: "核心数据导出源槽位（1~10，默认 1 = acc1-core）"
+        required: false
+        default: "1"
+        type: string
+      project_name:
+        description: "目标 Cloudflare Pages 主站项目名"
+        required: false
+        default: "gemini-cloud-bus"
+        type: string
+
+jobs:
+  d1-cloud-ops:
+    if: github.repository == 'pengjiaxusz/ci-worker'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Run pure-cloud D1 operations
+        shell: bash
+        env:
+          ACTION: ${{ inputs.action || 'all' }}
+          SOURCE_SLOT: ${{ inputs.source_slot || '1' }}
+          PROJECT_NAME: ${{ inputs.project_name || 'gemini-cloud-bus' }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_GLOBAL_KEY: ${{ secrets.CLOUDFLARE_GLOBAL_KEY }}
+          CLOUDFLARE_EMAIL: ${{ secrets.CLOUDFLARE_EMAIL }}
+          CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
+          CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
+          CF_GATEWAY_NODES_JSON: ${{ secrets.CF_GATEWAY_NODES_JSON }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_OPS'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          ACTION = os.environ.get("ACTION", "all").strip()
+          SOURCE_SLOT = int(os.environ.get("SOURCE_SLOT", "1").strip() or "1")
+          PROJECT_NAME = os.environ.get("PROJECT_NAME", "gemini-cloud-bus").strip()
+
+          SHARDS = [
+              {"slot": 1, "id": "acc1-core", "node": "Node 6", "account_id": "9f83fde96e55b2d5c9ea229a511096bf", "db_id": "e59de650-c42f-4299-ae11-1ad66835e18a"},
+              {"slot": 2, "id": "acc2-msg0", "node": "Node 9", "account_id": "1d49467e96809d8aa654f7eac69d6ad9", "db_id": "e5dcd333-a4b3-43c2-a41d-8c08a740b7b3"},
+              {"slot": 3, "id": "acc3-msg1", "node": "Node 7", "account_id": "3f76c41d4f94889bdb1659a7cfb689b9", "db_id": "e94d5d40-f851-4056-8563-f97875ea07b6"},
+              {"slot": 4, "id": "acc4-met0", "node": "Node 1", "account_id": "83ba7767e82d66966173a59c427e54fc", "db_id": "54bbf8ef-23a1-44df-ac9e-97c606707d22"},
+              {"slot": 5, "id": "acc5-met1", "node": "Node 8", "account_id": "4d8ed0fdc39a1b4c5167bc95e46f174a", "db_id": "28247ba1-515d-475f-ad03-b5214cc999ff"},
+              {"slot": 6, "id": "acc6-quo0", "node": "Node 3", "account_id": "898b34f0069e49083426f8b3b517dc67", "db_id": "90022cb5-2f9b-4f53-a215-0ee4592c5a4e"},
+              {"slot": 7, "id": "acc7-egr", "node": "Node 5", "account_id": "5f2a44546cfe256e54bea23bd765c02b", "db_id": "c03498d8-584d-48bc-a00a-a503404b4d7a"},
+              {"slot": 8, "id": "acc8-cache", "node": "Node 4", "account_id": "ae7cede4bb00d344c73904ba55587d23", "db_id": "9758b921-66aa-4090-a261-a6aa3f2636b9"},
+              {"slot": 9, "id": "acc9-arch", "node": "Node 0", "account_id": "ff61762bec6a2636baf155164ddd5834", "db_id": "7de792ef-04b9-4f1d-866d-c70542ce2362"},
+              {"slot": 10, "id": "acc10-old", "node": "Node 2", "account_id": "d54614560639da6a9f963590f3be043d", "db_id": "fdd05e4a-816a-443d-9de5-18004d98c1b2"},
+          ]
+
+          CORE_SCHEMA = [
+              """CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                auth_user INTEGER NOT NULL DEFAULT 0,
+                email TEXT,
+                cookie_enc TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                psidts_last_at INTEGER,
+                psidts_ok_at INTEGER,
+                sidcc_resume_at INTEGER,
+                models_cache_json TEXT,
+                last_probe_json TEXT,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+              )""",
+              "CREATE INDEX IF NOT EXISTS idx_accounts_auth_user ON accounts(auth_user)",
+              """CREATE TABLE IF NOT EXISTS agent_sessions (
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                role TEXT NOT NULL DEFAULT 'main',
+                title TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                conversation_id TEXT,
+                mode TEXT NOT NULL DEFAULT 'chat',
+                model_id TEXT,
+                thinking_level INTEGER,
+                status TEXT NOT NULL DEFAULT 'idle',
+                native_subagents_count INTEGER NOT NULL DEFAULT 0,
+                last_summary TEXT,
+                last_error TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                lifecycle TEXT NOT NULL DEFAULT 'persistent',
+                closed_at INTEGER,
+                close_reason TEXT,
+                ttl_minutes INTEGER,
+                model_tier TEXT NOT NULL DEFAULT 'best',
+                last_actual_model_hash TEXT,
+                last_actual_model_name TEXT,
+                last_downgraded INTEGER NOT NULL DEFAULT 0,
+                last_downgrade_reason TEXT,
+                block_code TEXT,
+                block_detail TEXT,
+                last_phase TEXT
+              )""",
+              "CREATE INDEX IF NOT EXISTS idx_agent_sessions_parent ON agent_sessions(parent_id)",
+              "CREATE INDEX IF NOT EXISTS idx_agent_sessions_account ON agent_sessions(account_id)",
+              "CREATE INDEX IF NOT EXISTS idx_agent_sessions_closed_status ON agent_sessions(closed_at, status)",
+              "CREATE INDEX IF NOT EXISTS idx_agent_sessions_parent_closed ON agent_sessions(parent_id, closed_at)",
+              """CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+              )""",
+          ]
+
+          def mask(val):
+              if val and len(val) >= 4:
+                  print(f"::add-mask::{val}", flush=True)
+
+          creds_by_account = {}
+          def register_cred(acct_id, auth):
+              if not acct_id:
+                  return
+              creds_by_account.setdefault(acct_id, []).append(auth)
+              for k in ("api_token", "api_key", "email"):
+                  if auth.get(k):
+                      mask(auth[k])
+
+          n1_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+          n1_tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+          n1_gkey = os.environ.get("CLOUDFLARE_GLOBAL_KEY", "").strip()
+          n1_email = os.environ.get("CLOUDFLARE_EMAIL", "").strip()
+          if n1_acct and n1_gkey and n1_email:
+              register_cred(n1_acct, {"email": n1_email, "api_key": n1_gkey})
+          if n1_acct and n1_tok:
+              register_cred(n1_acct, {"api_token": n1_tok})
+
+          n2_acct = os.environ.get("CLOUDFLARE_ACCOUNT_ID_2", "").strip()
+          n2_tok = os.environ.get("CLOUDFLARE_API_TOKEN_2", "").strip()
+          if n2_acct and n2_tok:
+              register_cred(n2_acct, {"api_token": n2_tok})
+
+          extra_raw = os.environ.get("CF_GATEWAY_NODES_JSON", "").strip()
+          if extra_raw:
+              for n in json.loads(extra_raw):
+                  acct = (n.get("account_id") or "").strip()
+                  if not acct:
+                      continue
+                  if n.get("email") and n.get("api_key"):
+                      register_cred(acct, {"email": n["email"], "api_key": n["api_key"]})
+                  if n.get("api_token"):
+                      register_cred(acct, {"api_token": n["api_token"]})
+
+          print(f"Loaded Cloudflare credentials for {len(creds_by_account)} unique accounts.", flush=True)
+
+          def make_headers(auth):
+              h = {"Content-Type": "application/json", "User-Agent": "ci-worker-d1-cloud-ops/1.0"}
+              if auth.get("api_token"):
+                  h["Authorization"] = f"Bearer {auth['api_token']}"
+              else:
+                  h["X-Auth-Email"] = auth["email"]
+                  h["X-Auth-Key"] = auth["api_key"]
+              return h
+
+          working_auth_cache = {}
+
+          def d1_query(shard, sql, params=None):
+              acct_id = shard["account_id"]
+              db_id = shard["db_id"]
+              auths = creds_by_account.get(acct_id, [])
+              if not auths:
+                  raise RuntimeError(f"No credentials configured for {shard['id']} ({shard['node']})")
+              ordered = []
+              if acct_id in working_auth_cache:
+                  ordered.append(working_auth_cache[acct_id])
+              for a in auths:
+                  if a not in ordered:
+                      ordered.append(a)
+              url = f"https://api.cloudflare.com/client/v4/accounts/{acct_id}/d1/database/{db_id}/query"
+              payload = json.dumps({"sql": sql, "params": params or []}).encode("utf-8")
+              last_err = None
+              for auth in ordered:
+                  req = urllib.request.Request(url, data=payload, headers=make_headers(auth), method="POST")
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                          if not data.get("success"):
+                              last_err = f"CF API error: {data.get('errors')}"
+                              continue
+                          working_auth_cache[acct_id] = auth
+                          res_list = data.get("result") or []
+                          if res_list and isinstance(res_list[0], dict):
+                              return res_list[0].get("results") or []
+                          return []
+                  except urllib.error.HTTPError as e:
+                      body = e.read().decode("utf-8", errors="replace")[:300]
+                      last_err = f"HTTP {e.code}: {body}"
+                      if e.code in (401, 403):
+                          continue
+                      raise RuntimeError(last_err)
+                  except Exception as e:
+                      last_err = str(e)
+                      raise RuntimeError(last_err)
+              raise RuntimeError(last_err or "Unknown D1 REST API error")
+
+          def audit_all():
+              print("=== D1 10-Shard Audit (Direct Cloudflare D1 REST API) ===", flush=True)
+              for s in SHARDS:
+                  try:
+                      tables = d1_query(s, "SELECT name FROM sqlite_master WHERE type='table'")
+                      tnames = {r.get("name") for r in tables}
+                      acc_cnt = d1_query(s, "SELECT COUNT(*) AS c FROM accounts")[0]["c"] if "accounts" in tnames else -1
+                      sess_cnt = d1_query(s, "SELECT COUNT(*) AS c FROM agent_sessions WHERE closed_at IS NULL")[0]["c"] if "agent_sessions" in tnames else -1
+                      set_cnt = d1_query(s, "SELECT COUNT(*) AS c FROM app_settings")[0]["c"] if "app_settings" in tnames else -1
+                      print(f"  Slot {s['slot']:2d} ({s['id']:10s} / {s['node']:6s}): OK | accounts={acc_cnt}, active_sessions={sess_cnt}, app_settings={set_cnt}", flush=True)
+                  except Exception as e:
+                      print(f"  Slot {s['slot']:2d} ({s['id']:10s} / {s['node']:6s}): ERR | {str(e)[:180]}", flush=True)
+
+          def upsert_rows(target, table, rows):
+              if not rows:
+                  return 0
+              cols_info = d1_query(target, f"PRAGMA table_info({table})")
+              target_cols = {c["name"] for c in cols_info}
+              written = 0
+              for row in rows:
+                  cols = [k for k in row.keys() if k in target_cols]
+                  if not cols:
+                      continue
+                  placeholders = ", ".join(["?"] * len(cols))
+                  col_sql = ", ".join(cols)
+                  vals = [row[k] for k in cols]
+                  d1_query(target, f"INSERT OR REPLACE INTO {table} ({col_sql}) VALUES ({placeholders})", vals)
+                  written += 1
+              return written
+
+          def migrate_core():
+              source = next((s for s in SHARDS if s["slot"] == SOURCE_SLOT), None)
+              if not source:
+                  raise RuntimeError(f"Invalid source_slot: {SOURCE_SLOT}")
+              print(f"=== Exporting core data from Slot {source['slot']} ({source['id']} / {source['node']}) via D1 REST API ===", flush=True)
+              accounts = d1_query(source, "SELECT * FROM accounts")
+              settings = d1_query(source, "SELECT * FROM app_settings")
+              sessions = d1_query(source, "SELECT * FROM agent_sessions WHERE closed_at IS NULL")
+              print(f"Exported from {source['id']}: accounts={len(accounts)}, app_settings={len(settings)}, active_sessions={len(sessions)}", flush=True)
+              if len(accounts) == 0 and len(sessions) == 0:
+                  print("::warning::Source shard returned 0 accounts and 0 active sessions; aborting migration to avoid empty overwrite.", flush=True)
+                  return
+              ok_targets = 0
+              for target in SHARDS:
+                  if target["slot"] == source["slot"]:
+                      continue
+                  try:
+                      for ddl in CORE_SCHEMA:
+                          d1_query(target, ddl)
+                      w_acc = upsert_rows(target, "accounts", accounts)
+                      w_set = upsert_rows(target, "app_settings", settings)
+                      w_ses = upsert_rows(target, "agent_sessions", sessions)
+                      print(f"  -> Synced Slot {target['slot']:2d} ({target['id']:10s}): accounts={w_acc}, app_settings={w_set}, active_sessions={w_ses}", flush=True)
+                      ok_targets += 1
+                  except Exception as e:
+                      print(f"  -> Skipped Slot {target['slot']:2d} ({target['id']:10s}): {str(e)[:180]}", flush=True)
+              print(f"=== Core migration complete: synced {ok_targets} healthy standby shards ===", flush=True)
+              if ok_targets == 0:
+                  raise RuntimeError("Failed to sync to any target shard!")
+
+          def sync_rest_secret():
+              print("=== Building & verifying CF_D1_REST_ACCOUNTS_JSON for runtime 405 bypass ===", flush=True)
+              rest_map = {}
+              for s in SHARDS:
+                  acct_id = s["account_id"]
+                  try:
+                      d1_query(s, "SELECT 1 AS ok")
+                      auth = working_auth_cache.get(acct_id)
+                      if not auth:
+                          continue
+                      entry = {"databaseId": s["db_id"]}
+                      if auth.get("api_token"):
+                          entry["apiToken"] = auth["api_token"]
+                      else:
+                          entry["email"] = auth["email"]
+                          entry["apiKey"] = auth["api_key"]
+                      rest_map[acct_id] = entry
+                      print(f"  Verified D1 REST credential for Slot {s['slot']:2d} ({s['id']})", flush=True)
+                  except Exception as e:
+                      # Even if D1 hit daily row limit, credential itself may still be valid; keep first cred if HTTP != 401/403
+                      auths = creds_by_account.get(acct_id, [])
+                      if auths and "HTTP 401" not in str(e) and "HTTP 403" not in str(e):
+                          auth = auths[0]
+                          entry = {"databaseId": s["db_id"]}
+                          if auth.get("api_token"):
+                              entry["apiToken"] = auth["api_token"]
+                          else:
+                              entry["email"] = auth["email"]
+                              entry["apiKey"] = auth["api_key"]
+                          rest_map[acct_id] = entry
+                          print(f"  Included Slot {s['slot']:2d} ({s['id']}) credential despite D1 quota state: {str(e)[:120]}", flush=True)
+                      else:
+                          print(f"  Skipped Slot {s['slot']:2d} ({s['id']}): {str(e)[:140]}", flush=True)
+
+              secret_payload = json.dumps(rest_map, separators=(",", ":"))
+              mask(secret_payload)
+              print(f"Built CF_D1_REST_ACCOUNTS_JSON covering {len(rest_map)}/{len(SHARDS)} Cloudflare accounts.", flush=True)
+
+              # Locate which account owns PROJECT_NAME Pages project
+              for acct_id, auths in creds_by_account.items():
+                  for auth in auths:
+                      url = f"https://api.cloudflare.com/client/v4/accounts/{acct_id}/pages/projects/{PROJECT_NAME}"
+                      req = urllib.request.Request(url, headers=make_headers(auth), method="GET")
+                      try:
+                          with urllib.request.urlopen(req, timeout=20) as resp:
+                              if resp.status == 200:
+                                  env = os.environ.copy()
+                                  env["CLOUDFLARE_ACCOUNT_ID"] = acct_id
+                                  for k in ("CLOUDFLARE_API_TOKEN", "CLOUDFLARE_EMAIL", "CLOUDFLARE_API_KEY", "CLOUDFLARE_GLOBAL_KEY", "CLOUDFLARE_API_TOKEN_2", "CLOUDFLARE_ACCOUNT_ID_2", "CF_GATEWAY_NODES_JSON"):
+                                      env.pop(k, None)
+                                  if auth.get("api_token"):
+                                      env["CLOUDFLARE_API_TOKEN"] = auth["api_token"]
+                                  else:
+                                      env["CLOUDFLARE_EMAIL"] = auth["email"]
+                                      env["CLOUDFLARE_API_KEY"] = auth["api_key"]
+                                  res = subprocess.run(
+                                      ["npx", "--yes", "wrangler", "pages", "secret", "put", "CF_D1_REST_ACCOUNTS_JSON", f"--project-name={PROJECT_NAME}"],
+                                      env=env,
+                                      input=secret_payload.encode("utf-8"),
+                                      check=False,
+                                  )
+                                  if res.returncode == 0:
+                                      print(f"Successfully injected CF_D1_REST_ACCOUNTS_JSON into Pages project '{PROJECT_NAME}'.", flush=True)
+                                      return
+                      except Exception:
+                          continue
+              raise RuntimeError(f"Could not inject CF_D1_REST_ACCOUNTS_JSON into Pages project '{PROJECT_NAME}'.")
+
+          if ACTION == "audit_quota":
+              audit_all()
+          elif ACTION == "migrate_core":
+              migrate_core()
+              audit_all()
+          elif ACTION == "sync_rest_secret":
+              sync_rest_secret()
+          elif ACTION == "all":
+              migrate_core()
+              sync_rest_secret()
+              audit_all()
+          else:
+              raise RuntimeError(f"Unknown action: {ACTION}")
+          PY_OPS
